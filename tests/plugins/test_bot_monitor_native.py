@@ -6,7 +6,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from fxbot.plugins.bot_monitor import liveness, monitor
+from fxbot.plugins.bot_monitor import monitor, liveness
 
 
 def bot(platform: str, bot_id: str, *, call=None) -> SimpleNamespace:
@@ -34,13 +34,17 @@ def probe_bot(platform: str = "onebot11", bot_id: str = "100", *, status=(), coo
         return item
 
     calls = {"get_status": 0, "get_cookies": 0}
+    logged: list[tuple[str, dict]] = []
 
-    async def call(action: str, **_kwargs):
+    async def call(action: str, **kwargs):
+        logged.append((action, kwargs))
         index = calls.setdefault(action, 0)
         calls[action] = index + 1
         return resolve(status if action == "get_status" else cookies, index)
 
-    return bot(platform, bot_id, call=call)
+    result = bot(platform, bot_id, call=call)
+    result.calls = logged
+    return result
 
 
 def services(bots, superusers=("200",)) -> SimpleNamespace:
@@ -58,6 +62,8 @@ class BotMonitorTests(unittest.IsolatedAsyncioTestCase):
         async def fake_run(*args: str) -> tuple[int, str]:
             if args[:2] == ("docker", "ps"):
                 return 0, "napcat2\n"
+            if args[:2] == ("docker", "inspect"):
+                return 0, "PATH=/usr/bin\nACCOUNT=100\n"
             if args[:2] == ("docker", "exec"):
                 return 0, "onebot11_100.json\nnapcat.json\n"
             if args[:2] == ("docker", "restart"):
@@ -111,10 +117,10 @@ class BotMonitorTests(unittest.IsolatedAsyncioTestCase):
             await self.tick(runtime, state, now)
         self.assertEqual(self.restarted, ["napcat2"])
 
-    async def test_deep_probe_failure_counts_like_offline(self) -> None:
+    async def test_deep_probe_timeout_counts_like_offline(self) -> None:
         state: dict = {}
         runtime = services(
-            [probe_bot(status=[{"online": True}], cookies=[RuntimeError("平台动作失败（retcode=-1）")])]
+            [probe_bot(status=[{"online": True}], cookies=[TimeoutError("动作请求超时")])]
         )
         await self.tick(runtime, state, 0)
         await self.tick(runtime, state, 300)
@@ -122,13 +128,26 @@ class BotMonitorTests(unittest.IsolatedAsyncioTestCase):
         await self.tick(runtime, state, 600)
         self.assertEqual(self.restarted, ["napcat2"])
 
-    async def test_unsupported_deep_probe_falls_back_to_snapshot(self) -> None:
+    async def test_deep_probe_protocol_error_falls_back_to_snapshot(self) -> None:
         state: dict = {}
-        runtime = services([probe_bot(cookies=[RuntimeError("平台动作失败（retcode=-1）：unknown action")])])
+        runtime = services(
+            [
+                probe_bot(
+                    cookies=[RuntimeError("平台动作失败（retcode=1400）：must have required property 'domain'")]
+                )
+            ]
+        )
         for now in (0, 300, 600):
             await self.tick(runtime, state, now)
         self.assertEqual(self.restarted, [])
         self.assertEqual(state["fails"]["onebot11:100"], 0)
+
+    async def test_deep_probe_passes_domain(self) -> None:
+        state: dict = {}
+        probe = probe_bot()
+        await self.tick(services([probe]), state, 0)
+        self.assertEqual([action for action, _ in probe.calls], ["get_status", "get_cookies"])
+        self.assertEqual(probe.calls[-1][1].get("domain"), "qun.qq.com")
 
     async def test_deep_probe_retries_cold_cache_once_per_tick(self) -> None:
         state: dict = {}
@@ -207,6 +226,22 @@ class BotMonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mapping, {"100": "napcat2"})
         refreshed = await liveness.discover_containers(state, 1.0)
         self.assertEqual(refreshed, mapping)
+
+    async def test_declared_account_ignores_stale_config(self) -> None:
+        async def fake_run(*args: str) -> tuple[int, str]:
+            if args[:2] == ("docker", "ps"):
+                return 0, "napcat1\nnapcat2\n"
+            if args[:2] == ("docker", "inspect"):
+                return 0, ("ACCOUNT=200\n" if args[2] == "napcat2" else "PATH=/usr/bin\n")
+            if args[:2] == ("docker", "exec"):
+                files = "onebot11_200.json\nonebot11_201.json\n" if args[2] == "napcat1" else "onebot11_200.json\n"
+                return 0, files
+            return 1, ""
+
+        with patch.object(liveness, "_run", fake_run):
+            mapping = await liveness.discover_containers({}, 0.0)
+        self.assertEqual(mapping["200"], "napcat2")
+        self.assertEqual(mapping["201"], "napcat1")
 
     def test_duration_uses_seconds_below_a_minute(self) -> None:
         self.assertEqual(monitor._duration(3.2), "3 秒")
