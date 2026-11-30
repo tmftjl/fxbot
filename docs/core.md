@@ -188,6 +188,12 @@ bootstrap 通过 `ChatLifecycle` 安装这些入口，在数据库初始化后�
 退出时先停输入和生成任务，再关闭记忆、模型和 HTTP；资源栈同样用于部分启动失败的回收。
 模型管理器只在明确调用 `start()` 后开放下一次应用生命周期；关闭失败的实例不能复用。
 
+Bot 监控每 5 分钟用 `get_status` 的 `online/good` 加 `get_cookies` 真探活判定 OneBot 连接：
+`get_login_info`、`get_status` 都由协议端本地缓存应答，收包通道卡死时照样成功，
+深探活必须是需要会话往返的只读动作；首次调用允许冷缓存超时并同轮重试一次，
+协议端不支持该动作时（`unknown action` 等）退回快照判定，避免误杀其它实现。
+连续 3 次失败才处置，同一 Bot 15 分钟内不重复动作。
+
 控制台已挂载聊天、长期记忆和独立网页聊天接口。健康状态使用当前应用的 Bot 表与原生调度器；
 会话展示名通过 `bot.capabilities.require(Capability.TARGET_LOOKUP).target_name()` 查询，必须同时匹配平台与 Bot，缓存按应用隔离。
 V12 用户及成员名称使用[标准字段](https://12.onebot.dev/interface/user/actions/)，不复用 V11 的 nickname 别名。

@@ -22,6 +22,27 @@ def failing() -> AsyncMock:
     return AsyncMock(side_effect=RuntimeError("平台动作失败"))
 
 
+def probe_bot(platform: str = "onebot11", bot_id: str = "100", *, status=(), cookies=()) -> SimpleNamespace:
+    """按动作名回放探活结果；列表项为异常时抛出，用尽后重复最后一项。"""
+
+    def resolve(results, index):
+        if not results:
+            return {}
+        item = results[index] if index < len(results) else results[-1]
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    calls = {"get_status": 0, "get_cookies": 0}
+
+    async def call(action: str, **_kwargs):
+        index = calls.setdefault(action, 0)
+        calls[action] = index + 1
+        return resolve(status if action == "get_status" else cookies, index)
+
+    return bot(platform, bot_id, call=call)
+
+
 def services(bots, superusers=("200",)) -> SimpleNamespace:
     system = {"superusers": list(superusers)}
     return SimpleNamespace(
@@ -82,6 +103,39 @@ class BotMonitorTests(unittest.IsolatedAsyncioTestCase):
         await self.tick(runtime, state, 600)
         self.assertEqual(self.restarted, ["napcat2"])
         self.assertEqual(state["fails"]["onebot11:100"], 0)
+
+    async def test_status_offline_marker_counts_as_failure(self) -> None:
+        state: dict = {}
+        runtime = services([probe_bot(status=[{"online": False}])])
+        for now in (0, 300, 600):
+            await self.tick(runtime, state, now)
+        self.assertEqual(self.restarted, ["napcat2"])
+
+    async def test_deep_probe_failure_counts_like_offline(self) -> None:
+        state: dict = {}
+        runtime = services(
+            [probe_bot(status=[{"online": True}], cookies=[RuntimeError("平台动作失败（retcode=-1）")])]
+        )
+        await self.tick(runtime, state, 0)
+        await self.tick(runtime, state, 300)
+        self.assertEqual(self.restarted, [])
+        await self.tick(runtime, state, 600)
+        self.assertEqual(self.restarted, ["napcat2"])
+
+    async def test_unsupported_deep_probe_falls_back_to_snapshot(self) -> None:
+        state: dict = {}
+        runtime = services([probe_bot(cookies=[RuntimeError("平台动作失败（retcode=-1）：unknown action")])])
+        for now in (0, 300, 600):
+            await self.tick(runtime, state, now)
+        self.assertEqual(self.restarted, [])
+        self.assertEqual(state["fails"]["onebot11:100"], 0)
+
+    async def test_deep_probe_retries_cold_cache_once_per_tick(self) -> None:
+        state: dict = {}
+        runtime = services([probe_bot(cookies=[TimeoutError("动作请求超时"), ["a=1"]])])
+        await self.tick(runtime, state, 0)
+        self.assertEqual(state["fails"]["onebot11:100"], 0)
+        self.assertEqual(self.restarted, [])
 
     async def test_recovery_between_ticks_resets_counter(self) -> None:
         state: dict = {}

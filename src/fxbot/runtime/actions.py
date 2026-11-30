@@ -29,6 +29,16 @@ class _Request:
         await asyncio.gather(self.execution, return_exceptions=True)
 
 
+def _failure_detail(payload: dict[str, Any]) -> str:
+    """把协议端返回的失败原因带进异常，调用方才能区分“不支持该动作”与真正的会话故障。"""
+    retcode = payload.get("retcode")
+    detail = f"平台动作失败（retcode={retcode}）" if retcode is not None else "平台动作失败"
+    reason = payload.get("wording") or payload.get("message") or payload.get("msg")
+    if isinstance(reason, str) and reason:
+        return f"{detail}：{reason}"
+    return detail
+
+
 class ActionBroker:
     """拥有请求的完整生命周期，连接只负责转交协议响应。"""
 
@@ -92,7 +102,7 @@ class ActionBroker:
         if payload.get("status") == "ok" and type(payload.get("retcode")) is int and payload["retcode"] == 0:
             request.response.set_result(payload.get("data"))
         else:
-            request.response.set_exception(ActionFailed("平台动作失败"))
+            request.response.set_exception(ActionFailed(_failure_detail(payload)))
 
     async def aclose(self) -> None:
         """先拒绝新请求，再中止所有执行中的传输和响应等待。"""

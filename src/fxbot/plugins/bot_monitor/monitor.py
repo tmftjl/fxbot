@@ -20,7 +20,24 @@ FAIL_THRESHOLD = 3
 """连续失败达到该次数才处置，中间任意一次成功即清零。"""
 
 PROBE_TIMEOUT = 10.0
-"""单次探活的响应超时。"""
+"""在线快照 get_status 的响应超时。"""
+
+DEEP_PROBE_TIMEOUT = 20.0
+"""深探活 get_cookies 的单次超时；首次冷缓存实测十余秒。"""
+
+DEEP_PROBE_ACTION = "get_cookies"
+"""需要 QQ 会话真实往返的只读动作，用于识别“连接还在但收不到消息”的假在线。"""
+
+_UNSUPPORTED_HINTS = (
+    "unknown action",
+    "unsupported",
+    "not supported",
+    "not implemented",
+    "not found",
+    "不支持",
+    "未实现",
+    "不存在",
+)
 
 ACTION_COOLDOWN_SECONDS = 900.0
 """同一 Bot 两次处置之间的最小间隔。"""
@@ -74,9 +91,42 @@ async def _notify(services: Any, bots: tuple[Any, ...], text: str) -> bool:
     return False
 
 
-def _probe_action(bot: Any) -> str | None:
+def _supports_probe(bot: Any) -> bool:
     """只有 OneBot 连接能主动探活；其它平台只看在线快照。"""
-    return "get_login_info" if str(getattr(bot, "platform", "")).startswith("onebot") else None
+    return str(getattr(bot, "platform", "")).startswith("onebot")
+
+
+def _is_unsupported(error: Exception) -> bool:
+    """协议端没有该动作时退回快照判定，避免对老版本或其它实现误杀。"""
+    text = str(error).lower()
+    return any(hint in text for hint in _UNSUPPORTED_HINTS)
+
+
+async def _probe(bot: Any) -> bool:
+    """在线快照 + 真探活：get_status 看 online/good，再用 get_cookies 走一次服务端往返。
+
+    get_login_info/get_status 都由协议端本地缓存应答，QQ 收包通道卡死时照样成功，
+    所以深探活必须用真正需要会话往返的只读动作；首次调用可能冷缓存超时，同轮重试一次。
+    """
+    try:
+        status = await bot.call("get_status", timeout=PROBE_TIMEOUT)
+    except Exception as error:
+        logger.debug("[BotMonitor] {} 在线快照失败: {}", _key(bot), error)
+        return False
+    if isinstance(status, dict) and (status.get("online") is False or status.get("good") is False):
+        logger.debug("[BotMonitor] {} 自报离线: {}", _key(bot), status)
+        return False
+    for _ in range(2):
+        try:
+            await bot.call(DEEP_PROBE_ACTION, timeout=DEEP_PROBE_TIMEOUT)
+        except Exception as error:
+            if _is_unsupported(error):
+                logger.debug("[BotMonitor] {} 不支持 {}，退回快照判定", _key(bot), DEEP_PROBE_ACTION)
+                return True
+            logger.debug("[BotMonitor] {} 深探活失败: {}", _key(bot), error)
+            continue
+        return True
+    return False
 
 
 def _allows_action(state: dict[str, Any], key: str, moment: float) -> bool:
@@ -129,13 +179,7 @@ async def run_tick(services: Any, state: dict[str, Any], *, now: float | None = 
 
     for key in sorted(known):
         bot = current.get(key)
-        action = _probe_action(bot) if bot is not None else None
-        healthy = bot is not None
-        if action is not None:
-            try:
-                await bot.call(action, timeout=PROBE_TIMEOUT)
-            except Exception:
-                healthy = False
+        healthy = bot is not None and (not _supports_probe(bot) or await _probe(bot))
         fails[key] = 0 if healthy else fails.get(key, 0) + 1
 
     for key in sorted(alerted & {item for item, count in fails.items() if count == 0} & set(current)):
