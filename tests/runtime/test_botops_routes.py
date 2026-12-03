@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import base64
 import tempfile
 import unittest
@@ -119,7 +118,7 @@ class BotOpsRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["ok"])
         segments = bot.calls[0][2].segments
         self.assertEqual([segment.type for segment in segments], ["video", "voice"])
-        media = json.loads(self.store.messages("onebot11", "100", "300")[0]["media"])
+        media = self.store.messages("onebot11", "100", "300")[0]["media"]
         self.assertEqual([item["type"] for item in media], ["video", "voice"])
 
     async def test_group_list_merges_live_list(self) -> None:
@@ -170,20 +169,27 @@ class BotOpsRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.messages("qq", "102445077", "OPENID")[0]["recalled"], 0)
 
     async def test_qq_incoming_message_cannot_be_recalled(self) -> None:
+        from datetime import datetime, timezone
+
         from fastapi import HTTPException
 
+        from fxbot.core import Event, Message, SessionTarget
+
         bot = FakeQQBot()
-        connection = self.store._connect()
-        connection.execute(
-            """
-            INSERT INTO botops_messages
-                (platform, bot_id, group_id, message_id, user_id, user_name, text, images,
-                 created_at, kind, direction, media)
-            VALUES ('qq', '102445077', 'OPENID', 'in-1', 'USER', '别人', 'hi', 0, 0, 'group', 'in', '[]')
-            """
+        self.store._record(
+            Event(
+                None,
+                "in-1",
+                "message",
+                "qq",
+                "102445077",
+                "USER",
+                "别人",
+                SessionTarget("qq", "102445077", "group", "OPENID"),
+                Message.text("hi"),
+                occurred_at=datetime.now(timezone.utc),
+            )
         )
-        connection.commit()
-        connection.close()
         with self.assertRaises(HTTPException) as raised:
             await botops.run_action(
                 request_for(bot, self.store),

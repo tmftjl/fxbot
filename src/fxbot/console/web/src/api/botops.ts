@@ -1,5 +1,6 @@
 // -*- coding: utf-8 -*-
 import { api } from './index'
+import { getToken } from './auth'
 
 export interface BotOpsCapabilities {
   send: boolean
@@ -33,6 +34,7 @@ export interface BotOpsMember {
 export interface BotOpsMedia {
   type: 'image' | 'video' | 'voice'
   src: string
+  thumb?: string
 }
 
 export interface BotOpsMessage {
@@ -120,6 +122,19 @@ export const botOpsApi = {
         before_id: beforeId,
       })}`,
     ),
-  send: (payload: SendPayload) => api.post<{ ok: boolean; message_id: string }>('/botops/send', payload),
+  // 图片/视频要先上传到 QQ，可能超过全局 30 秒超时。
+  send: (payload: SendPayload) =>
+    api.post<{ ok: boolean; message_id: string }>('/botops/send', payload, { timeout: 180000 }),
   action: (payload: ActionPayload) => api.post<{ ok: boolean }>('/botops/action', payload),
+  streamUrl: (platform: string, botId: string, kind: 'group' | 'private', targetId: string, afterId: number) => {
+    const params = new URLSearchParams({
+      platform,
+      bot_id: botId,
+      kind,
+      target_id: targetId,
+      after_id: String(afterId),
+      token: getToken(),
+    })
+    return `/fxbot/botops/stream?${params.toString()}`
+  },
 }

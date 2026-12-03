@@ -30,6 +30,14 @@ interface Attachment {
   name: string
 }
 
+interface CachedConversation {
+  messages: BotOpsMessage[]
+  scrollTop: number
+}
+
+const conversationCache = new Map<string, CachedConversation>()
+const CACHE_LIMIT = 10
+
 const draft = ref('')
 const attachments = ref<Attachment[]>([])
 const sending = ref(false)
@@ -62,7 +70,7 @@ const MUTE_OPTIONS = [
 ]
 const CONFIRM_CLASS = 'botops-confirm'
 
-let timer: ReturnType<typeof setInterval> | undefined
+let stream: EventSource | null = null
 
 const keyOf = (bot: BotOpsBot) => `${bot.platform}:${bot.bot_id}`
 const currentBot = computed(() => bots.value.find((bot) => keyOf(bot) === selectedKey.value))
@@ -82,6 +90,10 @@ const canSend = computed(
 const isGroup = computed(() => mode.value === 'group')
 
 function errorText(error: unknown, fallback: string) {
+  const code = (error as { code?: string })?.code
+  if (code === 'ECONNABORTED' || code === 'ETIMEDOUT') {
+    return '发送超时，服务器可能仍在处理，请稍后刷新查看'
+  }
   const detail = (error as { response?: { data?: { detail?: string } } })?.response?.data?.detail
   return typeof detail === 'string' && detail ? detail : fallback
 }
@@ -91,9 +103,95 @@ function formatTime(timestamp: number) {
   return new Date(timestamp * 1000).toLocaleString('zh-CN', { hour12: false })
 }
 
+function openImage(source: string) {
+  window.open(source, '_blank', 'noopener')
+}
+
 async function scrollBottom() {
   await nextTick()
   if (messageBox.value) messageBox.value.scrollTop = messageBox.value.scrollHeight
+}
+
+function nearBottom() {
+  const element = messageBox.value
+  return !element || element.scrollHeight - element.scrollTop - element.clientHeight < 80
+}
+
+function appendMessage(item: BotOpsMessage) {
+  const duplicated = messages.value.some(
+    (message) => (item.message_id && message.message_id === item.message_id) || message.id === item.id,
+  )
+  if (duplicated) return
+  const stick = nearBottom()
+  messages.value.push(item)
+  if (messages.value.length > 100) messages.value.splice(0, messages.value.length - 100)
+  if (stick) void scrollBottom()
+}
+
+function closeStream() {
+  stream?.close()
+  stream = null
+}
+
+function cacheKey() {
+  const bot = currentBot.value
+  if (!bot || !selectedTargetId.value) return ''
+  return `${bot.platform}:${bot.bot_id}:${mode.value}:${selectedTargetId.value}`
+}
+
+function saveCache() {
+  const key = cacheKey()
+  if (!key) return
+  const previous = conversationCache.get(key)
+  conversationCache.delete(key)
+  conversationCache.set(key, {
+    messages: messages.value,
+    scrollTop: messageBox.value?.scrollTop ?? previous?.scrollTop ?? 0,
+  })
+  while (conversationCache.size > CACHE_LIMIT) {
+    const oldest = conversationCache.keys().next().value
+    if (oldest === undefined) break
+    conversationCache.delete(oldest)
+  }
+}
+
+async function syncMessages() {
+  const bot = currentBot.value
+  const target = selectedTargetId.value
+  if (!bot || !target) return
+  try {
+    const data = await botOpsApi.messages(bot.platform, bot.bot_id, target, mode.value, 80)
+    const fetched = [...data.items].reverse()
+    const byKey = new Map(fetched.map((item) => [item.message_id || item.id, item]))
+    const merged = messages.value.map((item) => byKey.get(item.message_id || item.id) ?? item)
+    const known = new Set(merged.map((item) => item.message_id || item.id))
+    for (const item of fetched) {
+      if (!known.has(item.message_id || item.id)) merged.push(item)
+    }
+    merged.sort((left, right) => left.id - right.id)
+    messages.value = merged.slice(-100)
+    saveCache()
+  } catch {
+    // 后台同步失败不打扰当前界面，SSE 和手动刷新仍可用
+  }
+}
+
+function openStream() {
+  closeStream()
+  const bot = currentBot.value
+  if (!bot || !selectedTargetId.value) return
+  const last = messages.value.length ? messages.value[messages.value.length - 1]!.id : 0
+  const source = new EventSource(
+    botOpsApi.streamUrl(bot.platform, bot.bot_id, mode.value, selectedTargetId.value, last),
+  )
+  source.onmessage = (event) => {
+    try {
+      appendMessage(JSON.parse(event.data) as BotOpsMessage)
+    } catch {
+      // 忽略无法解析的帧，等下次重连或刷新
+    }
+  }
+  stream = source
 }
 
 function initialOf(name: string, id: string) {
@@ -191,6 +289,7 @@ async function loadMessages(silent = false) {
     )
     messages.value = [...data.items].reverse()
     await scrollBottom()
+    saveCache()
   } catch (error) {
     if (!silent) ElMessage.error(errorText(error, '加载消息失败'))
   } finally {
@@ -199,14 +298,28 @@ async function loadMessages(silent = false) {
 }
 
 async function selectTarget(target: Target) {
+  saveCache()
+  closeStream()
   selectedTargetId.value = target.id
   manualTarget.value = ''
   wholeBan.value = false
+  const cached = conversationCache.get(cacheKey())
+  if (cached) {
+    messages.value = cached.messages
+    await nextTick()
+    if (messageBox.value) messageBox.value.scrollTop = cached.scrollTop
+    openStream()
+    void syncMessages()
+    return
+  }
   messages.value = []
   await loadMessages()
+  openStream()
 }
 
 async function onModeChange() {
+  saveCache()
+  closeStream()
   selectedTargetId.value = ''
   messages.value = []
   wholeBan.value = false
@@ -215,6 +328,8 @@ async function onModeChange() {
 }
 
 async function onBotChange() {
+  saveCache()
+  closeStream()
   selectedTargetId.value = ''
   messages.value = []
   groups.value = []
@@ -425,13 +540,11 @@ async function kick(member: BotOpsMember) {
 
 onMounted(async () => {
   await loadBots()
-  timer = setInterval(() => {
-    if (selectedTargetId.value && document.visibilityState === 'visible') void loadMessages(true)
-  }, 8000)
 })
 
 onUnmounted(() => {
-  if (timer) clearInterval(timer)
+  saveCache()
+  closeStream()
 })
 </script>
 
@@ -609,13 +722,15 @@ onUnmounted(() => {
                     <div class="bubble-text">{{ message.text }}</div>
                   </div>
                   <template v-for="(item, index) in message.media || []" :key="`${item.type}-${index}`">
-                    <el-image
+                    <img
                       v-if="item.type === 'image' && item.src"
-                      :src="item.src"
-                      :preview-src-list="[item.src]"
-                      fit="cover"
+                      :src="item.thumb || item.src"
+                      loading="lazy"
+                      alt="图片消息"
+                      title="点击查看原图"
                       class="media-image"
                       @load="scrollBottom"
+                      @click="openImage(item.src)"
                     />
                     <video
                       v-else-if="item.type === 'video' && item.src"
@@ -943,6 +1058,8 @@ onUnmounted(() => {
   gap: 10px;
   padding: 8px 10px;
   align-items: flex-start;
+  content-visibility: auto;
+  contain-intrinsic-size: 72px;
 
   &.out {
     flex-direction: row-reverse;
@@ -1020,10 +1137,13 @@ onUnmounted(() => {
 
 .media-image {
   display: block;
-  max-width: 260px;
-  max-height: 260px;
+  width: auto;
+  height: auto;
+  max-width: 320px;
+  max-height: 600px;
   margin-top: 6px;
   border-radius: 8px;
+  object-fit: contain;
   cursor: zoom-in;
 }
 

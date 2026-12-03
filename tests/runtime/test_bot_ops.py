@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -81,7 +80,7 @@ class BotOpsStoreTests(unittest.TestCase):
             MessageSegment("voice", {"url": "https://example.com/a.ogg"}),
         ]
         self.store._record(event)
-        media = json.loads(self.store.messages("onebot11", "100", "300")[0]["media"])
+        media = self.store.messages("onebot11", "100", "300")[0]["media"]
         self.assertEqual(
             media,
             [
@@ -89,6 +88,26 @@ class BotOpsStoreTests(unittest.TestCase):
                 {"type": "voice", "src": "https://example.com/a.ogg"},
             ],
         )
+
+    def test_outbound_send_is_recorded(self) -> None:
+        from fxbot.runtime.bot_ops import Outbound
+
+        self.store._record_send_sync(
+            Outbound(
+                platform="qq",
+                bot_id="102445077",
+                kind="group",
+                target_id="G",
+                text="命令回复",
+                message_id="out-9",
+                images=0,
+                sources=[],
+            )
+        )
+        messages = self.store.messages("qq", "102445077", "G")
+        self.assertEqual(messages[0]["text"], "命令回复")
+        self.assertEqual(messages[0]["user_name"], "Bot")
+        self.assertEqual(messages[0]["direction"], "out")
 
     def test_private_message_is_recorded_separately(self) -> None:
         private = Event(

@@ -65,6 +65,7 @@ def create_runtime(settings: Settings) -> Runtime:
     bot_ops = BotOpsStore()
     message_stats = MessageStats()
     application.add_send_observer(message_stats.record_send)
+    application.add_send_recorder(bot_ops.record_send)
     config = get_manager()
     scheduler = Scheduler(application)
     authorizer = Authorizer(config, get_storage())
@@ -92,6 +93,7 @@ def create_runtime(settings: Settings) -> Runtime:
         application.spawn(scheduler.run(), name="scheduler")
 
     application.resource(start_services, resources.aclose)
+    application.resource(lambda: bot_ops.start(application), bot_ops.stop)
     application.resource(lambda: message_stats.start(application), message_stats.stop)
     application.router.add_preprocessor(bot_ops.capture)
     application.router.add_preprocessor(MembershipGate(config, membership_guard))

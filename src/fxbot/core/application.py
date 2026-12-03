@@ -16,6 +16,7 @@ from .router import Router
 
 Hook = Callable[[], Awaitable[None]]
 SendObserver = Callable[[BotClient, SessionTarget], Awaitable[None]]
+SendRecorder = Callable[[BotClient, SessionTarget, Message, Any], Awaitable[None]]
 
 
 class ApplicationState(Enum):
@@ -54,6 +55,7 @@ class Application:
         self._cancellation_requests: set[asyncio.Task] = set()
         self._message_transforms: list[Callable[[BotClient, SessionTarget, Message], Message]] = []
         self._send_observers: list[SendObserver] = []
+        self._send_recorders: list[SendRecorder] = []
         self._connections: dict[tuple[str, str], _Connection] = {}
         self._retiring_connections: dict[int, _Connection] = {}
         self.plugin_metadata: dict[str, Any] = {}
@@ -103,7 +105,7 @@ class Application:
             raise DuplicateBotError("Bot 已连接")
         bot.message_transform = lambda target, message: self._prepare_message(bot, target, message)
         self._connections[key] = _Connection(bot, close)
-        if self._send_observers:
+        if self._send_observers or self._send_recorders:
             self._observe_sends(bot)
 
     def add_send_observer(self, observer: SendObserver) -> Callable[[], None]:
@@ -118,6 +120,31 @@ class Application:
                 self._observe_sends(connection.bot)
         return lambda: self._send_observers.remove(observer)
 
+    def add_send_recorder(self, recorder: SendRecorder) -> Callable[[], None]:
+        """记录完整出站消息（内容与平台回执），供控制台展示 Bot 回复。"""
+        if self.state in {ApplicationState.STOPPING, ApplicationState.STOPPED}:
+            raise RuntimeError("应用已停止接收发送记录器")
+        if recorder in self._send_recorders:
+            raise ValueError("发送记录器重复注册")
+        self._send_recorders.append(recorder)
+        if len(self._send_recorders) == 1:
+            for connection in tuple(self._connections.values()):
+                self._observe_sends(connection.bot)
+        return lambda: self._send_recorders.remove(recorder)
+
+    async def _notify_recorded(
+        self,
+        bot: BotClient,
+        target: SessionTarget,
+        message: Message,
+        result: Any,
+    ) -> None:
+        for recorder in tuple(self._send_recorders):
+            try:
+                await recorder(bot, target, message, result)
+            except Exception:
+                logger.opt(exception=True).error("发送记录器失败")
+
     def _observe_sends(self, bot: BotClient) -> None:
         """在客户端实例上包一层发送成功回调，不改变返回值或异常。"""
         sender = getattr(bot, "send", None)
@@ -126,6 +153,7 @@ class Application:
             async def observed_send(target: SessionTarget, message: Message) -> Any:
                 result = await sender(target, message)
                 await self._notify_sent(bot, target)
+                await self._notify_recorded(bot, target, message, result)
                 return result
 
             setattr(observed_send, "_fxbot_observed_send", True)

@@ -17,9 +17,10 @@ from pathlib import Path
 from urllib.parse import quote, urlparse
 from urllib.request import Request as UrlRequest, urlopen
 
+from PIL import Image
 from loguru import logger
 from fastapi import Depends, Request, APIRouter, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 
 from ..auth import sse_auth, bearer_auth, get_console_token
 from ...core import Message, SessionTarget, MessageSegment
@@ -106,6 +107,23 @@ def _cache_media(source: str) -> Path:
     return path
 
 
+def _thumb_path(path: Path) -> Path:
+    """生成 320px 缩略图；失败时回退原图。"""
+    directory = cache_dir("botops") / "thumbs"
+    target = directory / f"{path.stem}.jpg"
+    if target.exists():
+        return target
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        with Image.open(path) as image:
+            image = image.convert("RGB")
+            image.thumbnail((320, 320))
+            image.save(target, "JPEG", quality=80)
+    except Exception:
+        return path
+    return target
+
+
 def _save_bytes(data: bytes) -> str:
     name = f"{uuid4().hex}{_media_ext(data)}"
     (cache_dir("botops") / name).write_bytes(data)
@@ -164,6 +182,7 @@ def _translate(error: Exception, action: str) -> HTTPException:
     if isinstance(error, UnsupportedCapability):
         return HTTPException(status_code=409, detail=f"当前 Bot 不支持{action}")
     if isinstance(error, (ActionFailed, ValueError)):
+        logger.warning("[BotOps] {}失败: {}", action, error)
         return HTTPException(status_code=400, detail=str(error) or f"{action}失败")
     logger.opt(exception=error).error("[BotOps] {}失败", action)
     return HTTPException(status_code=502, detail=f"{action}失败，请稍后再试")
@@ -247,7 +266,10 @@ def _media_entry(value: Any, token: str) -> dict[str, str] | None:
         src = f"/fxbot/botops/proxy?src={quote(src, safe='')}&token={token}"
     else:
         return None
-    return {"type": kind, "src": src}
+    entry = {"type": kind, "src": src}
+    if kind == "image":
+        entry["thumb"] = f"{src}&thumb=1"
+    return entry
 
 
 def _message_id(result: Any) -> str:
@@ -298,14 +320,16 @@ async def _bot_avatar(bot: Any, token: str) -> str:
 async def list_bots(request: Request) -> dict[str, list[dict[str, Any]]]:
     """列出在线 Bot、可用操作能力与 Bot 自己的头像。"""
     token = get_console_token()
+    online = runtime_for(request).application.bots
+    avatars = await asyncio.gather(*(_bot_avatar(bot, token) for bot in online))
     bots = [
         {
             "platform": bot.platform,
             "bot_id": bot.bot_id,
-            "avatar": await _bot_avatar(bot, token),
+            "avatar": avatar,
             "capabilities": _capabilities(bot),
         }
-        for bot in runtime_for(request).application.bots
+        for bot, avatar in zip(online, avatars, strict=True)
     ]
     return {"bots": bots}
 
@@ -320,7 +344,7 @@ async def list_groups(request: Request, platform: str, bot_id: str) -> dict[str,
 
     if callable(getattr(bot, "get_groups", None)):
         try:
-            live = await asyncio.wait_for(bot.get_groups(), timeout=10)
+            live = await asyncio.wait_for(bot.get_groups(), timeout=5)
         except Exception:
             logger.opt(exception=True).warning("[BotOps] 拉取群列表失败: {}/{}", platform, bot_id)
             live = []
@@ -343,14 +367,14 @@ async def list_groups(request: Request, platform: str, bot_id: str) -> dict[str,
         async def fill_name(item: dict[str, Any]) -> None:
             target = SessionTarget(platform, bot_id, "group", item["group_id"])
             try:
-                name = await asyncio.wait_for(bot.target_name(target), timeout=5)
+                name = await asyncio.wait_for(bot.target_name(target), timeout=3)
             except Exception:
                 return
             if isinstance(name, str) and name:
                 item["name"] = name
                 await asyncio.to_thread(store.set_group_name, platform, bot_id, item["group_id"], name)
 
-        await asyncio.gather(*(fill_name(item) for item in recorded[:20] if not item.get("name")))
+        await asyncio.gather(*(fill_name(item) for item in recorded[:10] if not item.get("name")))
 
     return {
         "groups": sorted(
@@ -369,11 +393,13 @@ async def list_privates(request: Request, platform: str, bot_id: str) -> dict[st
 
 
 @media_router.get("/proxy")
-async def proxy_media(src: str) -> FileResponse:
+async def proxy_media(src: str, thumb: int = 0) -> FileResponse:
     """把 QQ 外链图片转成同源地址，绕开浏览器的 ORB/防盗链拦截。"""
     _public_url(src)
     try:
         path = await asyncio.to_thread(_cache_media, src)
+        if thumb:
+            path = await asyncio.to_thread(_thumb_path, path)
     except HTTPException:
         raise
     except Exception as error:
@@ -383,14 +409,73 @@ async def proxy_media(src: str) -> FileResponse:
 
 
 @media_router.get("/media/{name}")
-async def get_media(name: str) -> FileResponse:
+async def get_media(name: str, thumb: int = 0) -> FileResponse:
     """控制台发出的图片；用查询参数令牌鉴权，方便 img 标签直接加载。"""
     if not MEDIA_NAME.match(name):
         raise HTTPException(status_code=404, detail="图片不存在")
     path = cache_dir("botops") / name
     if not path.is_file():
         raise HTTPException(status_code=404, detail="图片不存在")
+    if thumb:
+        path = await asyncio.to_thread(_thumb_path, path)
     return FileResponse(path)
+
+
+def _stream_item(item: dict[str, Any], bot: Any, token: str) -> str:
+    data = {key: value for key, value in item.items() if key != "media"}
+    data["media"] = [
+        entry for value in item.get("media", []) if (entry := _media_entry(value, token))
+    ]
+    data["can_recall"] = bool(bot is not None and _can_recall(bot, item))
+    return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+@media_router.get("/stream")
+async def stream_messages(
+    request: Request,
+    platform: str,
+    bot_id: str,
+    target_id: str,
+    kind: str = "group",
+    after_id: int = 0,
+) -> StreamingResponse:
+    """SSE：只推送当前会话新增消息，前端增量追加。"""
+    if kind not in {"group", "private"} or not target_id:
+        raise HTTPException(status_code=400, detail="会话参数无效")
+    store = runtime_for(request).bot_ops
+    bot = next(
+        (
+            candidate
+            for candidate in runtime_for(request).application.bots
+            if (candidate.platform, candidate.bot_id) == (platform, bot_id)
+        ),
+        None,
+    )
+    token = get_console_token()
+    queue = store.subscribe(platform, bot_id, kind, target_id)
+
+    async def generate():
+        try:
+            for item in reversed(store.messages(platform, bot_id, target_id, kind=kind, limit=100)):
+                if item["id"] > after_id:
+                    yield _stream_item(item, bot, token)
+            while True:
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout=15)
+                except asyncio.TimeoutError:
+                    if await request.is_disconnected():
+                        break
+                    yield ": ping\n\n"
+                    continue
+                yield _stream_item(item, bot, token)
+        finally:
+            store.unsubscribe(platform, bot_id, kind, target_id, queue)
+
+    return StreamingResponse(
+        generate(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @router.get("/members")
