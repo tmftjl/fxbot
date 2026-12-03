@@ -1,4 +1,4 @@
-"""Bot 监控：掉线与假在线共用判据、阈值处置、节流与单条提醒。"""
+"""Bot 监控：掉线与假在线共用判据、阈值提醒、节流与单条提醒。"""
 
 from __future__ import annotations
 
@@ -89,33 +89,37 @@ class BotMonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state["fails"], {"onebot11:100": 0})
         self.assertEqual(state["known"], {"onebot11:100"})
 
-    async def test_offline_three_ticks_restarts_container(self) -> None:
+    async def test_offline_three_ticks_alerts_without_restart(self) -> None:
         state: dict = {}
         online = services([bot("onebot11", "100")])
         await self.tick(online, state, 0)
         missing = services([])
         await self.tick(missing, state, 300)
         await self.tick(missing, state, 600)
-        self.assertEqual(self.restarted, [])
+        self.assertEqual(state.get("actions", {}).get("onebot11:100", []), [])
         await self.tick(missing, state, 900)
-        self.assertEqual(self.restarted, ["napcat2"])
+        self.assertEqual(self.restarted, [])
+        self.assertEqual(state["actions"]["onebot11:100"], [900])
 
     async def test_probe_failure_counts_like_offline(self) -> None:
         state: dict = {}
         runtime = services([bot("onebot11", "100", call=failing())])
         await self.tick(runtime, state, 0)
         await self.tick(runtime, state, 300)
-        self.assertEqual(self.restarted, [])
+        self.assertEqual(runtime.application.bots[0].send.await_count, 0)
         await self.tick(runtime, state, 600)
-        self.assertEqual(self.restarted, ["napcat2"])
+        self.assertEqual(self.restarted, [])
         self.assertEqual(state["fails"]["onebot11:100"], 0)
+        self.assertEqual(runtime.application.bots[0].send.await_count, 1)
+        self.assertIn("对应容器 napcat2", self.texts(runtime.application.bots[0])[-1])
 
     async def test_status_offline_marker_counts_as_failure(self) -> None:
         state: dict = {}
         runtime = services([probe_bot(status=[{"online": False}])])
         for now in (0, 300, 600):
             await self.tick(runtime, state, now)
-        self.assertEqual(self.restarted, ["napcat2"])
+        self.assertEqual(self.restarted, [])
+        self.assertEqual(runtime.application.bots[0].send.await_count, 1)
 
     async def test_deep_probe_timeout_counts_like_offline(self) -> None:
         state: dict = {}
@@ -124,9 +128,10 @@ class BotMonitorTests(unittest.IsolatedAsyncioTestCase):
         )
         await self.tick(runtime, state, 0)
         await self.tick(runtime, state, 300)
-        self.assertEqual(self.restarted, [])
+        self.assertEqual(runtime.application.bots[0].send.await_count, 0)
         await self.tick(runtime, state, 600)
-        self.assertEqual(self.restarted, ["napcat2"])
+        self.assertEqual(self.restarted, [])
+        self.assertEqual(runtime.application.bots[0].send.await_count, 1)
 
     async def test_deep_probe_protocol_error_falls_back_to_snapshot(self) -> None:
         state: dict = {}
@@ -186,18 +191,19 @@ class BotMonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.restarted, [])
         self.assertIn("未找到对应容器", self.texts(*runtime.application.bots)[-1])
 
-    async def test_cooldown_blocks_second_action(self) -> None:
+    async def test_cooldown_blocks_second_alert(self) -> None:
         state: dict = {}
         runtime = services([bot("onebot11", "100", call=failing())])
+        sends = runtime.application.bots[0].send
         for now in (0, 300, 600):
             await self.tick(runtime, state, now)
-        self.assertEqual(self.restarted, ["napcat2"])
-        for now in (700, 800, 900):
+        self.assertEqual(sends.await_count, 1)
+        for now in (900, 1200):
             await self.tick(runtime, state, now)
-        self.assertEqual(self.restarted, ["napcat2"])
-        for now in (1000, 1100, 1500):
-            await self.tick(runtime, state, now)
-        self.assertEqual(self.restarted, ["napcat2", "napcat2"])
+        self.assertEqual(sends.await_count, 1)
+        await self.tick(runtime, state, 1500)
+        self.assertEqual(sends.await_count, 2)
+        self.assertEqual(self.restarted, [])
 
     async def test_single_notification_per_action(self) -> None:
         state: dict = {}
@@ -207,7 +213,9 @@ class BotMonitorTests(unittest.IsolatedAsyncioTestCase):
         for now in (0, 300, 600):
             await self.tick(runtime, state, now)
         self.assertEqual(first.send.await_count + second.send.await_count, 1)
+        self.assertEqual(self.restarted, [])
         self.assertIn("Bot 异常", self.texts(first, second)[0])
+        self.assertIn("对应容器 napcat2", self.texts(first, second)[0])
 
     async def test_recovery_notification_follows_alert(self) -> None:
         state: dict = {}

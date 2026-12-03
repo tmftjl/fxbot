@@ -1,4 +1,4 @@
-"""Bot 监控：掉线与假在线共用一套判据，连续失败后重启容器。"""
+"""Bot 监控：掉线与假在线共用一套判据，连续失败后只提醒。"""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 from loguru import logger
 
 from ...core import Message, SessionTarget
-from .liveness import restart_container, discover_containers
+from .liveness import discover_containers
 from ...core.errors import BotOffline, ActionFailed
 
 INTERVAL_SECONDS = 300.0
@@ -98,7 +98,7 @@ async def _probe(bot: Any) -> bool:
     get_login_info/get_status 都由协议端本地缓存应答，QQ 收包通道卡死时照样成功，
     所以深探活必须用真正需要会话往返的只读动作；首次调用可能冷缓存超时，同轮重试一次。
     协议端明确回错（retcode、参数校验、不支持该动作）说明连接本身是活的，只退回快照判定，
-    只有拿不到响应才算卡死，避免把配置问题误判成掉线去重启容器。
+    只有拿不到响应才算卡死，避免把配置问题误判成掉线去提醒。
     """
     try:
         status = await bot.call("get_status", timeout=PROBE_TIMEOUT)
@@ -122,40 +122,27 @@ async def _probe(bot: Any) -> bool:
 
 
 def _allows_action(state: dict[str, Any], key: str, moment: float) -> bool:
-    """处置受冷却约束，避免网络抖动时反复重启。"""
+    """提醒受冷却约束，避免网络抖动时反复打扰。"""
     history = [item for item in state.setdefault("actions", {}).get(key, []) if moment - item < ACTION_COOLDOWN_SECONDS]
     state["actions"][key] = history
     return not history
 
 
 async def _act(services: Any, state: dict[str, Any], key: str, bot: Any, moment: float) -> None:
-    """能定位到容器就重启，否则只提醒；两种情况共用同一套节流。"""
+    """连续失败后只提醒，不自动重启；能定位到容器时在提醒里给出容器名，方便人工处理。"""
     bots = tuple(services.application.bots)
     bot_id = str(bot.bot_id) if bot is not None else key.split(":", 1)[-1]
     containers = await discover_containers(state, moment)
     name = containers.get(bot_id)
-    if name is not None:
-        restarted = await restart_container(name)
-        text = "\n".join(
-            [
-                "【Bot 异常】",
-                key,
-                f"连续 {FAIL_THRESHOLD} 次检测失败",
-                f"已重启容器 {name}" if restarted else f"重启容器 {name} 失败，请人工检查",
-            ]
-        )
-        if restarted:
-            state["actions"][key].append(moment)
-    else:
-        text = "\n".join(
-            [
-                "【Bot 异常】",
-                key,
-                f"连续 {FAIL_THRESHOLD} 次检测失败",
-                "未找到对应容器，仅提醒",
-            ]
-        )
-        state["actions"][key].append(moment)
+    text = "\n".join(
+        [
+            "【Bot 异常】",
+            key,
+            f"连续 {FAIL_THRESHOLD} 次检测失败",
+            f"对应容器 {name}，请人工检查或重启" if name is not None else "未找到对应容器，请人工检查",
+        ]
+    )
+    state["actions"][key].append(moment)
     if await _notify(services, bots, text):
         state.setdefault("alerted", set()).add(key)
 

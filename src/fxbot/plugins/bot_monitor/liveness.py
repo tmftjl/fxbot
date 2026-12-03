@@ -1,11 +1,9 @@
-"""宿主机容器发现与重启，供 Bot 监控定位账号对应的 NapCat 容器。"""
+"""宿主机容器发现，供 Bot 监控定位账号对应的 NapCat 容器。"""
 
 from __future__ import annotations
 
 import asyncio
 from typing import Any
-
-from loguru import logger
 
 DISCOVERY_TTL = 600.0
 """账号与容器对应关系的缓存时长。"""
@@ -75,12 +73,3 @@ async def discover_containers(state: dict[str, Any], moment: float) -> dict[str,
     state["containers"] = mapping
     state["discovered_at"] = moment
     return mapping
-
-
-async def restart_container(name: str) -> bool:
-    """重启指定容器，返回是否成功。"""
-    code, _ = await _run("docker", "restart", name)
-    if code != 0:
-        logger.warning("[BotMonitor] 重启容器 {} 失败（退出码 {}）", name, code)
-        return False
-    return True
