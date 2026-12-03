@@ -56,6 +56,7 @@ interface NavSection {
   items: NavItem[]
 }
 
+const logoUrl = '/fxbot/favicon.png'
 const ACTIVE_KEY = 'fxbot-console-active'
 const COLLAPSED_KEY = 'fxbot-console-sidebar-collapsed'
 const CONFIG_OPEN_KEY = 'fxbot-console-config-open'
@@ -264,7 +265,7 @@ onUnmounted(() => {
       :class="{ collapsed: sidebarIsCollapsed, 'mobile-open': mobileOpen }"
     >
       <div class="sidebar-logo">
-        <div class="logo-mark">Fx</div>
+        <div class="logo-mark"><img :src="logoUrl" alt="FxBot" /></div>
         <div class="logo-text">
           <span class="logo-title">FxBot</span>
           <span class="logo-sub">控制台</span>
@@ -466,11 +467,13 @@ onUnmounted(() => {
   width: 28px;
   height: 28px;
   border-radius: 8px;
-  background: var(--color-primary);
-  color: #fff;
-  font-size: 12px;
-  font-weight: 700;
-  letter-spacing: -0.02em;
+  overflow: hidden;
+
+  img {
+    display: block;
+    width: 100%;
+    height: 100%;
+  }
 }
 
 .logo-text {
