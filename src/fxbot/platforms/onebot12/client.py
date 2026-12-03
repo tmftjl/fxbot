@@ -116,6 +116,10 @@ class OneBot12Client:
         if target.kind not in {"group", "private"}:
             raise UnsupportedCapability("不支持此发送目标")
 
+    def can_recall(self, message_id: str) -> bool:
+        """OneBot 的撤回权限由协议端判定，这里只要求有消息 ID。"""
+        return bool(message_id)
+
     async def delete_message(self, message_id: str) -> Any:
         """删除消息。"""
         return await self.call("delete_message", message_id=_text(message_id))

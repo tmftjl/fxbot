@@ -15,6 +15,7 @@ from .console import account, log_store, log_stream
 from .chat.lifecycle import ChatLifecycle
 from .core.scheduler import Scheduler
 from .membership.gate import MembershipGate
+from .runtime.bot_ops import BotOpsStore
 from .runtime.browser import install as install_browser_renderer
 from .membership.guard import membership_guard
 from .membership.tasks import MembershipMaintenance
@@ -46,6 +47,7 @@ class Runtime:
     chat: ChatLifecycle
     qq: QQService
     message_stats: MessageStats
+    bot_ops: BotOpsStore
 
 
 _dependencies_checked = False
@@ -60,6 +62,7 @@ def create_runtime(settings: Settings) -> Runtime:
         ensure_plugin_dependencies((definition.name for definition in plugins), plugins_dir())
         _dependencies_checked = True
     application = Application()
+    bot_ops = BotOpsStore()
     message_stats = MessageStats()
     application.add_send_observer(message_stats.record_send)
     config = get_manager()
@@ -90,6 +93,7 @@ def create_runtime(settings: Settings) -> Runtime:
 
     application.resource(start_services, resources.aclose)
     application.resource(lambda: message_stats.start(application), message_stats.stop)
+    application.router.add_preprocessor(bot_ops.capture)
     application.router.add_preprocessor(MembershipGate(config, membership_guard))
     application.router.add_preprocessor(MessagePolicy(config))
     MembershipCommands(application, config, membership_service, membership_guard, settings, maintenance).install()
@@ -105,4 +109,4 @@ def create_runtime(settings: Settings) -> Runtime:
     application.resource(start_console, console_chat.stop)
     qq = QQService(application, settings)
     application.resource(qq.start, qq.close)
-    return Runtime(application, config, maintenance, scheduler, authorizer, chat, qq, message_stats)
+    return Runtime(application, config, maintenance, scheduler, authorizer, chat, qq, message_stats, bot_ops)

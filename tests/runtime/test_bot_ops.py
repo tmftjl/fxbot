@@ -1,0 +1,111 @@
+"""Bot 操作台：群/消息记录、撤回标记与退群清理。"""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from datetime import datetime, timezone
+
+from fxbot.core import Event, Message, SessionTarget, MessageSegment
+from fxbot.runtime.bot_ops import BotOpsStore
+
+
+def group_event(
+    message_id: str | None = "m1",
+    *,
+    text: str = "wwmr",
+    user_id: str = "3226795632",
+    user_name: str = "友利奈绪",
+    group_id: str = "300",
+) -> Event:
+    target = SessionTarget("onebot11", "100", "group", group_id)
+    message = Message([MessageSegment.text(text)]) if text else Message()
+    return Event(
+        f"event-{message_id}",
+        message_id,
+        "message",
+        "onebot11",
+        "100",
+        user_id,
+        user_name,
+        target,
+        message,
+        occurred_at=datetime.now(timezone.utc),
+    )
+
+
+class BotOpsStoreTests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.store = BotOpsStore(Path(directory.name) / "bot_ops.db")
+
+    def test_records_group_and_message(self) -> None:
+        self.store._record(group_event())
+        groups = self.store.groups("onebot11", "100")
+        self.assertEqual([item["group_id"] for item in groups], ["300"])
+        messages = self.store.messages("onebot11", "100", "300")
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(messages[0]["text"], "wwmr")
+        self.assertEqual(messages[0]["user_name"], "友利奈绪")
+        self.assertEqual(messages[0]["recalled"], 0)
+
+    def test_same_message_id_is_not_duplicated(self) -> None:
+        self.store._record(group_event())
+        self.store._record(group_event())
+        self.assertEqual(len(self.store.messages("onebot11", "100", "300")), 1)
+
+    def test_group_name_and_recall_marks(self) -> None:
+        self.store._record(group_event())
+        self.store.set_group_name("onebot11", "100", "300", "测试群")
+        self.assertEqual(self.store.groups("onebot11", "100")[0]["name"], "测试群")
+        self.store.mark_recalled("onebot11", "100", "m1")
+        self.assertEqual(self.store.messages("onebot11", "100", "300")[0]["recalled"], 1)
+
+    def test_outbound_message_and_group_cleanup(self) -> None:
+        self.store._record(group_event())
+        self.store.record_outbound("onebot11", "100", "300", message_id="out-1", text="控制台消息")
+        messages = self.store.messages("onebot11", "100", "300")
+        self.assertEqual(len(messages), 2)
+        self.assertEqual(messages[0]["user_name"], "控制台")
+        self.store.remove_group("onebot11", "100", "300")
+        self.assertEqual(self.store.groups("onebot11", "100"), [])
+        self.assertEqual(self.store.messages("onebot11", "100", "300"), [])
+
+    def test_video_and_voice_are_recorded(self) -> None:
+        event = group_event("m9", text="")
+        event.message.segments = [
+            MessageSegment("video", {"url": "https://example.com/v.mp4"}),
+            MessageSegment("voice", {"url": "https://example.com/a.ogg"}),
+        ]
+        self.store._record(event)
+        media = json.loads(self.store.messages("onebot11", "100", "300")[0]["media"])
+        self.assertEqual(
+            media,
+            [
+                {"type": "video", "src": "https://example.com/v.mp4"},
+                {"type": "voice", "src": "https://example.com/a.ogg"},
+            ],
+        )
+
+    def test_private_message_is_recorded_separately(self) -> None:
+        private = Event(
+            None,
+            "m2",
+            "message",
+            "onebot11",
+            "100",
+            "1",
+            "用户",
+            SessionTarget("onebot11", "100", "private", "1"),
+            Message.text("hi"),
+            occurred_at=datetime.now(timezone.utc),
+        )
+        self.store._record(private)
+        self.assertEqual(self.store.groups("onebot11", "100"), [])
+        self.assertEqual(self.store.privates("onebot11", "100")[0]["user_id"], "1")
+        self.assertEqual(self.store.privates("onebot11", "100")[0]["name"], "用户")
+        self.assertEqual(len(self.store.messages("onebot11", "100", "1", kind="private")), 1)
+        self.assertEqual(self.store.messages("onebot11", "100", "1"), [])

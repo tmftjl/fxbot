@@ -345,6 +345,10 @@ class QQClient:
             name = name or str(cached.get("sender_name") or "")
         return QuotedMessage(event.reply.message_id, sender, name, message)
 
+    def can_recall(self, message_id: str) -> bool:
+        """只有当前连接发送缓存里的消息才能撤回。"""
+        return message_id in self._sent
+
     async def delete_message(self, message_id: str):
         location = self._sent.get(message_id)
         if location is None:

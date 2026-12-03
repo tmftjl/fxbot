@@ -1,0 +1,125 @@
+// -*- coding: utf-8 -*-
+import { api } from './index'
+
+export interface BotOpsCapabilities {
+  send: boolean
+  list_groups: boolean
+  leave: boolean
+  manage: boolean
+  whole_ban: boolean
+  recall: boolean
+}
+
+export interface BotOpsBot {
+  platform: string
+  bot_id: string
+  avatar: string
+  capabilities: BotOpsCapabilities
+}
+
+export interface BotOpsGroup {
+  group_id: string
+  name: string
+  last_seen: number
+}
+
+export interface BotOpsMember {
+  user_id: string
+  nickname: string
+  card: string
+  role: string
+}
+
+export interface BotOpsMedia {
+  type: 'image' | 'video' | 'voice'
+  src: string
+}
+
+export interface BotOpsMessage {
+  id: number
+  message_id: string | null
+  user_id: string
+  user_name: string
+  text: string
+  images: number
+  recalled: number
+  created_at: number
+  direction: 'in' | 'out'
+  can_recall: boolean
+  media: BotOpsMedia[]
+}
+
+export interface UploadedFile {
+  data: string
+  name: string
+}
+
+export interface SendPayload {
+  platform: string
+  bot_id: string
+  target_type: 'group' | 'private'
+  target_id: string
+  text?: string
+  images?: string[]
+  videos?: UploadedFile[]
+  voices?: UploadedFile[]
+}
+
+export interface BotOpsPrivate {
+  user_id: string
+  name: string
+  last_seen: number
+}
+
+export interface ActionPayload {
+  platform: string
+  bot_id: string
+  action: 'leave' | 'ban' | 'kick' | 'whole_ban' | 'recall'
+  target_type: 'group' | 'private'
+  target_id: string
+  user_id?: string
+  duration?: number
+  enabled?: boolean
+  reject?: boolean
+  message_id?: string
+}
+
+const query = (params: Record<string, string | number | undefined>) => {
+  const search = new URLSearchParams()
+  Object.entries(params).forEach(([key, value]) => {
+    if (value !== undefined && value !== '') search.set(key, String(value))
+  })
+  return search.toString()
+}
+
+export const botOpsApi = {
+  bots: () => api.get<{ bots: BotOpsBot[] }>('/botops/bots'),
+  groups: (platform: string, botId: string) =>
+    api.get<{ groups: BotOpsGroup[] }>(`/botops/groups?${query({ platform, bot_id: botId })}`),
+  privates: (platform: string, botId: string) =>
+    api.get<{ privates: BotOpsPrivate[] }>(`/botops/privates?${query({ platform, bot_id: botId })}`),
+  members: (platform: string, botId: string, groupId: string) =>
+    api.get<{ members: BotOpsMember[] }>(
+      `/botops/members?${query({ platform, bot_id: botId, group_id: groupId })}`,
+    ),
+  messages: (
+    platform: string,
+    botId: string,
+    targetId: string,
+    kind: 'group' | 'private' = 'group',
+    limit = 50,
+    beforeId?: number,
+  ) =>
+    api.get<{ items: BotOpsMessage[]; next_before: number | null }>(
+      `/botops/messages?${query({
+        platform,
+        bot_id: botId,
+        group_id: targetId,
+        kind,
+        limit,
+        before_id: beforeId,
+      })}`,
+    ),
+  send: (payload: SendPayload) => api.post<{ ok: boolean; message_id: string }>('/botops/send', payload),
+  action: (payload: ActionPayload) => api.post<{ ok: boolean }>('/botops/action', payload),
+}

@@ -17,6 +17,7 @@ import {
   Lock,
   Moon,
   Odometer,
+  Promotion,
   Setting,
   SetUp,
   Sunny,
@@ -38,6 +39,7 @@ import ChatReplyView from '@/views/ChatReplyView.vue'
 import LocalChatView from '@/views/LocalChatView.vue'
 import ChatSettingsView from '@/views/ChatSettingsView.vue'
 import AdaptersView from '@/views/AdaptersView.vue'
+import BotOpsView from '@/views/BotOpsView.vue'
 import LoginView from '@/views/LoginView.vue'
 import PasswordDialog from '@/components/PasswordDialog.vue'
 import { configApi } from '@/api'
@@ -90,6 +92,7 @@ const fixedSections: NavSection[] = [
       { index: 'membership', label: '会员续费', icon: CreditCard },
       { index: 'stats', label: '消息统计', icon: DataAnalysis },
       { index: 'logs', label: '运行日志', icon: Tickets },
+      { index: 'bot-ops', label: 'Bot 操作台', icon: Promotion },
     ],
   },
   {
@@ -408,6 +411,7 @@ onUnmounted(() => {
         <LocalChatView v-else-if="activeMenu === 'local-chat'" />
         <AmemorixView v-else-if="activeMenu === 'amemorix'" />
         <ChatSettingsView v-else-if="activeMenu === 'chat-settings'" />
+        <BotOpsView v-else-if="activeMenu === 'bot-ops'" />
         <AdaptersView v-else-if="activeMenu === 'adapters'" />
         <PermissionsView v-else-if="activeMenu === 'permissions'" />
         <PersonasView v-else-if="activeMenu === 'personas'" />

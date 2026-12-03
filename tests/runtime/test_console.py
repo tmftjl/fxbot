@@ -32,7 +32,7 @@ class ConsoleTests(unittest.TestCase):
         self.headers = {"authorization": "Bearer console-only"}
 
     def test_protected_routes_share_the_same_bearer_boundary(self) -> None:
-        for path in ("bots", "membership/groups", "config", "permissions", "cache", "stats/today"):
+        for path in ("bots", "botops/bots", "membership/groups", "config", "permissions", "cache", "stats/today"):
             with self.subTest(path=path):
                 self.assertEqual(self.client.get(f"/fxbot/{path}").status_code, 401)
                 self.assertEqual(
@@ -102,6 +102,25 @@ class ConsoleTests(unittest.TestCase):
             response = self.client.get("/fxbot/amemorix/status?tenant=test", headers=self.headers)
         self.assertEqual(response.status_code, 500)
         self.assertNotIn("secret-programming-error", response.text)
+
+    def test_botops_lists_empty_bots_and_rejects_offline_targets(self) -> None:
+        self.assertEqual(self.client.get("/fxbot/botops/bots", headers=self.headers).json(), {"bots": []})
+        send = self.client.post(
+            "/fxbot/botops/send",
+            headers=self.headers,
+            json={
+                "platform": "onebot11",
+                "bot_id": "100",
+                "target_type": "group",
+                "target_id": "300",
+                "text": "hello",
+            },
+        )
+        self.assertEqual(send.status_code, 503)
+        groups = self.client.get(
+            "/fxbot/botops/groups", headers=self.headers, params={"platform": "onebot11", "bot_id": "100"}
+        )
+        self.assertEqual(groups.status_code, 503)
 
     def test_stats_endpoints_return_frontend_shapes(self) -> None:
         today = self.client.get("/fxbot/stats/today", headers=self.headers)

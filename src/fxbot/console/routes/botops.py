@@ -1,0 +1,585 @@
+"""Bot 操作台：发消息、群管理、成员与撤回。"""
+
+from __future__ import annotations
+
+import re
+import json
+import time
+import base64
+import socket
+import asyncio
+import binascii
+import ipaddress
+from uuid import uuid4
+from typing import Any
+from hashlib import sha256
+from pathlib import Path
+from urllib.parse import quote, urlparse
+from urllib.request import Request as UrlRequest, urlopen
+
+from loguru import logger
+from fastapi import Depends, Request, APIRouter, HTTPException
+from fastapi.responses import FileResponse
+
+from ..auth import sse_auth, bearer_auth, get_console_token
+from ...core import Message, SessionTarget, MessageSegment
+from ...core.types import UnsupportedCapability
+from ...core.errors import BotOffline, ActionFailed
+from ...utils.paths import cache_dir
+from ..dependencies import runtime_for
+
+router = APIRouter(prefix="/botops", tags=["fxbot-botops"], dependencies=[Depends(bearer_auth)])
+# 图片由 img 标签直接加载，不能带 Authorization 头，单独用查询参数令牌鉴权。
+media_router = APIRouter(prefix="/botops", tags=["fxbot-botops-media"], dependencies=[Depends(sse_auth)])
+
+MAX_IMAGES = 3
+MAX_IMAGE_BYTES = 8 * 1024 * 1024
+MAX_VIDEOS = 1
+MAX_VIDEO_BYTES = 30 * 1024 * 1024
+MAX_VOICES = 1
+MAX_VOICE_BYTES = 10 * 1024 * 1024
+MAX_MUTE_SECONDS = 30 * 24 * 3600
+MEDIA_NAME = re.compile(r"^[0-9a-f]{32}\.(png|jpg|gif|webp|mp4|webm|ogg|mp3|wav|m4a|bin)$")
+
+
+def _media_ext(data: bytes) -> str:
+    if data.startswith(b"\x89PNG"):
+        return ".png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if data.startswith(b"GIF8"):
+        return ".gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    if data[:4] == b"RIFF" and data[8:12] == b"WAVE":
+        return ".wav"
+    if data[4:8] == b"ftyp":
+        return ".m4a" if data[8:12] in {b"M4A ", b"M4B ", b"M4P "} else ".mp4"
+    if data[:4] == b"\x1aE\xdf\xa3":
+        return ".webm"
+    if data.startswith(b"OggS"):
+        return ".ogg"
+    if data.startswith(b"ID3") or (len(data) > 1 and data[0] == 0xFF and data[1] & 0xE0 == 0xE0):
+        return ".mp3"
+    return ".bin"
+
+
+def _public_url(source: str) -> str:
+    """只代理公网 HTTP(S) 图片，阻止内网地址和带凭证的 URL。"""
+    parts = urlparse(source)
+    if parts.scheme not in {"http", "https"} or not parts.hostname:
+        raise HTTPException(status_code=400, detail="图片地址必须是 HTTP(S)")
+    if parts.username or parts.password:
+        raise HTTPException(status_code=400, detail="图片地址不能包含凭证")
+    host = parts.hostname.lower()
+    if host == "localhost" or host.endswith(".local"):
+        raise HTTPException(status_code=400, detail="图片地址不允许内网主机")
+    try:
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+        infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+    except OSError:
+        raise HTTPException(status_code=400, detail="图片地址无法解析") from None
+    for info in infos:
+        if not ipaddress.ip_address(info[4][0]).is_global:
+            raise HTTPException(status_code=400, detail="图片地址不允许内网地址")
+    return source
+
+
+def _cache_media(source: str) -> Path:
+    """下载远端图片并缓存；返回缓存文件路径。"""
+    digest = sha256(source.encode("utf-8")).hexdigest()
+    directory = cache_dir("botops")
+    for cached in directory.glob(f"{digest}.*"):
+        return cached
+    request = UrlRequest(source, headers={"User-Agent": "Mozilla/5.0"})
+    with urlopen(request, timeout=15) as response:
+        final = response.geturl()
+        if final != source:
+            _public_url(final)
+        data = response.read(MAX_IMAGE_BYTES + 1)
+    if len(data) > MAX_IMAGE_BYTES:
+        raise HTTPException(status_code=400, detail="图片不能超过 8MB")
+    if not data:
+        raise HTTPException(status_code=400, detail="图片内容为空")
+    path = directory / f"{digest}{_media_ext(data)}"
+    path.write_bytes(data)
+    return path
+
+
+def _save_bytes(data: bytes) -> str:
+    name = f"{uuid4().hex}{_media_ext(data)}"
+    (cache_dir("botops") / name).write_bytes(data)
+    return name
+
+
+def _save_media(
+    images: list[bytes],
+    videos: list[tuple[bytes, str]],
+    voices: list[tuple[bytes, str]],
+) -> list[Any]:
+    """把控制台发出的媒体落到缓存目录，消息里只存相对文件名。"""
+    media: list[Any] = [f"local:{_save_bytes(data)}" for data in images]
+    media.extend({"type": "video", "src": f"local:{_save_bytes(data)}"} for data, _ in videos)
+    media.extend({"type": "voice", "src": f"local:{_save_bytes(data)}"} for data, _ in voices)
+    return media
+
+
+def _find_bot(request: Request, platform: str, bot_id: str):
+    for bot in runtime_for(request).application.bots:
+        if (bot.platform, bot.bot_id) == (platform, bot_id):
+            return bot
+    raise HTTPException(status_code=503, detail="Bot 不在线")
+
+
+def _capabilities(bot: Any) -> dict[str, bool]:
+    """按客户端实际提供的方法决定按钮是否可用。"""
+    return {
+        "send": callable(getattr(bot, "send", None)),
+        "list_groups": callable(getattr(bot, "get_groups", None)),
+        "leave": callable(getattr(bot, "leave_group", None)),
+        "manage": callable(getattr(bot, "ban", None)) and callable(getattr(bot, "kick", None)),
+        "whole_ban": callable(getattr(bot, "set_whole_ban", None)),
+        # 撤回依赖客户端的发送缓存；QQ 官方只能撤回本连接刚发出的消息。
+        "recall": callable(getattr(bot, "delete_message", None)),
+    }
+
+
+def _can_recall(bot: Any, item: dict[str, Any]) -> bool:
+    """按客户端当前状态判断这条消息是否真的还能撤回。"""
+    if item.get("recalled"):
+        return False
+    message_id = str(item.get("message_id") or "")
+    if not message_id:
+        return False
+    checker = getattr(bot, "can_recall", None)
+    if callable(checker):
+        return bool(checker(message_id))
+    return callable(getattr(bot, "delete_message", None))
+
+
+def _translate(error: Exception, action: str) -> HTTPException:
+    """把平台错误翻译成控制台可读的状态码，不泄露上游响应。"""
+    if isinstance(error, BotOffline):
+        return HTTPException(status_code=503, detail=f"Bot 不在线，无法{action}")
+    if isinstance(error, UnsupportedCapability):
+        return HTTPException(status_code=409, detail=f"当前 Bot 不支持{action}")
+    if isinstance(error, (ActionFailed, ValueError)):
+        return HTTPException(status_code=400, detail=str(error) or f"{action}失败")
+    logger.opt(exception=error).error("[BotOps] {}失败", action)
+    return HTTPException(status_code=502, detail=f"{action}失败，请稍后再试")
+
+
+def _images(values: object) -> list[bytes]:
+    """控制台上传 data URL；只接受严格 base64。"""
+    items = values if isinstance(values, list) else []
+    if len(items) > MAX_IMAGES:
+        raise HTTPException(status_code=400, detail=f"最多发送 {MAX_IMAGES} 张图片")
+    result: list[bytes] = []
+    for item in items:
+        raw = str(item or "").strip()
+        if not raw:
+            continue
+        if raw.startswith("data:"):
+            _, _, raw = raw.partition(",")
+        try:
+            data = base64.b64decode(raw, validate=True)
+        except (binascii.Error, ValueError):
+            raise HTTPException(status_code=400, detail="图片不是有效的 base64") from None
+        if not data:
+            continue
+        if len(data) > MAX_IMAGE_BYTES:
+            raise HTTPException(status_code=400, detail="单张图片不能超过 8MB")
+        result.append(data)
+    return result
+
+
+def _decode_files(
+    values: object,
+    limit: int,
+    max_bytes: int,
+    label: str,
+    default_name: str,
+) -> list[tuple[bytes, str]]:
+    """控制台上传的视频/语音：接受 data URL 或 {data, name}。"""
+    items = values if isinstance(values, list) else []
+    if len(items) > limit:
+        raise HTTPException(status_code=400, detail=f"最多发送 {limit} 个{label}")
+    result: list[tuple[bytes, str]] = []
+    for item in items:
+        name = default_name
+        raw: object = item
+        if isinstance(item, dict):
+            name = str(item.get("name") or default_name)
+            raw = item.get("data") or item.get("file")
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        if text.startswith("data:"):
+            _, _, text = text.partition(",")
+        try:
+            data = base64.b64decode(text, validate=True)
+        except (binascii.Error, ValueError):
+            raise HTTPException(status_code=400, detail=f"{label}不是有效的 base64") from None
+        if not data:
+            continue
+        if len(data) > max_bytes:
+            raise HTTPException(status_code=400, detail=f"单个{label}不能超过 {max_bytes // 1024 // 1024}MB")
+        result.append((data, name))
+    return result
+
+
+def _media_entry(value: Any, token: str) -> dict[str, str] | None:
+    """统一成 {type, src}；兼容旧数据里的纯图片 URL。"""
+    if isinstance(value, str):
+        kind, src = "image", value
+    elif isinstance(value, dict):
+        kind = str(value.get("type") or "image")
+        src = str(value.get("src") or "")
+    else:
+        return None
+    if kind not in {"image", "video", "voice"}:
+        kind = "image"
+    if not src:
+        return {"type": kind, "src": ""}
+    if src.startswith("local:"):
+        src = f"/fxbot/botops/media/{src[len('local:'):]}?token={token}"
+    elif src.startswith(("http://", "https://")):
+        src = f"/fxbot/botops/proxy?src={quote(src, safe='')}&token={token}"
+    else:
+        return None
+    return {"type": kind, "src": src}
+
+
+def _message_id(result: Any) -> str:
+    if not isinstance(result, dict):
+        return ""
+    for key in ("message_id", "id"):
+        if result.get(key) is not None:
+            return str(result[key])
+    data = result.get("data")
+    if isinstance(data, dict):
+        for key in ("message_id", "id"):
+            if data.get(key) is not None:
+                return str(data[key])
+    return ""
+
+
+_AVATAR_TTL = 3600.0
+_AVATAR_CACHE: dict[tuple[str, str], tuple[float, str]] = {}
+
+
+async def _bot_avatar(bot: Any, token: str) -> str:
+    """取 Bot 自己的头像；QQ 官方走 /users/@me，结果缓存一小时。"""
+    key = (bot.platform, bot.bot_id)
+    now = time.monotonic()
+    cached = _AVATAR_CACHE.get(key)
+    if cached is not None and now - cached[0] < _AVATAR_TTL:
+        source = cached[1]
+    else:
+        source = ""
+        if bot.platform.startswith("onebot"):
+            source = f"https://q1.qlogo.cn/g?b=qq&nk={bot.bot_id}&s=640"
+        elif bot.platform == "qq":
+            me = getattr(getattr(bot, "actions", None), "me", None)
+            if callable(me):
+                try:
+                    data = await asyncio.wait_for(me(), timeout=5)
+                except Exception:
+                    data = None
+                if isinstance(data, dict) and isinstance(data.get("avatar"), str):
+                    source = data["avatar"]
+        _AVATAR_CACHE[key] = (now, source)
+    if not source:
+        return ""
+    return f"/fxbot/botops/proxy?src={quote(source, safe='')}&token={token}"
+
+
+@router.get("/bots")
+async def list_bots(request: Request) -> dict[str, list[dict[str, Any]]]:
+    """列出在线 Bot、可用操作能力与 Bot 自己的头像。"""
+    token = get_console_token()
+    bots = [
+        {
+            "platform": bot.platform,
+            "bot_id": bot.bot_id,
+            "avatar": await _bot_avatar(bot, token),
+            "capabilities": _capabilities(bot),
+        }
+        for bot in runtime_for(request).application.bots
+    ]
+    return {"bots": bots}
+
+
+@router.get("/groups")
+async def list_groups(request: Request, platform: str, bot_id: str) -> dict[str, list[dict[str, Any]]]:
+    """合并记录过的群与平台实时群列表。"""
+    bot = _find_bot(request, platform, bot_id)
+    store = runtime_for(request).bot_ops
+    recorded = await asyncio.to_thread(store.groups, platform, bot_id)
+    groups = {item["group_id"]: dict(item) for item in recorded}
+
+    if callable(getattr(bot, "get_groups", None)):
+        try:
+            live = await asyncio.wait_for(bot.get_groups(), timeout=10)
+        except Exception:
+            logger.opt(exception=True).warning("[BotOps] 拉取群列表失败: {}/{}", platform, bot_id)
+            live = []
+        for item in live:
+            if not isinstance(item, dict):
+                continue
+            group_id = str(item.get("group_id") or "").strip()
+            if not group_id:
+                continue
+            name = str(item.get("group_name") or "")
+            if name:
+                await asyncio.to_thread(store.set_group_name, platform, bot_id, group_id, name)
+            if group_id in groups:
+                groups[group_id]["name"] = name or groups[group_id].get("name", "")
+            else:
+                await asyncio.to_thread(store.touch_group, platform, bot_id, group_id)
+                groups[group_id] = {"group_id": group_id, "name": name, "last_seen": 0}
+    elif callable(getattr(bot, "target_name", None)):
+        # QQ 官方没有群列表接口：并发给记录过的群补群名，最多补 20 个。
+        async def fill_name(item: dict[str, Any]) -> None:
+            target = SessionTarget(platform, bot_id, "group", item["group_id"])
+            try:
+                name = await asyncio.wait_for(bot.target_name(target), timeout=5)
+            except Exception:
+                return
+            if isinstance(name, str) and name:
+                item["name"] = name
+                await asyncio.to_thread(store.set_group_name, platform, bot_id, item["group_id"], name)
+
+        await asyncio.gather(*(fill_name(item) for item in recorded[:20] if not item.get("name")))
+
+    return {
+        "groups": sorted(
+            groups.values(),
+            key=lambda item: (int(item.get("last_seen") or 0), item["group_id"]),
+            reverse=True,
+        )
+    }
+
+
+@router.get("/privates")
+async def list_privates(request: Request, platform: str, bot_id: str) -> dict[str, list[dict[str, Any]]]:
+    """返回收到过私聊消息的用户，QQ 官方的 user_id 就是 openid。"""
+    store = runtime_for(request).bot_ops
+    return {"privates": await asyncio.to_thread(store.privates, platform, bot_id)}
+
+
+@media_router.get("/proxy")
+async def proxy_media(src: str) -> FileResponse:
+    """把 QQ 外链图片转成同源地址，绕开浏览器的 ORB/防盗链拦截。"""
+    _public_url(src)
+    try:
+        path = await asyncio.to_thread(_cache_media, src)
+    except HTTPException:
+        raise
+    except Exception as error:
+        logger.opt(exception=error).warning("[BotOps] 图片代理失败")
+        raise HTTPException(status_code=502, detail="图片加载失败") from error
+    return FileResponse(path)
+
+
+@media_router.get("/media/{name}")
+async def get_media(name: str) -> FileResponse:
+    """控制台发出的图片；用查询参数令牌鉴权，方便 img 标签直接加载。"""
+    if not MEDIA_NAME.match(name):
+        raise HTTPException(status_code=404, detail="图片不存在")
+    path = cache_dir("botops") / name
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="图片不存在")
+    return FileResponse(path)
+
+
+@router.get("/members")
+async def list_members(request: Request, platform: str, bot_id: str, group_id: str) -> dict[str, list[dict[str, str]]]:
+    """拉取群成员；QQ 官方与 OneBot 都实现 get_members。"""
+    bot = _find_bot(request, platform, bot_id)
+    if not callable(getattr(bot, "get_members", None)):
+        raise HTTPException(status_code=409, detail="当前 Bot 不支持查询群成员")
+    try:
+        members = await bot.get_members(group_id)
+    except Exception as error:
+        raise _translate(error, "查询群成员") from error
+    result = [
+        {
+            "user_id": str(item.get("user_id") or ""),
+            "nickname": str(item.get("nickname") or item.get("card") or ""),
+            "card": str(item.get("card") or ""),
+            "role": str(item.get("role") or ""),
+        }
+        for item in members
+        if isinstance(item, dict)
+    ]
+    return {"members": result}
+
+
+@router.get("/messages")
+async def list_messages(
+    request: Request,
+    platform: str,
+    bot_id: str,
+    group_id: str,
+    kind: str = "group",
+    limit: int = 50,
+    before_id: int | None = None,
+) -> dict[str, Any]:
+    """读取记录到的最新消息，供控制台展示和撤回。"""
+    if kind not in {"group", "private"}:
+        raise HTTPException(status_code=400, detail="kind 必须是 group 或 private")
+    store = runtime_for(request).bot_ops
+    count = max(1, min(int(limit), 200))
+    items = await asyncio.to_thread(
+        store.messages, platform, bot_id, group_id, kind=kind, limit=count, before_id=before_id
+    )
+    bot = next(
+        (
+            candidate
+            for candidate in runtime_for(request).application.bots
+            if (candidate.platform, candidate.bot_id) == (platform, bot_id)
+        ),
+        None,
+    )
+    token = get_console_token()
+    for item in items:
+        item["can_recall"] = bool(bot is not None and _can_recall(bot, item))
+        raw = item.get("media") or "[]"
+        try:
+            media = json.loads(raw) if isinstance(raw, str) else raw
+        except ValueError:
+            media = []
+        item["media"] = [entry for value in media if (entry := _media_entry(value, token))]
+    next_before = items[-1]["id"] if items else None
+    return {"items": items, "next_before": next_before}
+
+
+@router.post("/send")
+async def send_message(request: Request, payload: dict[str, Any]) -> dict[str, Any]:
+    """向群或私聊发送文本、图片、视频或语音。"""
+    platform = str(payload.get("platform") or "")
+    bot_id = str(payload.get("bot_id") or "")
+    target_type = str(payload.get("target_type") or "group")
+    target_id = str(payload.get("target_id") or "").strip()
+    text = str(payload.get("text") or "").strip()
+    images = _images(payload.get("images"))
+    videos = _decode_files(payload.get("videos"), MAX_VIDEOS, MAX_VIDEO_BYTES, "视频", "video.mp4")
+    voices = _decode_files(payload.get("voices"), MAX_VOICES, MAX_VOICE_BYTES, "语音", "voice.ogg")
+    if target_type not in {"group", "private"}:
+        raise HTTPException(status_code=400, detail="target_type 必须是 group 或 private")
+    if not target_id:
+        raise HTTPException(status_code=400, detail="缺少发送目标")
+    if not text and not images and not videos and not voices:
+        raise HTTPException(status_code=400, detail="消息不能为空")
+    bot = _find_bot(request, platform, bot_id)
+    target = SessionTarget(platform, bot_id, target_type, target_id)
+    segments = [MessageSegment.text(text)] if text else []
+    segments.extend(MessageSegment.image(data) for data in images)
+    segments.extend(MessageSegment("video", {"file": data, "name": name}) for data, name in videos)
+    segments.extend(MessageSegment("voice", {"file": data, "name": name}) for data, name in voices)
+    try:
+        result = await bot.send(target, Message(segments))
+    except Exception as error:
+        raise _translate(error, "发送消息") from error
+    message_id = _message_id(result)
+    stored = (
+        await asyncio.to_thread(_save_media, images, videos, voices)
+        if images or videos or voices
+        else []
+    )
+    await asyncio.to_thread(
+        runtime_for(request).bot_ops.record_outbound,
+        platform,
+        bot_id,
+        target_id,
+        kind=target_type,
+        message_id=message_id,
+        text=text,
+        images=len(images),
+        media=stored,
+    )
+    logger.info("[BotOps] {}:{} 发送消息到 {}:{}", platform, bot_id, target_type, target_id)
+    return {"ok": True, "message_id": message_id}
+
+
+async def _recall(bot: Any, message_id: str) -> None:
+    """撤回本连接发送的消息；QQ 官方没有发送缓存时走不了群消息接口。"""
+    try:
+        await bot.delete_message(message_id)
+    except UnsupportedCapability:
+        raise HTTPException(
+            status_code=409,
+            detail="QQ 官方只能撤回当前连接刚发送的消息；重启或超时后无法撤回",
+        ) from None
+
+
+@router.post("/action")
+async def run_action(request: Request, payload: dict[str, Any]) -> dict[str, Any]:
+    """执行群操作：退群、禁言、踢人、全员禁言、撤回。"""
+    platform = str(payload.get("platform") or "")
+    bot_id = str(payload.get("bot_id") or "")
+    action = str(payload.get("action") or "")
+    target_id = str(payload.get("target_id") or payload.get("group_id") or "").strip()
+    kind = str(payload.get("target_type") or "group")
+    user_id = str(payload.get("user_id") or "").strip()
+    if kind not in {"group", "private"}:
+        raise HTTPException(status_code=400, detail="target_type 必须是 group 或 private")
+    bot = _find_bot(request, platform, bot_id)
+    store = runtime_for(request).bot_ops
+
+    try:
+        if action == "leave":
+            if not callable(getattr(bot, "leave_group", None)):
+                raise UnsupportedCapability("当前 Bot 不支持退群")
+            if not target_id:
+                raise HTTPException(status_code=400, detail="缺少群号")
+            await bot.leave_group(target_id)
+            await asyncio.to_thread(store.remove_group, platform, bot_id, target_id)
+        elif action == "ban":
+            if not callable(getattr(bot, "ban", None)):
+                raise UnsupportedCapability("当前 Bot 不支持禁言")
+            duration = int(payload.get("duration") or 0)
+            if not 0 <= duration <= MAX_MUTE_SECONDS:
+                raise HTTPException(status_code=400, detail="禁言时长必须在 0 到 30 天之间")
+            if not target_id or not user_id:
+                raise HTTPException(status_code=400, detail="缺少群号或用户 ID")
+            await bot.ban(target_id, user_id, duration)
+        elif action == "kick":
+            if not callable(getattr(bot, "kick", None)):
+                raise UnsupportedCapability("当前 Bot 不支持踢人")
+            if not target_id or not user_id:
+                raise HTTPException(status_code=400, detail="缺少群号或用户 ID")
+            await bot.kick(target_id, user_id, reject_add_request=bool(payload.get("reject")))
+        elif action == "whole_ban":
+            if not callable(getattr(bot, "set_whole_ban", None)):
+                raise UnsupportedCapability("当前 Bot 不支持全员禁言")
+            if not target_id:
+                raise HTTPException(status_code=400, detail="缺少群号")
+            await bot.set_whole_ban(target_id, enabled=bool(payload.get("enabled")))
+        elif action == "recall":
+            message_id = str(payload.get("message_id") or "").strip()
+            if not target_id or not message_id:
+                raise HTTPException(status_code=400, detail="缺少会话 ID 或消息 ID")
+            direction = await asyncio.to_thread(store.message_direction, platform, bot_id, message_id)
+            if platform == "qq" and direction != "out":
+                raise HTTPException(status_code=409, detail="QQ 官方 Bot 只能撤回自己发送的消息")
+            await _recall(bot, message_id)
+            await asyncio.to_thread(store.mark_recalled, platform, bot_id, message_id)
+        else:
+            raise HTTPException(status_code=400, detail=f"未知操作: {action}")
+    except HTTPException:
+        raise
+    except Exception as error:
+        raise _translate(error, action) from error
+
+    logger.info(
+        "[BotOps] {}:{} 执行 {} {}={} user={}",
+        platform,
+        bot_id,
+        action,
+        kind,
+        target_id,
+        user_id,
+    )
+    return {"ok": True}
