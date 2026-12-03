@@ -8,10 +8,10 @@ from pathlib import Path
 from datetime import datetime, timezone
 from unittest.mock import patch
 
-from fxbot.core import Event, Message, MessageSegment, SessionTarget
+from fxbot.core import Event, Message, SessionTarget, MessageSegment
 from fxbot.plugins.gscore import mapping as mapping_module
+from fxbot.plugins.gscore.models import Message as WireMessage, MessageSend, MessageReceive
 from fxbot.plugins.gscore.mapping import IdentityMap, Observation
-from fxbot.plugins.gscore.models import Message as WireMessage, MessageReceive, MessageSend
 
 CONFIG = {"mapping_enabled": True, "mapping_groups": ["300"]}
 
@@ -280,8 +280,26 @@ class MappingTests(unittest.TestCase):
         self.assertEqual([segment.data for segment in receive.content], ["B" * 32, "C" * 32])
 
     def test_unmapped_message_keeps_original_route(self) -> None:
-        outgoing = MessageSend(bot_id="onebot", bot_self_id="100", msg_id="unknown", target_type="group", target_id="300")
+        outgoing = MessageSend(
+            bot_id="onebot",
+            bot_self_id="100",
+            msg_id="unknown",
+            target_type="group",
+            target_id="300",
+        )
         self.assertIs(self.mapping.rewrite_outgoing(outgoing), outgoing)
+
+    def test_learned_group_stops_rewriting_after_leaving_whitelist(self) -> None:
+        for index in range(5):
+            second = 8000 + index
+            self.mapping.observe(self.onebot(second))
+            self.mapping.observe(self.qq(second))
+        self.assertEqual(self.mapping._groups["OPENID"]["onebot_group"], "300")
+
+        narrowed = {**CONFIG, "mapping_groups": ["999"]}
+        with patch.object(mapping_module, "get_config", return_value=narrowed):
+            self.assertEqual(self.mapping.observe(self.onebot(8006)).action, "default")
+            self.assertEqual(self.mapping.observe(self.qq(8006)).action, "default")
 
     def test_disabled_mapping_ignores_events(self) -> None:
         with patch.object(mapping_module, "get_config", return_value={**CONFIG, "mapping_enabled": False}):

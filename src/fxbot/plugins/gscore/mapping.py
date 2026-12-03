@@ -10,9 +10,9 @@ from dataclasses import replace, dataclass
 from loguru import logger
 
 from ...core import Event
-from ...utils.paths import data_dir
 from .config import get_config
-from .models import MessageReceive, MessageSend
+from .models import MessageSend, MessageReceive
+from ...utils.paths import data_dir
 
 HIT_LIMIT = 5
 WINDOW_SECONDS = 10.0
@@ -317,6 +317,10 @@ class IdentityMap:
                 self._failure(frame)
         observation = Observation(action="default")
         group_info = self._groups.get(frame.group)
+        # 已学映射也要服从当前白名单：群被移出 mapping_groups 后立即失效，
+        # 不能继续把官方消息改写成 OneBot 身份（否则会撞上 OneBot 侧的群黑名单）。
+        if group_info is not None and group_info.get("onebot_group") not in groups:
+            return observation
         onebot = candidates[0] if len(candidates) == 1 else None
         if group_info is None and onebot is None:
             self._qq.append(frame)
