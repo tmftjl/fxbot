@@ -164,6 +164,7 @@ class Application:
             async def observed_forward(target: SessionTarget, messages: list[Message]) -> Any:
                 result = await forward(target, messages)
                 await self._notify_sent(bot, target)
+                await self._notify_recorded(bot, target, Message.text("[合并转发]"), result)
                 return result
 
             setattr(observed_forward, "_fxbot_observed_forward", True)

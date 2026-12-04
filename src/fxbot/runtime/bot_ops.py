@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import time
+import base64
+import shutil
 import asyncio
 import sqlite3
 import threading
@@ -10,7 +13,9 @@ from uuid import uuid4
 from typing import Any
 from pathlib import Path
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import field, dataclass
+from urllib.parse import urlparse
+from urllib.request import url2pathname
 
 from loguru import logger
 
@@ -51,6 +56,9 @@ class Outbound:
     message_id: str
     images: int
     sources: list[tuple[str, Any]]
+    mentions: list[dict[str, str]] = field(default_factory=list)
+    reply: dict[str, str] | None = None
+    forward: bool = False
 
 
 def _media_ext(data: bytes) -> str:
@@ -79,6 +87,90 @@ def _save_media_bytes(data: bytes) -> str:
     name = f"{uuid4().hex}{_media_ext(data)}"
     (cache_dir("botops") / name).write_bytes(data)
     return f"local:{name}"
+
+
+def _link_media_file(path: Path) -> str | None:
+    """把本地媒体文件硬链接/复制到 BotOps 缓存，供控制台播放。"""
+    try:
+        if not path.is_file():
+            return None
+        suffix = path.suffix.lower()
+        if suffix not in {
+            ".png",
+            ".jpg",
+            ".jpeg",
+            ".gif",
+            ".webp",
+            ".mp4",
+            ".webm",
+            ".ogg",
+            ".mp3",
+            ".wav",
+            ".m4a",
+        }:
+            with path.open("rb") as handle:
+                suffix = _media_ext(handle.read(16))
+        name = f"{uuid4().hex}{suffix or '.bin'}"
+        target = cache_dir("botops") / name
+        try:
+            os.link(path, target)
+        except OSError:
+            shutil.copyfile(path, target)
+        return f"local:{name}"
+    except OSError:
+        return None
+
+
+def _media_value(source: Any, kind: str) -> Any:
+    """把消息段来源转成媒体引用；无法展示时返回 None。"""
+    value: str | None = None
+    if isinstance(source, bytes):
+        value = _save_media_bytes(source)
+    elif isinstance(source, str):
+        if source.startswith(("http://", "https://")):
+            value = source
+        elif source.startswith("file://"):
+            value = _link_media_file(Path(url2pathname(urlparse(source).path)))
+        elif source.startswith(("base64://", "data:")):
+            raw = source.removeprefix("base64://")
+            if source.startswith("data:"):
+                raw = source.partition(",")[2]
+            try:
+                value = _save_media_bytes(base64.b64decode(raw, validate=True))
+            except (ValueError, TypeError):
+                value = None
+        else:
+            value = _link_media_file(Path(source))
+    elif isinstance(source, Path):
+        value = _link_media_file(source)
+    if value is None:
+        return None
+    return value if kind == "image" else {"type": kind, "src": value}
+
+
+def _format_segments(segments: list[Any]) -> tuple[str, list[dict[str, str]], dict[str, str] | None, bool]:
+    """把消息段格式化成可显示文本，并提取提及、引用和合并转发标记。"""
+    parts: list[str] = []
+    mentions: list[dict[str, str]] = []
+    reply: dict[str, str] | None = None
+    forward = False
+    for segment in segments:
+        if segment.type == "text":
+            parts.append(segment.text_value())
+        elif segment.type == "mention":
+            user_id = str(segment.data.get("user_id") or "")
+            if not user_id:
+                continue
+            name = str(segment.data.get("name") or user_id)
+            mentions.append({"user_id": user_id, "name": name})
+            parts.append(f"@{name} ")
+        elif segment.type == "reply":
+            message_id = segment.data.get("message_id")
+            if message_id:
+                reply = {"message_id": str(message_id)}
+        elif segment.type in {"forward", "node"} or segment.type.endswith(":forward"):
+            forward = True
+    return "".join(parts).strip(), mentions, reply, forward
 
 
 def _result_message_id(result: Any) -> str:
@@ -198,6 +290,7 @@ class BotOpsStore:
         """发送记录器：命令回复等所有出站消息也进入 BotOps 会话。"""
         if target.kind not in {"group", "private"}:
             return
+        text, mentions, reply, forward = _format_segments(message.segments)
         sources: list[tuple[str, Any]] = []
         images = 0
         for segment in message.segments:
@@ -206,7 +299,7 @@ class BotOpsStore:
             if segment.type not in {"image", "video", "voice", "audio", "record"}:
                 continue
             source = segment.data.get("file") or segment.data.get("url")
-            if not (isinstance(source, (bytes, str)) and source):
+            if not (isinstance(source, (bytes, str, Path)) and source):
                 continue
             kind = "video" if segment.type == "video" else "voice" if segment.type != "image" else "image"
             sources.append((kind, source))
@@ -215,10 +308,13 @@ class BotOpsStore:
             bot_id=bot.bot_id,
             kind=target.kind,
             target_id=target.target_id,
-            text=message.plain_text(),
+            text=text,
             message_id=_result_message_id(result),
             images=images,
             sources=sources,
+            mentions=mentions,
+            reply=reply,
+            forward=forward,
         )
         queue = self._queue
         if queue is None:
@@ -277,18 +373,11 @@ class BotOpsStore:
     def _record_send_sync(self, item: Outbound) -> None:
         media: list[Any] = []
         for kind, source in item.sources:
-            if isinstance(source, bytes):
-                value: str | None = _save_media_bytes(source)
-            elif source.startswith(("http://", "https://")):
-                value = source
-            else:
-                value = None
-            if value is None:
-                continue
-            if kind == "image":
+            value = _media_value(source, kind)
+            if value is not None:
                 media.append(value)
-            else:
-                media.append({"type": kind, "src": value})
+            elif kind != "image":
+                media.append({"type": kind, "src": ""})
         self._touch_if_due(item.platform, item.bot_id, item.kind, item.target_id)
         self._append(
             item.platform,
@@ -302,6 +391,9 @@ class BotOpsStore:
             images=item.images,
             direction="out",
             media=media,
+            mentions=item.mentions,
+            reply=item.reply,
+            forward=item.forward,
         )
 
     def _record(self, event: Event) -> None:
@@ -317,25 +409,27 @@ class BotOpsStore:
         target_id = event.target.target_id
         name = event.user_name if kind == "private" else ""
         created = int(event.occurred_at.timestamp())
-        text = event.message.plain_text() if event.is_message else ""
+        if event.is_message:
+            text, mentions, reply, forward = _format_segments(event.message.segments)
+        else:
+            text, mentions, reply, forward = "", [], None, False
+        if reply is None and event.reply is not None:
+            reply = {"message_id": event.reply.message_id, "user_name": event.reply.user_name}
         images = 0
         media: list[Any] = []
         for segment in event.message.segments:
             if segment.type == "image":
                 images += 1
                 source = segment.data.get("url") or segment.data.get("file")
-                if isinstance(source, str) and source.startswith(("http://", "https://")):
-                    media.append(source)
+                value = _media_value(source, "image")
+                if value is not None:
+                    media.append(value)
                 continue
             if segment.type in {"video", "voice", "audio", "record"}:
                 media_kind = "video" if segment.type == "video" else "voice"
                 source = segment.data.get("url") or segment.data.get("file")
-                src = (
-                    source
-                    if isinstance(source, str) and source.startswith(("http://", "https://"))
-                    else ""
-                )
-                media.append({"type": media_kind, "src": src})
+                value = _media_value(source, media_kind)
+                media.append(value if value is not None else {"type": media_kind, "src": ""})
         direction = "out" if str(event.user_id) == str(event.bot_id) else "in"
         self._touch_if_due(event.platform, event.bot_id, kind, target_id, name=name)
         if event.is_message and event.message_id:
@@ -352,6 +446,9 @@ class BotOpsStore:
                 direction=direction,
                 media=media,
                 created_at=created,
+                mentions=mentions,
+                reply=reply,
+                forward=forward,
             )
 
     def _append(
@@ -369,6 +466,9 @@ class BotOpsStore:
         direction: str,
         media: list[Any],
         created_at: int | None = None,
+        mentions: list[dict[str, str]] | None = None,
+        reply: dict[str, str] | None = None,
+        forward: bool = False,
     ) -> None:
         key = (platform, bot_id, kind, target_id)
         with self._lock:
@@ -390,6 +490,9 @@ class BotOpsStore:
                 "created_at": int(time.time()) if created_at is None else created_at,
                 "direction": direction,
                 "media": media,
+                "mentions": mentions or [],
+                "reply": reply,
+                "forward": forward,
             }
             bucket.append(item)
             subscribers = tuple(self._subscribers.get(key, ()))
@@ -547,6 +650,9 @@ class BotOpsStore:
         images: int = 0,
         media: list[Any] | None = None,
         user_name: str = "控制台",
+        mentions: list[dict[str, str]] | None = None,
+        reply: dict[str, str] | None = None,
+        forward: bool = False,
     ) -> None:
         """记录控制台发出的消息；只进内存，不写消息表。"""
         self._touch_if_due(platform, bot_id, kind, target_id)
@@ -562,4 +668,7 @@ class BotOpsStore:
             images=images,
             direction="out",
             media=list(media or []),
+            mentions=mentions,
+            reply=reply,
+            forward=forward,
         )

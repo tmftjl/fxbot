@@ -3,7 +3,14 @@
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { Microphone, Picture, User, VideoCamera } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox, type UploadFile } from 'element-plus'
-import { botOpsApi, type ActionPayload, type BotOpsBot, type BotOpsMember, type BotOpsMessage } from '@/api/botops'
+import {
+  botOpsApi,
+  type ActionPayload,
+  type BotOpsBot,
+  type BotOpsMember,
+  type BotOpsMessage,
+  type BotOpsMention,
+} from '@/api/botops'
 
 type Mode = 'group' | 'private'
 interface Target {
@@ -49,6 +56,11 @@ const muteVisible = ref(false)
 const muteTarget = ref<BotOpsMember | null>(null)
 const muteSeconds = ref(600)
 const messageBox = ref<HTMLElement>()
+const pinnedToBottom = ref(true)
+const mentions = ref<BotOpsMention[]>([])
+const quote = ref<BotOpsMessage | null>(null)
+const mentionVisible = ref(false)
+const mentionFilter = ref('')
 
 const CAP_ENTRIES = [
   { key: 'send', label: '发消息' },
@@ -70,7 +82,10 @@ const MUTE_OPTIONS = [
 ]
 const CONFIRM_CLASS = 'botops-confirm'
 
-let stream: EventSource | null = null
+let socket: WebSocket | null = null
+let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+let reconnectDelay = 1000
+let disposed = false
 
 const keyOf = (bot: BotOpsBot) => `${bot.platform}:${bot.bot_id}`
 const currentBot = computed(() => bots.value.find((bot) => keyOf(bot) === selectedKey.value))
@@ -85,9 +100,21 @@ const filteredTargets = computed(() => {
   )
 })
 const canSend = computed(
-  () => !!selectedTargetId.value && !sending.value && (!!draft.value.trim() || attachments.value.length > 0),
+  () =>
+    !!selectedTargetId.value &&
+    !sending.value &&
+    (!!draft.value.trim() || attachments.value.length > 0 || mentions.value.length > 0 || quote.value !== null),
 )
 const isGroup = computed(() => mode.value === 'group')
+const mentionedIds = computed(() => new Set(mentions.value.map((item) => item.user_id)))
+const filteredMembers = computed(() => {
+  const keyword = mentionFilter.value.trim().toLowerCase()
+  if (!keyword) return members.value
+  return members.value.filter((item) => {
+    const name = (item.card || item.nickname || '').toLowerCase()
+    return name.includes(keyword) || item.user_id.includes(keyword)
+  })
+})
 
 function errorText(error: unknown, fallback: string) {
   const code = (error as { code?: string })?.code
@@ -108,6 +135,7 @@ function openImage(source: string) {
 }
 
 async function scrollBottom() {
+  pinnedToBottom.value = true
   await nextTick()
   if (messageBox.value) messageBox.value.scrollTop = messageBox.value.scrollHeight
 }
@@ -117,20 +145,96 @@ function nearBottom() {
   return !element || element.scrollHeight - element.scrollTop - element.clientHeight < 80
 }
 
+function updatePinned() {
+  pinnedToBottom.value = nearBottom()
+}
+
+function scrollBottomIfPinned() {
+  // 懒加载的图片/视频加载完时，只有原本就在底部才跟随；看历史时不能抢滚动位置。
+  if (pinnedToBottom.value) void scrollBottom()
+}
+
 function appendMessage(item: BotOpsMessage) {
   const duplicated = messages.value.some(
     (message) => (item.message_id && message.message_id === item.message_id) || message.id === item.id,
   )
   if (duplicated) return
   const stick = nearBottom()
+  pinnedToBottom.value = stick
   messages.value.push(item)
   if (messages.value.length > 100) messages.value.splice(0, messages.value.length - 100)
   if (stick) void scrollBottom()
 }
 
-function closeStream() {
-  stream?.close()
-  stream = null
+function scheduleReconnect() {
+  if (disposed || reconnectTimer) return
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null
+    connectSocket()
+  }, reconnectDelay)
+  reconnectDelay = Math.min(reconnectDelay * 2, 10000)
+}
+
+function subscribeConversation() {
+  if (!socket || socket.readyState !== WebSocket.OPEN) return
+  const bot = currentBot.value
+  if (!bot || !selectedTargetId.value) return
+  const last = messages.value.length ? messages.value[messages.value.length - 1]!.id : 0
+  socket.send(
+    JSON.stringify({
+      action: 'subscribe',
+      platform: bot.platform,
+      bot_id: bot.bot_id,
+      kind: mode.value,
+      target_id: selectedTargetId.value,
+      after_id: last,
+    }),
+  )
+}
+
+function unsubscribeConversation() {
+  if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ action: 'unsubscribe' }))
+}
+
+function connectSocket() {
+  if (disposed) return
+  if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) return
+  const ws = new WebSocket(botOpsApi.wsUrl())
+  socket = ws
+  ws.onopen = () => {
+    reconnectDelay = 1000
+    subscribeConversation()
+  }
+  ws.onmessage = (event) => {
+    try {
+      const payload = JSON.parse(event.data) as {
+        type?: string
+        kind?: string
+        target_id?: string
+        data?: BotOpsMessage
+      }
+      if (payload.type !== 'message' || !payload.data) return
+      if (payload.kind !== mode.value || payload.target_id !== selectedTargetId.value) return
+      appendMessage(payload.data)
+    } catch {
+      // 忽略无法解析的帧
+    }
+  }
+  ws.onerror = () => ws.close()
+  ws.onclose = () => {
+    if (socket === ws) socket = null
+    scheduleReconnect()
+  }
+}
+
+function closeSocket() {
+  disposed = true
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer)
+    reconnectTimer = null
+  }
+  socket?.close()
+  socket = null
 }
 
 function cacheKey() {
@@ -174,24 +278,6 @@ async function syncMessages() {
   } catch {
     // 后台同步失败不打扰当前界面，SSE 和手动刷新仍可用
   }
-}
-
-function openStream() {
-  closeStream()
-  const bot = currentBot.value
-  if (!bot || !selectedTargetId.value) return
-  const last = messages.value.length ? messages.value[messages.value.length - 1]!.id : 0
-  const source = new EventSource(
-    botOpsApi.streamUrl(bot.platform, bot.bot_id, mode.value, selectedTargetId.value, last),
-  )
-  source.onmessage = (event) => {
-    try {
-      appendMessage(JSON.parse(event.data) as BotOpsMessage)
-    } catch {
-      // 忽略无法解析的帧，等下次重连或刷新
-    }
-  }
-  stream = source
 }
 
 function initialOf(name: string, id: string) {
@@ -299,42 +385,52 @@ async function loadMessages(silent = false) {
 
 async function selectTarget(target: Target) {
   saveCache()
-  closeStream()
+  unsubscribeConversation()
   selectedTargetId.value = target.id
   manualTarget.value = ''
   wholeBan.value = false
+  mentions.value = []
+  quote.value = null
+  members.value = []
   const cached = conversationCache.get(cacheKey())
   if (cached) {
     messages.value = cached.messages
     await nextTick()
     if (messageBox.value) messageBox.value.scrollTop = cached.scrollTop
-    openStream()
+    updatePinned()
+    subscribeConversation()
     void syncMessages()
     return
   }
   messages.value = []
   await loadMessages()
-  openStream()
+  subscribeConversation()
 }
 
 async function onModeChange() {
   saveCache()
-  closeStream()
+  unsubscribeConversation()
   selectedTargetId.value = ''
   messages.value = []
   wholeBan.value = false
   filterText.value = ''
+  mentions.value = []
+  quote.value = null
+  members.value = []
   await loadTargets()
 }
 
 async function onBotChange() {
   saveCache()
-  closeStream()
+  unsubscribeConversation()
   selectedTargetId.value = ''
   messages.value = []
   groups.value = []
   privates.value = []
   wholeBan.value = false
+  mentions.value = []
+  quote.value = null
+  members.value = []
   await loadTargets()
 }
 
@@ -386,6 +482,78 @@ function removeAttachment(index: number) {
   attachments.value.splice(index, 1)
 }
 
+function previewOf(message: BotOpsMessage) {
+  if (message.text) {
+    const text = message.text.replace(/\s+/g, ' ').trim()
+    return text.length > 60 ? `${text.slice(0, 60)}…` : text
+  }
+  const first = message.media?.[0]
+  if (first) return `[${MEDIA_LABELS[first.type]}]`
+  if (message.forward) return '[合并转发]'
+  if (message.images) return '[图片]'
+  return '[消息]'
+}
+
+function quotedMessage(message: BotOpsMessage) {
+  const id = message.reply?.message_id
+  if (!id) return null
+  return messages.value.find((item) => item.message_id === id) || null
+}
+
+function quotedName(message: BotOpsMessage) {
+  return quotedMessage(message)?.user_name || message.reply?.user_name || '原消息'
+}
+
+function quotedPreview(message: BotOpsMessage) {
+  const target = quotedMessage(message)
+  return target ? previewOf(target) : '引用了一条消息'
+}
+
+function fallbackLabel(message: BotOpsMessage) {
+  if (message.images) return '[图片]'
+  if (message.reply) return '[引用消息]'
+  if (message.mentions?.length) return '[提及消息]'
+  return '[媒体消息]'
+}
+
+function startQuote(message: BotOpsMessage) {
+  quote.value = message
+}
+
+function clearQuote() {
+  quote.value = null
+}
+
+async function openMentions() {
+  if (!isGroup.value) return
+  mentionVisible.value = true
+  mentionFilter.value = ''
+  await loadMembers()
+}
+
+function addMention(member: BotOpsMember) {
+  if (mentionedIds.value.has(member.user_id)) return
+  if (mentions.value.length >= 10) {
+    ElMessage.warning('一次最多 @ 10 人')
+    return
+  }
+  mentions.value.push({
+    user_id: member.user_id,
+    name: member.card || member.nickname || member.user_id,
+  })
+}
+
+function removeMention(index: number) {
+  mentions.value.splice(index, 1)
+}
+
+function resetComposer() {
+  draft.value = ''
+  attachments.value = []
+  mentions.value = []
+  quote.value = null
+}
+
 async function send() {
   const bot = currentBot.value
   if (!bot || !canSend.value) return
@@ -401,9 +569,10 @@ async function send() {
       images: pick('image').map((item) => item.data),
       videos: pick('video').map((item) => ({ data: item.data, name: item.name })),
       voices: pick('voice').map((item) => ({ data: item.data, name: item.name })),
+      mentions: mentions.value,
+      reply_to: quote.value?.message_id || undefined,
     })
-    draft.value = ''
-    attachments.value = []
+    resetComposer()
     ElMessage.success('已发送')
     await loadMessages(true)
   } catch (error) {
@@ -540,11 +709,12 @@ async function kick(member: BotOpsMember) {
 
 onMounted(async () => {
   await loadBots()
+  connectSocket()
 })
 
 onUnmounted(() => {
   saveCache()
-  closeStream()
+  closeSocket()
 })
 </script>
 
@@ -690,7 +860,12 @@ onUnmounted(() => {
           />
 
           <template v-else>
-            <div ref="messageBox" v-loading="messagesLoading" class="message-list">
+            <div
+              ref="messageBox"
+              v-loading="messagesLoading"
+              class="message-list"
+              @scroll.passive="updatePinned"
+            >
               <div
                 v-for="message in messages"
                 :key="message.id"
@@ -717,9 +892,19 @@ onUnmounted(() => {
                     >
                       撤回
                     </el-button>
+                    <el-button v-if="!message.recalled" link type="primary" size="small" @click="startQuote(message)">
+                      引用
+                    </el-button>
+                  </div>
+                  <div v-if="message.reply" class="quote-block">
+                    <span class="quote-name">{{ quotedName(message) }}</span>
+                    <span class="quote-text">{{ quotedPreview(message) }}</span>
                   </div>
                   <div v-if="message.text" class="bubble">
                     <div class="bubble-text">{{ message.text }}</div>
+                  </div>
+                  <div v-if="message.forward" class="bubble">
+                    <div class="bubble-text">[合并转发]</div>
                   </div>
                   <template v-for="(item, index) in message.media || []" :key="`${item.type}-${index}`">
                     <img
@@ -729,7 +914,7 @@ onUnmounted(() => {
                       alt="图片消息"
                       title="点击查看原图"
                       class="media-image"
-                      @load="scrollBottom"
+                      @load="scrollBottomIfPinned"
                       @click="openImage(item.src)"
                     />
                     <video
@@ -738,7 +923,7 @@ onUnmounted(() => {
                       controls
                       preload="metadata"
                       class="media-video"
-                      @loadedmetadata="scrollBottom"
+                      @loadedmetadata="scrollBottomIfPinned"
                     />
                     <audio
                       v-else-if="item.type === 'voice' && item.src"
@@ -750,8 +935,11 @@ onUnmounted(() => {
                       <div class="bubble-text">[{{ MEDIA_LABELS[item.type] }}]</div>
                     </div>
                   </template>
-                  <div v-if="!message.text && !(message.media || []).length" class="bubble">
-                    <div class="bubble-text">{{ message.images ? '[图片]' : '[媒体消息]' }}</div>
+                  <div
+                    v-if="!message.text && !(message.media || []).length && !message.forward"
+                    class="bubble"
+                  >
+                    <div class="bubble-text">{{ fallbackLabel(message) }}</div>
                   </div>
                 </div>
               </div>
@@ -763,6 +951,26 @@ onUnmounted(() => {
             </div>
 
             <div class="composer">
+              <div v-if="quote" class="quote-bar">
+                <div class="quote-bar-main">
+                  <span class="quote-bar-name">回复 {{ quote.user_name || quote.user_id }}</span>
+                  <span class="quote-bar-text">{{ previewOf(quote) }}</span>
+                </div>
+                <el-button link @click="clearQuote">取消</el-button>
+              </div>
+              <div v-if="mentions.length" class="mention-chips">
+                <el-tag
+                  v-for="(item, index) in mentions"
+                  :key="item.user_id"
+                  size="small"
+                  type="primary"
+                  effect="light"
+                  closable
+                  @close="removeMention(index)"
+                >
+                  @{{ item.name || item.user_id }}
+                </el-tag>
+              </div>
               <el-input
                 v-model="draft"
                 type="textarea"
@@ -783,6 +991,14 @@ onUnmounted(() => {
                 </el-tag>
               </div>
               <div class="composer-actions">
+                <el-button
+                  size="small"
+                  :icon="User"
+                  :disabled="!isGroup || !selectedTargetId"
+                  @click="openMentions"
+                >
+                  提及
+                </el-button>
                 <el-upload :auto-upload="false" :show-file-list="false" accept="image/*" :on-change="pickImage">
                   <el-button size="small" :icon="Picture">图片</el-button>
                 </el-upload>
@@ -829,6 +1045,31 @@ onUnmounted(() => {
         </el-table-column>
       </el-table>
     </el-drawer>
+
+    <el-dialog v-model="mentionVisible" title="选择要 @ 的成员" width="480px" class="botops-dialog">
+      <el-input v-model="mentionFilter" placeholder="搜索昵称或 QQ 号" clearable />
+      <el-scrollbar height="360px" class="mention-list">
+        <div
+          v-for="member in filteredMembers"
+          :key="member.user_id"
+          class="mention-row"
+          @click="addMention(member)"
+        >
+          <el-avatar :size="28" :src="memberAvatar(member)">
+            {{ initialOf(member.nickname, member.user_id) }}
+          </el-avatar>
+          <div class="mention-info">
+            <span class="mention-name">{{ member.card || member.nickname || member.user_id }}</span>
+            <span class="mention-id">{{ member.user_id }}</span>
+          </div>
+          <el-tag v-if="mentionedIds.has(member.user_id)" size="small" type="success">已选</el-tag>
+        </div>
+        <el-empty v-if="!filteredMembers.length" description="没有匹配的成员" :image-size="48" />
+      </el-scrollbar>
+      <template #footer>
+        <el-button type="primary" @click="mentionVisible = false">完成</el-button>
+      </template>
+    </el-dialog>
 
     <el-dialog v-model="muteVisible" width="440px" class="botops-dialog" align-center>
       <template #header>
@@ -1133,6 +1374,103 @@ onUnmounted(() => {
 .bubble-text {
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+.quote-block {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-width: 100%;
+  margin-bottom: 4px;
+  padding: 5px 10px;
+  border-left: 3px solid var(--color-border);
+  border-radius: 6px;
+  background: var(--color-bg-secondary);
+  color: var(--color-text-secondary);
+  font-size: 12px;
+}
+
+.quote-name {
+  font-weight: 600;
+}
+
+.quote-text {
+  overflow: hidden;
+  color: var(--color-text-tertiary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.quote-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+  padding: 6px 10px;
+  border-left: 3px solid var(--color-primary);
+  border-radius: 6px;
+  background: var(--color-bg-secondary);
+}
+
+.quote-bar-main {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.quote-bar-name {
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.quote-bar-text {
+  overflow: hidden;
+  color: var(--color-text-tertiary);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mention-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.mention-list {
+  margin-top: 10px;
+}
+
+.mention-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+
+  &:hover {
+    background: var(--color-bg-secondary);
+  }
+}
+
+.mention-info {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.mention-name {
+  font-size: 13px;
+}
+
+.mention-id {
+  color: var(--color-text-tertiary);
+  font-size: 11px;
 }
 
 .media-image {

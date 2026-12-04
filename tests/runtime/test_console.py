@@ -122,6 +122,34 @@ class ConsoleTests(unittest.TestCase):
         )
         self.assertEqual(groups.status_code, 503)
 
+    def test_botops_ws_subscribe_and_push(self) -> None:
+        from unittest.mock import patch
+
+        from fxbot.console.routes import botops as botops_route
+
+        store = self.app.state.services.bot_ops
+        target = "ws-test-G"
+        with patch.object(botops_route, "get_console_token", return_value="ws-token"):
+            with self.client.websocket_connect("/fxbot/botops/ws?token=ws-token") as websocket:
+                websocket.send_json(
+                    {
+                        "action": "subscribe",
+                        "platform": "qq",
+                        "bot_id": "102445077",
+                        "kind": "group",
+                        "target_id": target,
+                        "after_id": 0,
+                    }
+                )
+                self.assertEqual(websocket.receive_json()["type"], "subscribed")
+                store.record_outbound(
+                    "qq", "102445077", target, kind="group", message_id="ws-1", text="ws-hi"
+                )
+                message = websocket.receive_json()
+        store.remove_group("qq", "102445077", target)
+        self.assertEqual(message["type"], "message")
+        self.assertEqual(message["data"]["text"], "ws-hi")
+
     def test_stats_endpoints_return_frontend_shapes(self) -> None:
         today = self.client.get("/fxbot/stats/today", headers=self.headers)
         self.assertEqual(today.status_code, 200)

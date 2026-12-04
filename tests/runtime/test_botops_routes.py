@@ -121,6 +121,30 @@ class BotOpsRouteTests(unittest.IsolatedAsyncioTestCase):
         media = self.store.messages("onebot11", "100", "300")[0]["media"]
         self.assertEqual([item["type"] for item in media], ["video", "voice"])
 
+    async def test_send_supports_mentions_and_reply(self) -> None:
+        bot = FakeBot()
+        result = await botops.send_message(
+            request_for(bot, self.store),
+            {
+                "platform": "onebot11",
+                "bot_id": "100",
+                "target_type": "group",
+                "target_id": "300",
+                "text": "看这个",
+                "mentions": [{"user_id": "42", "name": "小明"}],
+                "reply_to": "m0",
+            },
+        )
+        self.assertTrue(result["ok"])
+        segments = bot.calls[0][2].segments
+        self.assertEqual([segment.type for segment in segments], ["reply", "mention", "text"])
+        self.assertEqual(segments[0].data["message_id"], "m0")
+        self.assertEqual(segments[1].data["user_id"], "42")
+        item = self.store.messages("onebot11", "100", "300")[0]
+        self.assertEqual(item["text"], "@小明 看这个")
+        self.assertEqual(item["mentions"], [{"user_id": "42", "name": "小明"}])
+        self.assertEqual(item["reply"], {"message_id": "m0"})
+
     async def test_group_list_merges_live_list(self) -> None:
         bot = FakeBot()
         groups = await botops.list_groups(request_for(bot, self.store), "onebot11", "100")

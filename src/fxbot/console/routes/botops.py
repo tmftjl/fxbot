@@ -8,8 +8,10 @@ import time
 import base64
 import socket
 import asyncio
+import secrets
 import binascii
 import ipaddress
+import contextlib
 from uuid import uuid4
 from typing import Any
 from hashlib import sha256
@@ -19,7 +21,7 @@ from urllib.request import Request as UrlRequest, urlopen
 
 from PIL import Image
 from loguru import logger
-from fastapi import Depends, Request, APIRouter, HTTPException
+from fastapi import Depends, Request, APIRouter, WebSocket, HTTPException, WebSocketDisconnect
 from fastapi.responses import FileResponse, StreamingResponse
 
 from ..auth import sse_auth, bearer_auth, get_console_token
@@ -32,6 +34,8 @@ from ..dependencies import runtime_for
 router = APIRouter(prefix="/botops", tags=["fxbot-botops"], dependencies=[Depends(bearer_auth)])
 # 图片由 img 标签直接加载，不能带 Authorization 头，单独用查询参数令牌鉴权。
 media_router = APIRouter(prefix="/botops", tags=["fxbot-botops-media"], dependencies=[Depends(sse_auth)])
+# WebSocket 在握手阶段用查询参数鉴权，不经过 HTTP Bearer 依赖。
+ws_router = APIRouter(prefix="/botops", tags=["fxbot-botops-ws"])
 
 MAX_IMAGES = 3
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
@@ -421,13 +425,17 @@ async def get_media(name: str, thumb: int = 0) -> FileResponse:
     return FileResponse(path)
 
 
-def _stream_item(item: dict[str, Any], bot: Any, token: str) -> str:
+def _client_message(item: dict[str, Any], bot: Any, token: str) -> dict[str, Any]:
     data = {key: value for key, value in item.items() if key != "media"}
     data["media"] = [
         entry for value in item.get("media", []) if (entry := _media_entry(value, token))
     ]
     data["can_recall"] = bool(bot is not None and _can_recall(bot, item))
-    return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
+    return data
+
+
+def _stream_item(item: dict[str, Any], bot: Any, token: str) -> str:
+    return f"data: {json.dumps(_client_message(item, bot, token), ensure_ascii=False)}\n\n"
 
 
 @media_router.get("/stream")
@@ -476,6 +484,116 @@ async def stream_messages(
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@ws_router.websocket("/ws")
+async def botops_ws(websocket: WebSocket, token: str = "") -> None:
+    """页面级 WebSocket：一条连接上通过 subscribe 切换会话。"""
+    expected = get_console_token()
+    if not token or not secrets.compare_digest(token.encode(), expected.encode()):
+        await websocket.close(code=1008)
+        return
+    await websocket.accept()
+    services = websocket.app.state.services
+    store = services.bot_ops
+    online = services.application.bots
+    receive = asyncio.create_task(websocket.receive_json())
+    queue_task: asyncio.Task | None = None
+    queue: asyncio.Queue | None = None
+    subscription: tuple[str, str, str, str] | None = None
+    bot = None
+
+    async def send_message(item: dict[str, Any]) -> None:
+        kind = subscription[2] if subscription is not None else None
+        target_id = subscription[3] if subscription is not None else None
+        await websocket.send_json(
+            {
+                "type": "message",
+                "kind": kind,
+                "target_id": target_id,
+                "data": _client_message(item, bot, token),
+            }
+        )
+
+    try:
+        while True:
+            tasks = {receive}
+            if queue_task is not None:
+                tasks.add(queue_task)
+            done, _ = await asyncio.wait(tasks, timeout=15, return_when=asyncio.FIRST_COMPLETED)
+            if not done:
+                await websocket.send_json({"type": "ping"})
+                continue
+            if receive in done:
+                try:
+                    payload = receive.result()
+                except (WebSocketDisconnect, ValueError, RuntimeError):
+                    break
+                receive = asyncio.create_task(websocket.receive_json())
+                action = str(payload.get("action") or "") if isinstance(payload, dict) else ""
+                if action == "subscribe":
+                    platform = str(payload.get("platform") or "")
+                    bot_id = str(payload.get("bot_id") or "")
+                    kind = str(payload.get("kind") or "group")
+                    target_id = str(payload.get("target_id") or "")
+                    try:
+                        after_id = int(payload.get("after_id") or 0)
+                    except (TypeError, ValueError):
+                        after_id = 0
+                    if kind not in {"group", "private"} or not platform or not bot_id or not target_id:
+                        await websocket.send_json({"type": "error", "detail": "订阅参数无效"})
+                        continue
+                    if queue_task is not None:
+                        queue_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await queue_task
+                        queue_task = None
+                    if queue is not None and subscription is not None:
+                        store.unsubscribe(*subscription, queue)
+                    queue = store.subscribe(platform, bot_id, kind, target_id)
+                    subscription = (platform, bot_id, kind, target_id)
+                    bot = next(
+                        (item for item in online if (item.platform, item.bot_id) == (platform, bot_id)),
+                        None,
+                    )
+                    for item in reversed(
+                        store.messages(platform, bot_id, target_id, kind=kind, limit=100)
+                    ):
+                        if item["id"] > after_id:
+                            await send_message(item)
+                    await websocket.send_json({"type": "subscribed"})
+                    queue_task = asyncio.create_task(queue.get())
+                elif action == "unsubscribe":
+                    if queue_task is not None:
+                        queue_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await queue_task
+                        queue_task = None
+                    if queue is not None and subscription is not None:
+                        store.unsubscribe(*subscription, queue)
+                    queue = None
+                    subscription = None
+                    bot = None
+                    await websocket.send_json({"type": "unsubscribed"})
+                elif action == "ping":
+                    await websocket.send_json({"type": "pong"})
+                continue
+            if queue_task is not None and queue_task in done:
+                try:
+                    item = queue_task.result()
+                except (asyncio.CancelledError, WebSocketDisconnect):
+                    queue_task = None
+                    continue
+                await send_message(item)
+                queue_task = asyncio.create_task(queue.get()) if queue is not None else None
+    except (WebSocketDisconnect, RuntimeError):
+        pass
+    finally:
+        receive.cancel()
+        if queue_task is not None:
+            queue_task.cancel()
+        if queue is not None and subscription is not None:
+            store.unsubscribe(*subscription, queue)
 
 
 @router.get("/members")
@@ -548,6 +666,17 @@ async def send_message(request: Request, payload: dict[str, Any]) -> dict[str, A
     target_type = str(payload.get("target_type") or "group")
     target_id = str(payload.get("target_id") or "").strip()
     text = str(payload.get("text") or "").strip()
+    reply_to = str(payload.get("reply_to") or "").strip()
+    raw_mentions = payload.get("mentions") or []
+    mentions: list[dict[str, str]] = []
+    if isinstance(raw_mentions, list):
+        for item in raw_mentions[:10]:
+            if not isinstance(item, dict):
+                continue
+            user_id = str(item.get("user_id") or "").strip()
+            if not user_id:
+                continue
+            mentions.append({"user_id": user_id, "name": str(item.get("name") or "")})
     images = _images(payload.get("images"))
     videos = _decode_files(payload.get("videos"), MAX_VIDEOS, MAX_VIDEO_BYTES, "视频", "video.mp4")
     voices = _decode_files(payload.get("voices"), MAX_VOICES, MAX_VOICE_BYTES, "语音", "voice.ogg")
@@ -555,11 +684,16 @@ async def send_message(request: Request, payload: dict[str, Any]) -> dict[str, A
         raise HTTPException(status_code=400, detail="target_type 必须是 group 或 private")
     if not target_id:
         raise HTTPException(status_code=400, detail="缺少发送目标")
-    if not text and not images and not videos and not voices:
+    if not text and not images and not videos and not voices and not mentions and not reply_to:
         raise HTTPException(status_code=400, detail="消息不能为空")
     bot = _find_bot(request, platform, bot_id)
     target = SessionTarget(platform, bot_id, target_type, target_id)
-    segments = [MessageSegment.text(text)] if text else []
+    segments: list[MessageSegment] = []
+    if reply_to:
+        segments.append(MessageSegment.reply(reply_to))
+    segments.extend(MessageSegment.mention(item["user_id"], item["name"]) for item in mentions)
+    if text:
+        segments.append(MessageSegment.text(text))
     segments.extend(MessageSegment.image(data) for data in images)
     segments.extend(MessageSegment("video", {"file": data, "name": name}) for data, name in videos)
     segments.extend(MessageSegment("voice", {"file": data, "name": name}) for data, name in voices)
@@ -573,6 +707,7 @@ async def send_message(request: Request, payload: dict[str, Any]) -> dict[str, A
         if images or videos or voices
         else []
     )
+    display = "".join(f"@{item['name'] or item['user_id']} " for item in mentions) + text
     await asyncio.to_thread(
         runtime_for(request).bot_ops.record_outbound,
         platform,
@@ -580,9 +715,11 @@ async def send_message(request: Request, payload: dict[str, Any]) -> dict[str, A
         target_id,
         kind=target_type,
         message_id=message_id,
-        text=text,
+        text=display.strip(),
         images=len(images),
         media=stored,
+        mentions=mentions,
+        reply={"message_id": reply_to} if reply_to else None,
     )
     logger.info("[BotOps] {}:{} 发送消息到 {}:{}", platform, bot_id, target_type, target_id)
     return {"ok": True, "message_id": message_id}

@@ -37,6 +37,11 @@ export interface BotOpsMedia {
   thumb?: string
 }
 
+export interface BotOpsMention {
+  user_id: string
+  name: string
+}
+
 export interface BotOpsMessage {
   id: number
   message_id: string | null
@@ -49,6 +54,9 @@ export interface BotOpsMessage {
   direction: 'in' | 'out'
   can_recall: boolean
   media: BotOpsMedia[]
+  mentions?: BotOpsMention[]
+  reply?: { message_id: string; user_name?: string } | null
+  forward?: boolean
 }
 
 export interface UploadedFile {
@@ -65,6 +73,8 @@ export interface SendPayload {
   images?: string[]
   videos?: UploadedFile[]
   voices?: UploadedFile[]
+  mentions?: BotOpsMention[]
+  reply_to?: string
 }
 
 export interface BotOpsPrivate {
@@ -126,15 +136,8 @@ export const botOpsApi = {
   send: (payload: SendPayload) =>
     api.post<{ ok: boolean; message_id: string }>('/botops/send', payload, { timeout: 180000 }),
   action: (payload: ActionPayload) => api.post<{ ok: boolean }>('/botops/action', payload),
-  streamUrl: (platform: string, botId: string, kind: 'group' | 'private', targetId: string, afterId: number) => {
-    const params = new URLSearchParams({
-      platform,
-      bot_id: botId,
-      kind,
-      target_id: targetId,
-      after_id: String(afterId),
-      token: getToken(),
-    })
-    return `/fxbot/botops/stream?${params.toString()}`
+  wsUrl: () => {
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+    return `${protocol}//${window.location.host}/fxbot/botops/ws?token=${encodeURIComponent(getToken())}`
   },
 }

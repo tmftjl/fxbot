@@ -172,6 +172,7 @@ def create_app(settings: Settings, services: Runtime | None = None) -> FastAPI:
             bots.router,
             botops.router,
             botops.media_router,
+            botops.ws_router,
             logs.router,
             config.router,
             adapters.router,

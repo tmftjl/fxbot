@@ -109,6 +109,100 @@ class BotOpsStoreTests(unittest.TestCase):
         self.assertEqual(messages[0]["user_name"], "Bot")
         self.assertEqual(messages[0]["direction"], "out")
 
+    def test_outbound_local_video_is_linked_for_playback(self) -> None:
+        from unittest.mock import patch
+
+        from fxbot.runtime import bot_ops
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.mp4"
+            source.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+            media_dir = root / "botops"
+            media_dir.mkdir()
+            with patch.object(bot_ops, "cache_dir", return_value=media_dir):
+                self.store._record_send_sync(
+                    bot_ops.Outbound(
+                        platform="qq",
+                        bot_id="102445077",
+                        kind="group",
+                        target_id="G",
+                        text="",
+                        message_id="out-video",
+                        images=0,
+                        sources=[("video", source)],
+                    )
+                )
+            media = self.store.messages("qq", "102445077", "G")[0]["media"]
+            self.assertEqual(media[0]["type"], "video")
+            self.assertTrue(media[0]["src"].startswith("local:"))
+            name = media[0]["src"].split(":", 1)[1]
+            self.assertTrue((media_dir / name).is_file())
+
+    def test_file_uri_media_is_linked_for_playback(self) -> None:
+        from unittest.mock import patch
+
+        from fxbot.runtime import bot_ops
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.mp4"
+            source.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+            media_dir = root / "botops"
+            media_dir.mkdir()
+            with patch.object(bot_ops, "cache_dir", return_value=media_dir):
+                self.store._record_send_sync(
+                    bot_ops.Outbound(
+                        platform="onebot11",
+                        bot_id="100",
+                        kind="group",
+                        target_id="300",
+                        text="",
+                        message_id="out-uri",
+                        images=0,
+                        sources=[("video", source.resolve().as_uri())],
+                    )
+                )
+            media = self.store.messages("onebot11", "100", "300")[0]["media"]
+            self.assertEqual(media[0]["type"], "video")
+            self.assertTrue(media[0]["src"].startswith("local:"))
+
+    def test_mentions_reply_and_forward_are_recorded(self) -> None:
+        event = group_event("m10", text="")
+        event.message.segments = [
+            MessageSegment.reply("m1"),
+            MessageSegment.mention("42", "小明"),
+            MessageSegment.text("你好"),
+            MessageSegment("forward", {}),
+        ]
+        self.store._record(event)
+        item = self.store.messages("onebot11", "100", "300")[0]
+        self.assertEqual(item["text"], "@小明 你好")
+        self.assertEqual(item["mentions"], [{"user_id": "42", "name": "小明"}])
+        self.assertEqual(item["reply"], {"message_id": "m1"})
+        self.assertTrue(item["forward"])
+
+    def test_outbound_mention_and_reply_are_recorded(self) -> None:
+        from fxbot.runtime.bot_ops import Outbound
+
+        self.store._record_send_sync(
+            Outbound(
+                platform="qq",
+                bot_id="102445077",
+                kind="group",
+                target_id="G",
+                text="@小明 你好",
+                message_id="out-mention",
+                images=0,
+                sources=[],
+                mentions=[{"user_id": "42", "name": "小明"}],
+                reply={"message_id": "m1"},
+            )
+        )
+        item = self.store.messages("qq", "102445077", "G")[0]
+        self.assertEqual(item["mentions"], [{"user_id": "42", "name": "小明"}])
+        self.assertEqual(item["reply"], {"message_id": "m1"})
+
     def test_private_message_is_recorded_separately(self) -> None:
         private = Event(
             None,
