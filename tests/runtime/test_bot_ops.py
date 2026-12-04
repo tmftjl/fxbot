@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
+from hashlib import sha256
 from pathlib import Path
 from datetime import datetime, timezone
 from dataclasses import replace
@@ -236,6 +238,37 @@ class BotOpsStoreTests(unittest.TestCase):
         self.assertEqual(item["reply"]["index"], "MSG_QUOTED")
         self.assertEqual(item["reply"]["message_id"], "REFIDX_QUOTED")
         self.assertEqual(item["reply"]["user_name"], "作者")
+
+    def test_prune_media_cache_keeps_only_referenced_files(self) -> None:
+        from unittest.mock import patch
+
+        from fxbot.runtime import bot_ops
+
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory) / "botops"
+            (cache / "thumbs").mkdir(parents=True)
+            referenced = cache / "ref.jpg"
+            orphan = cache / "orphan.jpg"
+            url = "https://example.com/a.png"
+            digest = sha256(url.encode("utf-8")).hexdigest()
+            proxied = cache / f"{digest}.png"
+            thumb = cache / "thumbs" / f"{digest}.jpg"
+            orphan_thumb = cache / "thumbs" / "old.jpg"
+            for path in (referenced, orphan, proxied, thumb, orphan_thumb):
+                path.write_bytes(b"x")
+            for path in (orphan, orphan_thumb):
+                os.utime(path, (0, 0))
+            with patch.object(bot_ops, "cache_dir", return_value=cache):
+                self.store.record_outbound(
+                    "qq", "1", "G", message_id="m", media=["local:ref.jpg", url]
+                )
+                removed = self.store.prune_media_cache()
+            self.assertFalse(orphan.exists())
+            self.assertFalse(orphan_thumb.exists())
+            self.assertTrue(referenced.exists())
+            self.assertTrue(proxied.exists())
+            self.assertTrue(thumb.exists())
+            self.assertGreaterEqual(removed, 2)
 
     def test_private_message_is_recorded_separately(self) -> None:
         private = Event(

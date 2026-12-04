@@ -38,7 +38,8 @@ media_router = APIRouter(prefix="/botops", tags=["fxbot-botops-media"], dependen
 ws_router = APIRouter(prefix="/botops", tags=["fxbot-botops-ws"])
 
 MAX_IMAGES = 3
-MAX_IMAGE_BYTES = 8 * 1024 * 1024
+MAX_IMAGE_BYTES = 32 * 1024 * 1024
+MAX_PROXY_BYTES = 32 * 1024 * 1024
 MAX_VIDEOS = 1
 MAX_VIDEO_BYTES = 30 * 1024 * 1024
 MAX_VOICES = 1
@@ -101,9 +102,9 @@ def _cache_media(source: str) -> Path:
         final = response.geturl()
         if final != source:
             _public_url(final)
-        data = response.read(MAX_IMAGE_BYTES + 1)
-    if len(data) > MAX_IMAGE_BYTES:
-        raise HTTPException(status_code=400, detail="图片不能超过 8MB")
+        data = response.read(MAX_PROXY_BYTES + 1)
+    if len(data) > MAX_PROXY_BYTES:
+        raise HTTPException(status_code=400, detail="图片不能超过 32MB")
     if not data:
         raise HTTPException(status_code=400, detail="图片内容为空")
     path = directory / f"{digest}{_media_ext(data)}"
@@ -211,7 +212,7 @@ def _images(values: object) -> list[bytes]:
         if not data:
             continue
         if len(data) > MAX_IMAGE_BYTES:
-            raise HTTPException(status_code=400, detail="单张图片不能超过 8MB")
+            raise HTTPException(status_code=400, detail="单张图片不能超过 32MB")
         result.append(data)
     return result
 

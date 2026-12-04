@@ -11,6 +11,7 @@ import sqlite3
 import threading
 from uuid import uuid4
 from typing import Any
+from hashlib import sha256
 from pathlib import Path
 from collections import deque
 from dataclasses import field, dataclass
@@ -30,6 +31,9 @@ MESSAGES_PER_TARGET = 100
 
 TARGET_WRITE_INTERVAL = 60.0
 """同一目标最多每分钟写一次 SQLite，避免每条消息都落库。"""
+
+CACHE_CLEAN_INTERVAL = 86400
+"""BotOps 媒体缓存每天清理一次，只保留当前内存消息还引用的文件。"""
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS botops_targets (
@@ -210,6 +214,7 @@ class BotOpsStore:
         self.path = path or (data_dir("db") / DATABASE_NAME)
         self._queue: asyncio.Queue[Any] | None = None
         self._writer: asyncio.Task | None = None
+        self._cleanup: asyncio.Task | None = None
         self._dropped = 0
         self._lock = threading.Lock()
         self._messages: dict[tuple[str, str, str, str], deque[dict[str, Any]]] = {}
@@ -263,11 +268,15 @@ class BotOpsStore:
         self._loop = asyncio.get_running_loop()
         self._queue = asyncio.Queue(maxsize=2000)
         self._writer = application.spawn(self._run(), name="bot-ops-writer")
+        self._cleanup = application.spawn(self._cleanup_loop(), name="bot-ops-cleanup")
 
     async def stop(self) -> None:
-        task, self._writer = self._writer, None
+        writer, self._writer = self._writer, None
+        cleanup, self._cleanup = self._cleanup, None
         self._queue = None
-        if task is not None and not task.done():
+        for task in (writer, cleanup):
+            if task is None or task.done():
+                continue
             task.cancel()
             try:
                 await task
@@ -289,6 +298,17 @@ class BotOpsStore:
                 logger.opt(exception=True).warning("[BotOps] 记录会话消息失败")
             finally:
                 queue.task_done()
+
+    async def _cleanup_loop(self) -> None:
+        """每天清理一次媒体缓存；消息只留 100 条，没人引用的文件没有价值。"""
+        while True:
+            try:
+                removed = await asyncio.to_thread(self.prune_media_cache)
+                if removed:
+                    logger.info("[BotOps] 清理媒体缓存 {} 个", removed)
+            except Exception:
+                logger.opt(exception=True).warning("[BotOps] 清理媒体缓存失败")
+            await asyncio.sleep(CACHE_CLEAN_INTERVAL)
 
     async def capture(self, event: Event) -> bool:
         """路由前置钩子：只入队，写库慢时不阻塞消息分发。"""
@@ -574,6 +594,36 @@ class BotOpsStore:
                 for item in bucket:
                     if item["message_id"] == message_id:
                         item["recalled"] = 1
+
+    def prune_media_cache(self) -> int:
+        """删除没有被当前内存消息引用的媒体文件；刚写入的文件留 10 分钟宽限。"""
+        directory = cache_dir("botops")
+        keep: set[str] = set()
+        with self._lock:
+            for bucket in self._messages.values():
+                for item in bucket:
+                    for value in item.get("media", ()):
+                        source = value if isinstance(value, str) else str(value.get("src") or "")
+                        if source.startswith("local:"):
+                            keep.add(Path(source.removeprefix("local:")).stem)
+                        elif source.startswith(("http://", "https://")):
+                            keep.add(sha256(source.encode("utf-8")).hexdigest())
+        removed = 0
+        now = time.time()
+        for folder in (directory, directory / "thumbs"):
+            if not folder.is_dir():
+                continue
+            for path in folder.iterdir():
+                if not path.is_file() or path.stem in keep:
+                    continue
+                try:
+                    if now - path.stat().st_mtime < 600:
+                        continue
+                    path.unlink()
+                    removed += 1
+                except OSError:
+                    continue
+        return removed
 
     # ---------- 目标持久化 ----------
 

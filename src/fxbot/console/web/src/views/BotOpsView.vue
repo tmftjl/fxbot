@@ -9,6 +9,7 @@ import {
   type BotOpsBot,
   type BotOpsMember,
   type BotOpsMessage,
+  type BotOpsMedia,
   type BotOpsMention,
 } from '@/api/botops'
 
@@ -143,6 +144,14 @@ function formatTime(timestamp: number) {
 
 function openImage(source: string) {
   window.open(source, '_blank', 'noopener')
+}
+
+function onImageError(item: BotOpsMedia) {
+  if (item.thumb && item.thumb !== item.src) {
+    item.thumb = undefined
+    return
+  }
+  item.src = ''
 }
 
 async function scrollBottom() {
@@ -484,7 +493,7 @@ function pickMedia(file: UploadFile, kind: MediaKind) {
   const raw = file.raw
   if (!raw) return
   const count = attachments.value.filter((item) => item.kind === kind).length
-  const limits = { image: [3, 8], video: [1, 30], voice: [1, 10] } as const
+  const limits = { image: [3, 32], video: [1, 30], voice: [1, 10] } as const
   const [maxCount, maxMb] = limits[kind]
   if (count >= maxCount) {
     ElMessage.warning(`最多发送 ${maxCount} 个${MEDIA_LABELS[kind]}`)
@@ -1020,6 +1029,7 @@ onUnmounted(() => {
                       title="点击查看原图"
                       class="media-image"
                       @load="scrollBottomIfPinned"
+                      @error="onImageError(item)"
                       @click="openImage(item.src)"
                     />
                     <video
