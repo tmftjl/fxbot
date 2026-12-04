@@ -54,6 +54,7 @@ interface ChatRecordQuote {
 interface ChatRecordNode {
   index: number
   sender: string
+  user_id?: string
   text: string
   attachments: ChatRecordAttachment[]
   quotes: ChatRecordQuote[]
@@ -351,8 +352,11 @@ function canRecall(message: BotOpsMessage) {
 
 function targetAvatar(target?: Target) {
   const bot = currentBot.value
-  if (!bot || !target || mode.value !== 'private') return ''
-  return userAvatar(bot.platform, bot.bot_id, target.id)
+  if (!bot || !target) return ''
+  if (mode.value === 'private') return userAvatar(bot.platform, bot.bot_id, target.id)
+  // QQ 官方群没有群头像接口，只能用群名首字；OneBot 群号可以拼 QQ 群头像。
+  if (bot.platform.startsWith('onebot')) return `https://p.qlogo.cn/gh/${target.id}/${target.id}/100`
+  return ''
 }
 
 function isPinned(target: Target) {
@@ -623,6 +627,7 @@ function nodesFromForward(nodes: BotOpsForwardNode[]): ChatRecordNode[] {
   return nodes.map((node, index) => ({
     index: index + 1,
     sender: node.name || node.user_id || '未知用户',
+    user_id: node.user_id || '',
     text: node.text || '',
     attachments: (node.media || [])
       .filter((item) => /^https?:/i.test(item.src))
@@ -635,25 +640,49 @@ function nodesFromForward(nodes: BotOpsForwardNode[]): ChatRecordNode[] {
   }))
 }
 
+function recordAvatar(node: ChatRecordNode) {
+  const bot = currentBot.value
+  if (!bot || !node.user_id) return ''
+  return userAvatar(bot.platform, bot.bot_id, node.user_id)
+}
+
+async function resolveRecordSenders() {
+  const bot = currentBot.value
+  if (!isGroup.value || !bot || bot.platform === 'qq') return
+  if (recordNodes.value.every((node) => node.user_id)) return
+  await loadMembers()
+  const byName = new Map<string, BotOpsMember>()
+  for (const member of members.value) {
+    if (member.card) byName.set(member.card, member)
+    if (member.nickname) byName.set(member.nickname, member)
+  }
+  for (const node of recordNodes.value) {
+    if (node.user_id) continue
+    const member = byName.get(node.sender)
+    if (member) node.user_id = member.user_id
+  }
+}
+
 async function openChatRecord(message: BotOpsMessage) {
   recordTitle.value = `${message.user_name || message.user_id} 的聊天记录`
   recordNodes.value = []
   recordVisible.value = true
-  if (message.forward_id) {
-    const bot = currentBot.value
-    if (!bot) return
-    recordLoading.value = true
-    try {
+  recordLoading.value = true
+  try {
+    if (message.forward_id) {
+      const bot = currentBot.value
+      if (!bot) return
       const data = await botOpsApi.forward(bot.platform, bot.bot_id, message.forward_id)
       recordNodes.value = nodesFromForward(data.nodes)
-    } catch (error) {
-      ElMessage.error(errorText(error, '读取合并转发失败'))
-    } finally {
-      recordLoading.value = false
+    } else {
+      recordNodes.value = parseChatRecord(message.text || '')
     }
-    return
+    await resolveRecordSenders()
+  } catch (error) {
+    ElMessage.error(errorText(error, '读取聊天记录失败'))
+  } finally {
+    recordLoading.value = false
   }
-  recordNodes.value = parseChatRecord(message.text || '')
 }
 
 function recordImageUrl(url: string) {
@@ -1329,7 +1358,7 @@ onUnmounted(() => {
     >
       <div v-loading="recordLoading" class="record-viewer">
         <div v-for="node in recordNodes" :key="node.index" class="record-node">
-          <el-avatar :size="30" class="record-avatar">
+          <el-avatar :size="30" :src="recordAvatar(node)" class="record-avatar">
             {{ initialOf(node.sender, String(node.index)) }}
           </el-avatar>
           <div class="record-body">
