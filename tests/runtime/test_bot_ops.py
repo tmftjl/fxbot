@@ -294,6 +294,17 @@ class BotOpsStoreTests(unittest.TestCase):
         self.assertEqual(reply["text"], "被引用的原文")
         self.assertEqual(reply["user_name"], "甲")
 
+    def test_chat_record_flag_comes_from_qq_message_type(self) -> None:
+        event = replace(
+            group_event("m40", text="[群聊的聊天记录]\n=== 消息 1 ===\n[发送者] 甲"),
+            metadata={"qq_message_type": 102},
+        )
+        self.store._record(event)
+        self.store._record(group_event("m41", text="[群聊的聊天记录] 假消息"))
+        messages = self.store.messages("onebot11", "100", "300")
+        self.assertTrue(messages[1]["chat_record"])
+        self.assertFalse(messages[0]["chat_record"])
+
     def test_private_message_is_recorded_separately(self) -> None:
         private = Event(
             None,

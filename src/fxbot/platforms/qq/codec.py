@@ -417,6 +417,8 @@ def parse_event(payload: dict, *, bot_id: str, bot_user_id: str = "", bot_userna
     if role is not None and role not in {"member", "admin", "owner"}:
         raise ValueError("QQ 群成员角色无效")
     metadata = {"qq_event_type": event_type, "qq_data": raw_data}
+    if data.get("message_type") is not None:
+        metadata["qq_message_type"] = data["message_type"]
     if target.kind == "group" and role is not None:
         metadata["sender_role"] = role
     if event_type in {"AT_MESSAGE_CREATE", "MESSAGE_CREATE", "DIRECT_MESSAGE_CREATE"}:

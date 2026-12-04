@@ -59,6 +59,7 @@ export interface BotOpsMessage {
   reply?: { message_id: string; user_name?: string; index?: string; text?: string } | null
   forward?: boolean
   forward_id?: string
+  chat_record?: boolean
   msg_idx?: string
 }
 

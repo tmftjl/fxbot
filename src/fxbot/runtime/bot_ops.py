@@ -534,6 +534,7 @@ class BotOpsStore:
                 source = segment.data.get("url") or segment.data.get("file")
                 value = _media_value(source, media_kind)
                 media.append(value if value is not None else {"type": media_kind, "src": ""})
+        chat_record = str(event.metadata.get("qq_message_type") or "") == "102"
         forward_id = next(
             (
                 str(segment.data["id"])
@@ -562,6 +563,7 @@ class BotOpsStore:
                 reply=reply,
                 forward=forward,
                 forward_id=forward_id,
+                chat_record=chat_record,
                 msg_idx=_message_index(event),
             )
 
@@ -584,6 +586,7 @@ class BotOpsStore:
         reply: dict[str, str] | None = None,
         forward: bool = False,
         forward_id: str = "",
+        chat_record: bool = False,
         msg_idx: str = "",
     ) -> None:
         key = (platform, bot_id, kind, target_id)
@@ -610,6 +613,7 @@ class BotOpsStore:
                 "reply": reply,
                 "forward": forward,
                 "forward_id": forward_id,
+                "chat_record": chat_record,
                 "msg_idx": msg_idx,
             }
             bucket.append(item)

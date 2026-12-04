@@ -556,7 +556,12 @@ function removeAttachment(index: number) {
 }
 
 function isChatRecord(message: BotOpsMessage) {
-  return (message.text || '').trimStart().startsWith('[群聊的聊天记录]')
+  return message.chat_record === true
+}
+
+function chatRecordTitle(message: BotOpsMessage) {
+  const first = (message.text || '').split(/\r?\n/, 1)[0]?.trim() || ''
+  return /^\[[^\]]*的聊天记录\]$/.test(first) ? first : '[聊天记录]'
 }
 
 function chatRecordCount(message: BotOpsMessage) {
@@ -699,7 +704,7 @@ function onRecordImageError(event: Event) {
 }
 
 function previewOf(message: BotOpsMessage) {
-  if (isChatRecord(message)) return '[群聊的聊天记录]'
+  if (isChatRecord(message)) return chatRecordTitle(message)
   if (message.text) {
     const text = message.text.replace(/\s+/g, ' ').trim()
     return text.length > 60 ? `${text.slice(0, 60)}…` : text
@@ -1198,7 +1203,7 @@ onUnmounted(() => {
                     class="bubble chat-record-card"
                     @click="openChatRecord(message)"
                   >
-                    <div class="bubble-text chat-record-title">[群聊的聊天记录]</div>
+                    <div class="bubble-text chat-record-title">{{ chatRecordTitle(message) }}</div>
                     <div class="chat-record-sub">{{ chatRecordCount(message) }} 条消息 · 点击查看</div>
                   </div>
                   <div

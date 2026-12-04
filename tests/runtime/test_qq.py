@@ -174,6 +174,12 @@ class QQCodecTests(unittest.TestCase):
         event = parse_event(source, bot_id=APP_ID)
         self.assertEqual(event.message.plain_text(), "[表情:14]")
 
+    def test_message_type_is_exposed_in_metadata(self):
+        source = payload()
+        source["d"]["message_type"] = 102
+        event = parse_event(source, bot_id=APP_ID)
+        self.assertEqual(event.metadata["qq_message_type"], 102)
+
     def test_media_and_reference_are_normalized(self):
         source = payload("MESSAGE_CREATE")
         source["d"].update(
