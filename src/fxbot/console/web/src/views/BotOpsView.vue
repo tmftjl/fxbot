@@ -127,7 +127,14 @@ function errorText(error: unknown, fallback: string) {
 
 function formatTime(timestamp: number) {
   if (!timestamp) return ''
-  return new Date(timestamp * 1000).toLocaleString('zh-CN', { hour12: false })
+  return new Date(timestamp * 1000).toLocaleString('zh-CN', {
+    year: 'numeric',
+    month: 'numeric',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  })
 }
 
 function openImage(source: string) {
@@ -520,6 +527,21 @@ function startQuote(message: BotOpsMessage) {
   quote.value = message
 }
 
+function mentionSender(message: BotOpsMessage) {
+  if (!isGroup.value || message.direction !== 'in' || !message.user_id) return
+  if (mentionedIds.value.has(message.user_id)) {
+    ElMessage.info('已经 @ 过这个成员了')
+    return
+  }
+  if (mentions.value.length >= 10) {
+    ElMessage.warning('一次最多 @ 10 人')
+    return
+  }
+  const name = message.user_name || message.user_id
+  mentions.value.push({ user_id: message.user_id, name })
+  ElMessage.success(`已添加 @${name}`)
+}
+
 function clearQuote() {
   quote.value = null
 }
@@ -894,6 +916,16 @@ onUnmounted(() => {
                     </el-button>
                     <el-button v-if="!message.recalled" link type="primary" size="small" @click="startQuote(message)">
                       引用
+                    </el-button>
+                    <el-button
+                      v-if="isGroup && message.direction === 'in' && !message.recalled"
+                      link
+                      type="primary"
+                      size="small"
+                      title="直接 @ 该成员"
+                      @click="mentionSender(message)"
+                    >
+                      @
                     </el-button>
                   </div>
                   <div v-if="message.reply" class="quote-block">
@@ -1333,10 +1365,16 @@ onUnmounted(() => {
 .bubble-meta {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   margin-bottom: 4px;
   color: var(--color-text-tertiary);
   font-size: 11px;
+}
+
+.bubble-meta :deep(.el-button) {
+  height: auto;
+  margin-left: 0;
+  padding: 0 2px;
 }
 
 .sender {
