@@ -25,7 +25,7 @@ from fastapi import Depends, Request, APIRouter, WebSocket, HTTPException, WebSo
 from fastapi.responses import FileResponse, StreamingResponse
 
 from ..auth import sse_auth, bearer_auth, get_console_token
-from ...core import Message, SessionTarget, MessageSegment
+from ...core import Message, Capability, SessionTarget, MessageSegment
 from ...core.types import UnsupportedCapability
 from ...core.errors import BotOffline, ActionFailed
 from ...utils.paths import cache_dir
@@ -395,6 +395,24 @@ async def list_privates(request: Request, platform: str, bot_id: str) -> dict[st
     """返回收到过私聊消息的用户，QQ 官方的 user_id 就是 openid。"""
     store = runtime_for(request).bot_ops
     return {"privates": await asyncio.to_thread(store.privates, platform, bot_id)}
+
+
+@router.get("/forward")
+async def read_forward(request: Request, platform: str, bot_id: str, forward_id: str) -> dict[str, Any]:
+    """按需展开 OneBot 合并转发；QQ 官方没有读取能力。"""
+    bot = _find_bot(request, platform, bot_id)
+    if Capability.FORWARD not in bot.capabilities or not forward_id.strip():
+        raise HTTPException(status_code=409, detail="当前平台不支持展开合并转发")
+    try:
+        nodes = await asyncio.wait_for(
+            bot.capabilities.require(Capability.FORWARD).get_forward_messages(forward_id.strip()),
+            timeout=15,
+        )
+    except UnsupportedCapability:
+        raise HTTPException(status_code=409, detail="当前平台不支持展开合并转发") from None
+    except Exception as error:
+        raise HTTPException(status_code=502, detail="读取合并转发失败，可能已过期") from error
+    return {"nodes": nodes}
 
 
 @router.post("/pin")

@@ -56,9 +56,18 @@ export interface BotOpsMessage {
   can_recall: boolean
   media: BotOpsMedia[]
   mentions?: BotOpsMention[]
-  reply?: { message_id: string; user_name?: string; index?: string } | null
+  reply?: { message_id: string; user_name?: string; index?: string; text?: string } | null
   forward?: boolean
+  forward_id?: string
   msg_idx?: string
+}
+
+export interface BotOpsForwardNode {
+  user_id?: string
+  name?: string
+  text?: string
+  media?: { type: 'image' | 'video' | 'voice'; src: string }[]
+  forwards?: string[]
 }
 
 export interface UploadedFile {
@@ -117,6 +126,10 @@ export const botOpsApi = {
     api.get<{ members: BotOpsMember[] }>(
       `/botops/members?${query({ platform, bot_id: botId, group_id: groupId })}`,
     ),
+  forward: (platform: string, botId: string, forwardId: string) =>
+    api.get<{ nodes: BotOpsForwardNode[] }>(
+      `/botops/forward?${query({ platform, bot_id: botId, forward_id: forwardId })}`,
+    ),
   messages: (
     platform: string,
     botId: string,
@@ -139,6 +152,8 @@ export const botOpsApi = {
   send: (payload: SendPayload) =>
     api.post<{ ok: boolean; message_id: string }>('/botops/send', payload, { timeout: 180000 }),
   action: (payload: ActionPayload) => api.post<{ ok: boolean }>('/botops/action', payload),
+  proxyUrl: (src: string, thumb = false) =>
+    `/fxbot/botops/proxy?src=${encodeURIComponent(src)}&token=${encodeURIComponent(getToken())}${thumb ? '&thumb=1' : ''}`,
   pin: (payload: {
     platform: string
     bot_id: string

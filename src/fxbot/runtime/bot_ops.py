@@ -437,6 +437,60 @@ class BotOpsStore:
             forward=item.forward,
         )
 
+    @staticmethod
+    def _message_preview(item: dict[str, Any]) -> str:
+        """把缓存消息压成引用块的一行预览。"""
+        text = str(item.get("text") or "").strip()
+        if text.startswith("[群聊的聊天记录]"):
+            return "[群聊的聊天记录]"
+        if text:
+            return text[:200]
+        if item.get("forward"):
+            return "[合并转发]"
+        for value in item.get("media") or ():
+            kind = str(value.get("type") or "image") if isinstance(value, dict) else "image"
+            if kind == "video":
+                return "[视频]"
+            if kind == "voice":
+                return "[语音]"
+            return "[图片]"
+        if item.get("images"):
+            return "[图片]"
+        return ""
+
+    def _reply_from_cache(self, key: tuple[str, str, str, str], reply: Any) -> Any:
+        """像 get_reply 一样，从 BotOps 自己的 100 条缓存里补引用原文。"""
+        if not isinstance(reply, dict):
+            return reply
+        index = str(reply.get("index") or "")
+        message_id = str(reply.get("message_id") or "")
+        if not index and not message_id:
+            return reply
+        with self._lock:
+            buckets = [self._messages.get(key)]
+            buckets.extend(
+                bucket
+                for bucket_key, bucket in self._messages.items()
+                if bucket_key[:2] == key[:2] and bucket_key != key
+            )
+            for bucket in buckets:
+                if bucket is None:
+                    continue
+                for item in reversed(bucket):
+                    matched = (index and item.get("msg_idx") == index) or (
+                        message_id and item.get("message_id") == message_id
+                    )
+                    if not matched:
+                        continue
+                    updated = dict(reply)
+                    preview = self._message_preview(item)
+                    if preview:
+                        updated["text"] = preview
+                    if item.get("user_name") and not updated.get("user_name"):
+                        updated["user_name"] = item["user_name"]
+                    return updated
+        return reply
+
     def _record(self, event: Event) -> None:
         kind = (
             "group"
@@ -462,6 +516,9 @@ class BotOpsStore:
             reply.setdefault("message_id", event.reply.message_id if event.reply is not None else "")
             if quoted.get("msg_idx") is not None:
                 reply["index"] = str(quoted["msg_idx"])
+        reply = self._reply_from_cache(
+            (event.platform, event.bot_id, kind, target_id), reply
+        )
         images = 0
         media: list[Any] = []
         for segment in event.message.segments:
@@ -477,6 +534,14 @@ class BotOpsStore:
                 source = segment.data.get("url") or segment.data.get("file")
                 value = _media_value(source, media_kind)
                 media.append(value if value is not None else {"type": media_kind, "src": ""})
+        forward_id = next(
+            (
+                str(segment.data["id"])
+                for segment in event.message.segments
+                if segment.type == "forward" and segment.data.get("id")
+            ),
+            "",
+        )
         direction = "out" if str(event.user_id) == str(event.bot_id) else "in"
         self._touch_if_due(event.platform, event.bot_id, kind, target_id, name=name)
         if event.is_message and event.message_id:
@@ -496,6 +561,7 @@ class BotOpsStore:
                 mentions=mentions,
                 reply=reply,
                 forward=forward,
+                forward_id=forward_id,
                 msg_idx=_message_index(event),
             )
 
@@ -517,6 +583,7 @@ class BotOpsStore:
         mentions: list[dict[str, str]] | None = None,
         reply: dict[str, str] | None = None,
         forward: bool = False,
+        forward_id: str = "",
         msg_idx: str = "",
     ) -> None:
         key = (platform, bot_id, kind, target_id)
@@ -542,6 +609,7 @@ class BotOpsStore:
                 "mentions": mentions or [],
                 "reply": reply,
                 "forward": forward,
+                "forward_id": forward_id,
                 "msg_idx": msg_idx,
             }
             bucket.append(item)

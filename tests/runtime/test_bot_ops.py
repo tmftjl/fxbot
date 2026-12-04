@@ -176,7 +176,7 @@ class BotOpsStoreTests(unittest.TestCase):
             MessageSegment.reply("m1"),
             MessageSegment.mention("42", "小明"),
             MessageSegment.text("你好"),
-            MessageSegment("forward", {}),
+            MessageSegment("forward", {"id": "fwd-1"}),
         ]
         self.store._record(event)
         item = self.store.messages("onebot11", "100", "300")[0]
@@ -184,6 +184,7 @@ class BotOpsStoreTests(unittest.TestCase):
         self.assertEqual(item["mentions"], [{"user_id": "42", "name": "小明"}])
         self.assertEqual(item["reply"], {"message_id": "m1"})
         self.assertTrue(item["forward"])
+        self.assertEqual(item["forward_id"], "fwd-1")
 
     def test_outbound_mention_and_reply_are_recorded(self) -> None:
         from fxbot.runtime.bot_ops import Outbound
@@ -269,6 +270,29 @@ class BotOpsStoreTests(unittest.TestCase):
             self.assertTrue(proxied.exists())
             self.assertTrue(thumb.exists())
             self.assertGreaterEqual(removed, 2)
+
+    def test_reply_preview_uses_botops_message_id_cache(self) -> None:
+        self.store._record(group_event("m20", text="被引用的原文", user_name="甲"))
+        self.store._record(replace(group_event("m21", text="回复"), reply=ReplyTarget("m20")))
+        reply = self.store.messages("onebot11", "100", "300")[0]["reply"]
+        self.assertEqual(reply["text"], "被引用的原文")
+        self.assertEqual(reply["user_name"], "甲")
+
+    def test_reply_preview_uses_botops_msg_idx_cache(self) -> None:
+        first = replace(
+            group_event("m22", text="被引用的原文", user_name="甲"),
+            metadata={"qq_data": {"message_scene": {"ext": ["msg_idx=IDX_A"]}}},
+        )
+        self.store._record(first)
+        second = replace(
+            group_event("m23", text="回复"),
+            reply=ReplyTarget("REF_FAKE"),
+            metadata={"qq_reply": {"msg_idx": "IDX_A"}},
+        )
+        self.store._record(second)
+        reply = self.store.messages("onebot11", "100", "300")[0]["reply"]
+        self.assertEqual(reply["text"], "被引用的原文")
+        self.assertEqual(reply["user_name"], "甲")
 
     def test_private_message_is_recorded_separately(self) -> None:
         private = Event(

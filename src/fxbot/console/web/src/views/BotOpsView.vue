@@ -11,6 +11,7 @@ import {
   type BotOpsMessage,
   type BotOpsMedia,
   type BotOpsMention,
+  type BotOpsForwardNode,
 } from '@/api/botops'
 
 type Mode = 'group' | 'private'
@@ -39,6 +40,25 @@ interface Attachment {
   name: string
 }
 
+interface ChatRecordAttachment {
+  kind: string
+  name: string
+  url: string
+}
+
+interface ChatRecordQuote {
+  kind: string
+  text: string
+}
+
+interface ChatRecordNode {
+  index: number
+  sender: string
+  text: string
+  attachments: ChatRecordAttachment[]
+  quotes: ChatRecordQuote[]
+}
+
 interface CachedConversation {
   messages: BotOpsMessage[]
   scrollTop: number
@@ -64,6 +84,10 @@ const mentions = ref<BotOpsMention[]>([])
 const quote = ref<BotOpsMessage | null>(null)
 const mentionVisible = ref(false)
 const mentionFilter = ref('')
+const recordVisible = ref(false)
+const recordLoading = ref(false)
+const recordTitle = ref('群聊的聊天记录')
+const recordNodes = ref<ChatRecordNode[]>([])
 
 const CAP_ENTRIES = [
   { key: 'send', label: '发消息' },
@@ -527,7 +551,126 @@ function removeAttachment(index: number) {
   attachments.value.splice(index, 1)
 }
 
+function isChatRecord(message: BotOpsMessage) {
+  return (message.text || '').trimStart().startsWith('[群聊的聊天记录]')
+}
+
+function chatRecordCount(message: BotOpsMessage) {
+  return ((message.text || '').match(/^=== 消息 \d+ ===$/gm) || []).length
+}
+
+function parseChatRecord(text: string): ChatRecordNode[] {
+  const nodes: ChatRecordNode[] = []
+  let current: ChatRecordNode | null = null
+  let quote: ChatRecordQuote | null = null
+  let inQuote = false
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trimEnd()
+    const header = line.match(/^=== 消息 (\d+) ===$/)
+    if (header) {
+      current = { index: Number(header[1]), sender: '', text: '', attachments: [], quotes: [] }
+      nodes.push(current)
+      quote = null
+      inQuote = false
+      continue
+    }
+    if (!current) continue
+    const trimmed = line.trim()
+    if (trimmed === '[关联消息]' || /^--- 第\d+条 ---$/.test(trimmed)) {
+      inQuote = true
+      quote = null
+      continue
+    }
+    const content = line.match(/^\s*\[消息内容\]\s*(.*)$/)
+    if (content) {
+      if (inQuote) {
+        quote = { kind: '', text: content[1] }
+        current.quotes.push(quote)
+      } else {
+        current.text = [current.text, content[1]].filter(Boolean).join('\n')
+      }
+      continue
+    }
+    const sender = line.match(/^\s*\[发送者\]\s*(.*)$/)
+    if (sender) {
+      current.sender = sender[1]
+      continue
+    }
+    const kind = line.match(/^\s*\[消息类型\]\s*(.*)$/)
+    if (kind) {
+      if (inQuote && quote) {
+        quote.kind = kind[1]
+      } else {
+        current.text = [current.text, `[${kind[1]}]`].filter(Boolean).join('\n')
+      }
+      continue
+    }
+    const attachment = line.match(
+      /^\s*\[附件\d+\]\s*类型:(\S+)\s+文件名:(\S+)\s+尺寸:(\S+)\s+大小:(\S+)\s+URL:(\S+)/,
+    )
+    if (attachment) {
+      current.attachments.push({ kind: attachment[1], name: attachment[2], url: attachment[5] })
+      continue
+    }
+    if (!trimmed) continue
+    if (inQuote && quote) quote.text = [quote.text, trimmed].filter(Boolean).join('\n')
+    else current.text = [current.text, trimmed].filter(Boolean).join('\n')
+  }
+  return nodes
+}
+
+function nodesFromForward(nodes: BotOpsForwardNode[]): ChatRecordNode[] {
+  return nodes.map((node, index) => ({
+    index: index + 1,
+    sender: node.name || node.user_id || '未知用户',
+    text: node.text || '',
+    attachments: (node.media || [])
+      .filter((item) => /^https?:/i.test(item.src))
+      .map((item) => ({
+        kind: item.type === 'video' ? '视频' : item.type === 'voice' ? '语音' : '图片',
+        name: '',
+        url: item.src,
+      })),
+    quotes: [],
+  }))
+}
+
+async function openChatRecord(message: BotOpsMessage) {
+  recordTitle.value = `${message.user_name || message.user_id} 的聊天记录`
+  recordNodes.value = []
+  recordVisible.value = true
+  if (message.forward_id) {
+    const bot = currentBot.value
+    if (!bot) return
+    recordLoading.value = true
+    try {
+      const data = await botOpsApi.forward(bot.platform, bot.bot_id, message.forward_id)
+      recordNodes.value = nodesFromForward(data.nodes)
+    } catch (error) {
+      ElMessage.error(errorText(error, '读取合并转发失败'))
+    } finally {
+      recordLoading.value = false
+    }
+    return
+  }
+  recordNodes.value = parseChatRecord(message.text || '')
+}
+
+function recordImageUrl(url: string) {
+  return botOpsApi.proxyUrl(url, true)
+}
+
+function openRecordImage(url: string) {
+  window.open(botOpsApi.proxyUrl(url), '_blank', 'noopener')
+}
+
+function onRecordImageError(event: Event) {
+  const image = event.target as HTMLImageElement
+  image.style.display = 'none'
+}
+
 function previewOf(message: BotOpsMessage) {
+  if (isChatRecord(message)) return '[群聊的聊天记录]'
   if (message.text) {
     const text = message.text.replace(/\s+/g, ' ').trim()
     return text.length > 60 ? `${text.slice(0, 60)}…` : text
@@ -556,7 +699,8 @@ function quotedName(message: BotOpsMessage) {
 
 function quotedPreview(message: BotOpsMessage) {
   const target = quotedMessage(message)
-  return target ? previewOf(target) : '引用了一条消息'
+  if (target) return previewOf(target)
+  return message.reply?.text || '引用了一条消息'
 }
 
 async function jumpToQuote(message: BotOpsMessage) {
@@ -1014,11 +1158,27 @@ onUnmounted(() => {
                       <el-icon><Top /></el-icon>
                     </span>
                   </div>
-                  <div v-if="message.text" class="bubble">
+                  <div
+                    v-if="message.text && !isChatRecord(message) && !message.forward"
+                    class="bubble"
+                  >
                     <div class="bubble-text">{{ message.text }}</div>
                   </div>
-                  <div v-if="message.forward" class="bubble">
-                    <div class="bubble-text">[合并转发]</div>
+                  <div
+                    v-if="isChatRecord(message)"
+                    class="bubble chat-record-card"
+                    @click="openChatRecord(message)"
+                  >
+                    <div class="bubble-text chat-record-title">[群聊的聊天记录]</div>
+                    <div class="chat-record-sub">{{ chatRecordCount(message) }} 条消息 · 点击查看</div>
+                  </div>
+                  <div
+                    v-else-if="message.forward"
+                    class="bubble chat-record-card"
+                    @click="openChatRecord(message)"
+                  >
+                    <div class="bubble-text chat-record-title">[合并转发]</div>
+                    <div class="chat-record-sub">点击查看聊天记录</div>
                   </div>
                   <template v-for="(item, index) in message.media || []" :key="`${item.type}-${index}`">
                     <img
@@ -1160,6 +1320,57 @@ onUnmounted(() => {
         </el-table-column>
       </el-table>
     </el-drawer>
+
+    <el-dialog
+      v-model="recordVisible"
+      :title="recordTitle"
+      width="560px"
+      class="botops-dialog record-dialog"
+    >
+      <div v-loading="recordLoading" class="record-viewer">
+        <div v-for="node in recordNodes" :key="node.index" class="record-node">
+          <el-avatar :size="30" class="record-avatar">
+            {{ initialOf(node.sender, String(node.index)) }}
+          </el-avatar>
+          <div class="record-body">
+            <div class="record-sender">{{ node.sender || '未知用户' }}</div>
+            <div v-for="(quote, qi) in node.quotes" :key="`q-${qi}`" class="record-quote">
+              <div class="record-quote-kind">{{ quote.kind || '引用消息' }}</div>
+              <div class="record-quote-text">{{ quote.text || '（空）' }}</div>
+            </div>
+            <div v-if="node.text" class="record-text">{{ node.text }}</div>
+            <div v-if="node.attachments.length" class="record-media">
+              <template v-for="(att, ai) in node.attachments" :key="ai">
+                <img
+                  v-if="att.kind.includes('图片') || att.kind.includes('动图')"
+                  :src="recordImageUrl(att.url)"
+                  loading="lazy"
+                  alt="图片"
+                  @error="onRecordImageError"
+                  @click="openRecordImage(att.url)"
+                />
+                <video
+                  v-else-if="att.kind.includes('视频')"
+                  :src="botOpsApi.proxyUrl(att.url)"
+                  controls
+                  preload="metadata"
+                />
+                <audio
+                  v-else-if="att.kind.includes('语音') || att.kind.includes('音频')"
+                  :src="botOpsApi.proxyUrl(att.url)"
+                  controls
+                />
+              </template>
+            </div>
+          </div>
+        </div>
+        <el-empty
+          v-if="!recordLoading && !recordNodes.length"
+          description="没有可显示的聊天记录"
+          :image-size="48"
+        />
+      </div>
+    </el-dialog>
 
     <el-dialog v-model="mentionVisible" title="选择要 @ 的成员" width="480px" class="botops-dialog">
       <el-input v-model="mentionFilter" placeholder="搜索昵称或 QQ 号" clearable />
@@ -1542,6 +1753,123 @@ onUnmounted(() => {
 .bubble-text {
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+.chat-record-card {
+  min-width: 170px;
+  text-align: left;
+  cursor: pointer;
+  background: var(--color-bg-secondary);
+  border-color: var(--color-border-light);
+}
+
+.chat-row.out .chat-record-card {
+  background: var(--color-primary);
+  border-color: var(--color-primary);
+}
+
+.chat-record-title {
+  font-weight: 600;
+}
+
+.chat-record-sub {
+  margin-top: 2px;
+  color: var(--color-text-tertiary);
+  font-size: 11px;
+}
+
+.chat-row.out .chat-record-sub {
+  color: rgba(255, 255, 255, 0.75);
+}
+
+.record-viewer {
+  min-height: 80px;
+  max-height: 62vh;
+  padding-right: 4px;
+  overflow-y: auto;
+}
+
+.record-node {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 10px 2px;
+  border-bottom: 1px solid var(--color-border-light);
+
+  &:last-child {
+    border-bottom: 0;
+  }
+}
+
+.record-avatar {
+  flex: none;
+  background: var(--color-primary-soft);
+  color: var(--color-primary);
+  font-size: 12px;
+}
+
+.record-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.record-sender {
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.record-text {
+  font-size: 13px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.record-quote {
+  padding: 6px 8px;
+  border-left: 3px solid var(--color-border);
+  border-radius: 4px;
+  background: var(--color-bg-secondary);
+  color: var(--color-text-secondary);
+  font-size: 12px;
+}
+
+.record-quote-kind {
+  font-weight: 600;
+}
+
+.record-quote-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.record-media {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+
+  img {
+    width: 120px;
+    max-height: 160px;
+    border-radius: 6px;
+    object-fit: cover;
+    cursor: zoom-in;
+  }
+
+  video {
+    max-width: 220px;
+    max-height: 220px;
+    border-radius: 6px;
+  }
+
+  audio {
+    width: 220px;
+    max-width: 100%;
+  }
 }
 
 .quote-block {

@@ -174,11 +174,24 @@ class OneBot11Client:
                 raise ValueError("转发响应必须为节点数组")
             node = segment["data"]
             content = parse_message(node["content"])
+            media = []
+            for item in content.segments:
+                if item.type not in {"image", "video", "voice"}:
+                    continue
+                source = item.data.get("url") or item.data.get("file")
+                if isinstance(source, str) and source:
+                    media.append(
+                        {
+                            "type": "video" if item.type == "video" else "voice" if item.type != "image" else "image",
+                            "src": source,
+                        }
+                    )
             nodes.append(
                 {
                     "user_id": _id(node["user_id"]),
                     "name": node["nickname"],
                     "text": content.plain_text(),
+                    "media": media,
                     "forwards": [item.data["id"] for item in content.segments if item.type == "forward"],
                 }
             )
