@@ -529,7 +529,11 @@ def parse_event(payload: dict, *, bot_id: str, bot_user_id: str = "", bot_userna
                 part.data["user_id"] = bot_user_id or bot_id
     original = deepcopy(message)
     if event_type == "GROUP_AT_MESSAGE_CREATE":
-        original.segments.insert(0, MessageSegment.mention(bot_user_id or bot_id))
+        # GROUP_AT_MESSAGE_CREATE 本身即“@机器人”，QQ 只给机器人 openid。
+        # 标记 is_bot，让下游（如 gscore）统一换成 bot_id，否则会被当成 @ 了别人。
+        self_mention = MessageSegment.mention(bot_user_id or bot_id)
+        self_mention.data["is_bot"] = True
+        original.segments.insert(0, self_mention)
     else:
 
         def at_me(part):

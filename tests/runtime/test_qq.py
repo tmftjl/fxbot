@@ -116,6 +116,13 @@ class QQCodecTests(unittest.TestCase):
         self.assertEqual(event.metadata["sender_role"], "member")
         self.assertEqual(event.message_id, "msg=1")
 
+    def test_group_at_message_marks_synthetic_self_mention(self):
+        event = parse_event(payload(), bot_id=APP_ID, bot_user_id="BOT_OPENID")
+        first = event.original_message.segments[0]
+        self.assertEqual(first.type, "mention")
+        self.assertEqual(first.data["user_id"], "BOT_OPENID")
+        self.assertTrue(first.data["is_bot"])
+
     def test_c2c_and_dms_are_separate_namespaces(self):
         private = parse_event(payload("C2C_MESSAGE_CREATE"), bot_id=APP_ID)
         direct = parse_event(payload("DIRECT_MESSAGE_CREATE"), bot_id=APP_ID)
