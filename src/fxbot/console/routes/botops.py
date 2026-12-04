@@ -411,7 +411,8 @@ async def read_forward(request: Request, platform: str, bot_id: str, forward_id:
     except UnsupportedCapability:
         raise HTTPException(status_code=409, detail="当前平台不支持展开合并转发") from None
     except Exception as error:
-        raise HTTPException(status_code=502, detail="读取合并转发失败，可能已过期") from error
+        logger.opt(exception=error).warning("[BotOps] 读取合并转发失败: {}:{}", platform, forward_id)
+        raise HTTPException(status_code=502, detail="读取合并转发失败") from error
     return {"nodes": nodes}
 
 

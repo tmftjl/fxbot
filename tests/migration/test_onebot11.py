@@ -6,7 +6,7 @@ import unittest
 from copy import deepcopy
 from unittest.mock import AsyncMock
 
-from fxbot.core import Capability, Message, SessionTarget, MessageSegment, UnsupportedCapability, current_event
+from fxbot.core import Message, Capability, SessionTarget, MessageSegment, UnsupportedCapability, current_event
 from fxbot.core.router import Router
 from fxbot.platforms.onebot11 import OneBot11Client, parse_event, parse_message, encode_message
 from fxbot.platforms.onebot11.client import FORWARD_TIMEOUT
@@ -204,6 +204,48 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         # 合并转发要等平台上传视频，超时单独放宽到实际不设限；普通动作仍用连接默认值。
         self.assertEqual(sender.await_args.kwargs["timeout"], FORWARD_TIMEOUT)
         self.assertGreaterEqual(FORWARD_TIMEOUT, 3600.0)
+
+    async def test_forward_reader_accepts_napcat_and_standard_shapes(self) -> None:
+        napcat = {
+            "messages": [
+                {
+                    "type": "node",
+                    "data": {
+                        "user_id": 200,
+                        "nickname": "甲",
+                        "message": [
+                            {"type": "text", "data": {"text": "hi"}},
+                            {"type": "image", "data": {"url": "https://example.com/a.jpg"}},
+                        ],
+                        "content": [],
+                    },
+                }
+            ]
+        }
+        client = OneBot11Client("100", AsyncMock(return_value=napcat))
+        nodes = await client.capabilities.require(Capability.FORWARD).get_forward_messages("fid")
+        self.assertEqual(nodes[0]["text"], "hi")
+        self.assertEqual(nodes[0]["name"], "甲")
+        self.assertEqual(
+            nodes[0]["media"], [{"type": "image", "src": "https://example.com/a.jpg"}]
+        )
+
+        standard = {
+            "message": [
+                {
+                    "type": "node",
+                    "data": {
+                        "user_id": 200,
+                        "nickname": "乙",
+                        "content": [{"type": "text", "data": {"text": "yo"}}],
+                    },
+                }
+            ]
+        }
+        client = OneBot11Client("100", AsyncMock(return_value=standard))
+        nodes = await client.capabilities.require(Capability.FORWARD).get_forward_messages("fid")
+        self.assertEqual(nodes[0]["text"], "yo")
+        self.assertEqual(nodes[0]["name"], "乙")
 
     async def test_invalid_targets_never_reach_sender(self) -> None:
         sender = AsyncMock()

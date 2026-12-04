@@ -166,14 +166,30 @@ class OneBot11Client:
         return [segment.data["id"] for segment in message.segments if segment.type == "forward"]
 
     async def get_forward_messages(self, forward_id: str) -> list[dict[str, Any]]:
-        """按标准的节点数组读取合并转发，不猜测另一种响应结构。"""
+        """读取合并转发；兼容标准 message/content 与 SnowLuma 的 messages/message。"""
         result = await self.call("get_forward_msg", id=forward_id)
+        raw_nodes = result.get("messages")
+        if raw_nodes is None:
+            raw_nodes = result.get("message")
+        if not isinstance(raw_nodes, list):
+            raise ValueError("转发响应必须为节点数组")
         nodes = []
-        for segment in result["message"]:
-            if segment["type"] != "node":
+        for segment in raw_nodes:
+            if not isinstance(segment, dict):
                 raise ValueError("转发响应必须为节点数组")
-            node = segment["data"]
-            content = parse_message(node["content"])
+            node = segment["data"] if segment.get("type") == "node" else segment
+            if not isinstance(node, dict):
+                raise ValueError("转发节点必须为对象")
+            # NapCat 把真正的消息段放在 message，content 保持空数组；其他实现用 content。
+            content_value = node.get("message")
+            if content_value is None or content_value == []:
+                content_value = node.get("content")
+            content = parse_message(content_value)
+            sender = node.get("sender") if isinstance(node.get("sender"), dict) else {}
+            user_id = node.get("user_id") or sender.get("user_id")
+            if user_id is None:
+                raise ValueError("转发节点缺少发送者")
+            name = node.get("nickname") or node.get("name") or sender.get("nickname") or sender.get("card") or ""
             media = []
             for item in content.segments:
                 if item.type not in {"image", "video", "voice"}:
@@ -188,11 +204,15 @@ class OneBot11Client:
                     )
             nodes.append(
                 {
-                    "user_id": _id(node["user_id"]),
-                    "name": node["nickname"],
+                    "user_id": _id(user_id),
+                    "name": name,
                     "text": content.plain_text(),
                     "media": media,
-                    "forwards": [item.data["id"] for item in content.segments if item.type == "forward"],
+                    "forwards": [
+                        str(item.data["id"])
+                        for item in content.segments
+                        if item.type == "forward" and item.data.get("id")
+                    ],
                 }
             )
         return nodes
