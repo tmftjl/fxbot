@@ -32,13 +32,31 @@ class ConsoleTests(unittest.TestCase):
         self.headers = {"authorization": "Bearer console-only"}
 
     def test_protected_routes_share_the_same_bearer_boundary(self) -> None:
-        for path in ("bots", "botops/bots", "membership/groups", "config", "permissions", "cache", "stats/today"):
+        for path in (
+            "bots",
+            "botops/bots",
+            "membership/groups",
+            "config",
+            "permissions",
+            "cache",
+            "stats/today",
+            "system/status",
+        ):
             with self.subTest(path=path):
                 self.assertEqual(self.client.get(f"/fxbot/{path}").status_code, 401)
                 self.assertEqual(
                     self.client.get(f"/fxbot/{path}", headers={"authorization": "Bearer wrong"}).status_code, 403
                 )
                 self.assertEqual(self.client.get(f"/fxbot/{path}", headers=self.headers).status_code, 200)
+
+    def test_system_status_returns_dashboard_shape(self) -> None:
+        data = self.client.get("/fxbot/system/status", headers=self.headers).json()
+        self.assertTrue(data["available"])
+        self.assertIn("percent", data["cpu"])
+        self.assertIn("history", data["memory"])
+        self.assertIsInstance(data["disks"], list)
+        self.assertIn("rss", data["process"])
+        self.assertIn("uptime", data["system"])
 
     def test_log_capture_level_switches_live_buffer_without_persisting_debug(self) -> None:
         response = self.client.put("/fxbot/logs/level", headers=self.headers, json={"level": "DEBUG"})

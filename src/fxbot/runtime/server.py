@@ -26,6 +26,7 @@ from ..console.routes import (
     stats,
     botops,
     config,
+    system,
     adapters,
     amemorix,
     personas,
@@ -187,6 +188,7 @@ def create_app(settings: Settings, services: Runtime | None = None) -> FastAPI:
             local_chat.router,
             cache.router,
             stats.router,
+            system.router,
             meta.router,
         ),
     )

@@ -220,6 +220,49 @@ def _unescape(value: str) -> str:
     return value.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
 
 
+_CHAT_RECORD_NODE = re.compile(r"^=== 消息 \d+ ===\s*$")
+
+
+def _record_signature(block: list[str]) -> str:
+    """比较聊天记录块时忽略节点序号和附件 URL 中的临时 key。"""
+    text = "\n".join(block[1:]).strip()
+    return re.sub(r"URL:\S+", "URL:<url>", text)
+
+
+def _dedupe_chat_record(content: str) -> str:
+    """QQ 官方 102 偶尔把整段聊天记录写两遍；只折叠前后完全相同的两半。"""
+    lines = content.splitlines()
+    start = 0
+    while start < len(lines) and not _CHAT_RECORD_NODE.match(lines[start].strip()):
+        start += 1
+    if start >= len(lines):
+        return content
+    header = lines[:start]
+    blocks: list[list[str]] = []
+    current: list[str] = []
+    for line in lines[start:]:
+        if _CHAT_RECORD_NODE.match(line.strip()):
+            if current:
+                blocks.append(current)
+            current = [line]
+        else:
+            current.append(line)
+    if current:
+        blocks.append(current)
+    if len(blocks) < 4 or len(blocks) % 2:
+        return content
+    half = len(blocks) // 2
+    if [_record_signature(block) for block in blocks[:half]] != [
+        _record_signature(block) for block in blocks[half:]
+    ]:
+        return content
+    output = list(header)
+    for index, block in enumerate(blocks[:half], 1):
+        output.append(f"=== 消息 {index} ===")
+        output.extend(block[1:])
+    return "\n".join(output).rstrip() + "\n"
+
+
 def _face_text(ext: str) -> str | None:
     """解析 QQ face 标记的 ext，取官方给出的精确展示文本。"""
     if not ext:
@@ -387,6 +430,8 @@ def parse_event(payload: dict, *, bot_id: str, bot_user_id: str = "", bot_userna
     timestamp = data.get("timestamp")
     occurred_at = _occurred_at(timestamp)
     guild_message = target.kind == "channel" or event_type == "DIRECT_MESSAGE_CREATE"
+    if data.get("message_type") == 102 and isinstance(data.get("content"), str):
+        data = {**data, "content": _dedupe_chat_record(data["content"])}
     message = parse_message(data, guild=guild_message)
     if event_type.startswith("GROUP_") and message.segments and message.segments[0].type == "text":
         message.segments[0].data["text"] = message.segments[0].text_value().lstrip()

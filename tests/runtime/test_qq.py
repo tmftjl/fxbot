@@ -180,6 +180,46 @@ class QQCodecTests(unittest.TestCase):
         event = parse_event(source, bot_id=APP_ID)
         self.assertEqual(event.metadata["qq_message_type"], 102)
 
+    def test_duplicated_chat_record_content_is_collapsed(self):
+        content = (
+            "[群聊的聊天记录]\n"
+            "=== 消息 1 ===\n[消息内容] 第一句\n[发送者] 甲\n\n"
+            "=== 消息 2 ===\n[消息内容] 第二句\n[发送者] 乙\n\n"
+            "=== 消息 3 ===\n[消息内容] 第一句\n[发送者] 甲\n\n"
+            "=== 消息 4 ===\n[消息内容] 第二句\n[发送者] 乙\n"
+        )
+        source = payload("GROUP_MESSAGE_CREATE", content=content)
+        source["d"]["message_type"] = 102
+        event = parse_event(source, bot_id=APP_ID)
+        text = event.message.plain_text()
+        self.assertEqual(text.count("=== 消息"), 2)
+        self.assertIn("第一句", text)
+        self.assertIn("第二句", text)
+
+    def test_chat_record_collapse_ignores_attachment_urls(self):
+        content = (
+            "[群聊的聊天记录]\n"
+            "=== 消息 1 ===\n[发送者] 甲\n[附件1] 类型:图片 文件名:a.png 尺寸:1x1 大小:1KB URL:https://x/1\n\n"
+            "=== 消息 2 ===\n[消息内容] 你好\n[发送者] 乙\n\n"
+            "=== 消息 3 ===\n[发送者] 甲\n[附件1] 类型:图片 文件名:a.png 尺寸:1x1 大小:1KB URL:https://x/2\n\n"
+            "=== 消息 4 ===\n[消息内容] 你好\n[发送者] 乙\n"
+        )
+        source = payload("GROUP_MESSAGE_CREATE", content=content)
+        source["d"]["message_type"] = 102
+        event = parse_event(source, bot_id=APP_ID)
+        self.assertEqual(event.message.plain_text().count("=== 消息"), 2)
+
+    def test_nonduplicated_chat_record_is_unchanged(self):
+        content = (
+            "[群聊的聊天记录]\n"
+            "=== 消息 1 ===\n[消息内容] 第一句\n[发送者] 甲\n\n"
+            "=== 消息 2 ===\n[消息内容] 第二句\n[发送者] 乙\n"
+        )
+        source = payload("GROUP_MESSAGE_CREATE", content=content)
+        source["d"]["message_type"] = 102
+        event = parse_event(source, bot_id=APP_ID)
+        self.assertEqual(event.message.plain_text().count("=== 消息"), 2)
+
     def test_media_and_reference_are_normalized(self):
         source = payload("MESSAGE_CREATE")
         source["d"].update(
