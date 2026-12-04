@@ -365,7 +365,7 @@ async def list_groups(request: Request, platform: str, bot_id: str) -> dict[str,
                 groups[group_id]["name"] = name or groups[group_id].get("name", "")
             else:
                 await asyncio.to_thread(store.touch_group, platform, bot_id, group_id)
-                groups[group_id] = {"group_id": group_id, "name": name, "last_seen": 0}
+                groups[group_id] = {"group_id": group_id, "name": name, "last_seen": 0, "pinned": False}
     elif callable(getattr(bot, "target_name", None)):
         # QQ 官方没有群列表接口：并发给记录过的群补群名，最多补 20 个。
         async def fill_name(item: dict[str, Any]) -> None:
@@ -394,6 +394,23 @@ async def list_privates(request: Request, platform: str, bot_id: str) -> dict[st
     """返回收到过私聊消息的用户，QQ 官方的 user_id 就是 openid。"""
     store = runtime_for(request).bot_ops
     return {"privates": await asyncio.to_thread(store.privates, platform, bot_id)}
+
+
+@router.post("/pin")
+async def set_pinned(request: Request, payload: dict[str, Any]) -> dict[str, Any]:
+    """置顶/取消置顶一个群或私聊，状态存 SQLite。"""
+    platform = str(payload.get("platform") or "")
+    bot_id = str(payload.get("bot_id") or "")
+    target_type = str(payload.get("target_type") or "group")
+    target_id = str(payload.get("target_id") or "").strip()
+    pinned = bool(payload.get("pinned"))
+    if target_type not in {"group", "private"}:
+        raise HTTPException(status_code=400, detail="target_type 必须是 group 或 private")
+    if not platform or not bot_id or not target_id:
+        raise HTTPException(status_code=400, detail="缺少会话参数")
+    store = runtime_for(request).bot_ops
+    await asyncio.to_thread(store.set_pinned, platform, bot_id, target_type, target_id, pinned)
+    return {"ok": True, "pinned": pinned}
 
 
 @media_router.get("/proxy")

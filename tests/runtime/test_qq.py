@@ -160,6 +160,20 @@ class QQCodecTests(unittest.TestCase):
         self.assertNotEqual(event.message.plain_text(), event.original_message.plain_text())
         self.assertEqual(source, original)
 
+    def test_face_markup_uses_exact_ext_text(self):
+        source = payload(content='<faceType=4,faceId="",ext="eyJ0ZXh0IjoiW+WWnemlruaWmV0ifQ==">')
+        event = parse_event(source, bot_id=APP_ID)
+        self.assertEqual(event.message.plain_text(), "[喝饮料]")
+
+        source = payload(content='<faceType=3,faceId="489",ext="eyJ0ZXh0Ijoi55+l6K+G5aKe5YqgIn0=">')
+        event = parse_event(source, bot_id=APP_ID)
+        self.assertEqual(event.message.plain_text(), "知识增加")
+
+    def test_face_without_ext_keeps_face_id(self):
+        source = payload(content='<faceType=1,faceId="14",ext="not-base64">')
+        event = parse_event(source, bot_id=APP_ID)
+        self.assertEqual(event.message.plain_text(), "[表情:14]")
+
     def test_media_and_reference_are_normalized(self):
         source = payload("MESSAGE_CREATE")
         source["d"].update(
@@ -596,13 +610,34 @@ class QQClientTests(unittest.IsolatedAsyncioTestCase):
         await self.bot.delete_message("reply-id")
         self.assertEqual(self.api.request.await_args.args, ("DELETE", "/v2/groups/GROUP_OPENID/messages/reply-id"))
 
-    async def test_mentions_are_explicit_and_channel_text_cannot_inject_mentions(self):
+    async def test_group_mentions_use_markdown_and_channel_text_cannot_inject_mentions(self):
         await self.bot.send(
             self.event.target, Message([MessageSegment.mention("USER_MEMBER"), MessageSegment.text(" hi")])
         )
-        self.assertEqual(self.api.request.await_args.kwargs["json"]["content"], "<@USER_MEMBER> hi")
+        payload = self.api.request.await_args.kwargs["json"]
+        self.assertEqual(payload["msg_type"], 2)
+        self.assertIsNone(payload.get("content"))
+        self.assertEqual(payload["markdown"], {"content": '<qqbot-at-user id="USER_MEMBER" /> hi'})
         await self.bot.send(SessionTarget("qq", APP_ID, "channel", "CHANNEL"), Message.text("<@USER> & test"))
         self.assertEqual(self.api.request.await_args.kwargs["json"]["content"], "&lt;@USER&gt; &amp; test")
+
+    async def test_group_mention_with_image_sends_markdown_then_media(self):
+        self.api.request.side_effect = [{"id": "text"}, {"file_info": "media"}, {"id": "image"}]
+        await self.bot.send(
+            self.event.target,
+            Message(
+                [
+                    MessageSegment.mention("USER_MEMBER"),
+                    MessageSegment.text("hi"),
+                    MessageSegment.image(b"PNG"),
+                ]
+            ),
+        )
+        text, upload, image = self.api.request.await_args_list
+        self.assertEqual(text.kwargs["json"]["msg_type"], 2)
+        self.assertEqual(text.kwargs["json"]["markdown"], {"content": '<qqbot-at-user id="USER_MEMBER" /> hi'})
+        self.assertEqual(upload.args[1], "/v2/groups/GROUP_OPENID/files")
+        self.assertEqual(image.kwargs["json"]["msg_type"], 7)
 
     async def test_member_add_mention_uses_markdown_and_images_are_separate(self):
         frame = payload("GROUP_MEMBER_ADD")

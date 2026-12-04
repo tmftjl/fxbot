@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS botops_targets (
     target_id TEXT NOT NULL,
     name TEXT NOT NULL DEFAULT '',
     last_seen INTEGER NOT NULL,
+    pinned INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (platform, bot_id, kind, target_id)
 );
 """
@@ -173,6 +174,21 @@ def _format_segments(segments: list[Any]) -> tuple[str, list[dict[str, str]], di
     return "".join(parts).strip(), mentions, reply, forward
 
 
+def _message_index(event: Event) -> str:
+    """取 QQ 官方消息自身的 msg_idx，用来匹配引用索引。"""
+    data = event.metadata.get("qq_data")
+    if not isinstance(data, dict):
+        return ""
+    scene = data.get("message_scene")
+    if isinstance(scene, dict):
+        for value in scene.get("ext") or []:
+            if isinstance(value, str) and value.startswith("msg_idx="):
+                return value.removeprefix("msg_idx=")
+    if data.get("msg_idx") is not None:
+        return str(data["msg_idx"])
+    return ""
+
+
 def _result_message_id(result: Any) -> str:
     if not isinstance(result, dict):
         return ""
@@ -216,6 +232,11 @@ class BotOpsStore:
         try:
             connection.execute("PRAGMA journal_mode=WAL")
             connection.executescript(SCHEMA)
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(botops_targets)")}
+            if "pinned" not in columns:
+                connection.execute(
+                    "ALTER TABLE botops_targets ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0"
+                )
             tables = {row[0] for row in connection.execute("select name from sqlite_master where type='table'")}
             if "botops_groups" in tables:
                 connection.execute(
@@ -415,6 +436,12 @@ class BotOpsStore:
             text, mentions, reply, forward = "", [], None, False
         if reply is None and event.reply is not None:
             reply = {"message_id": event.reply.message_id, "user_name": event.reply.user_name}
+        quoted = event.metadata.get("qq_reply")
+        if isinstance(quoted, dict):
+            reply = dict(reply or {})
+            reply.setdefault("message_id", event.reply.message_id if event.reply is not None else "")
+            if quoted.get("msg_idx") is not None:
+                reply["index"] = str(quoted["msg_idx"])
         images = 0
         media: list[Any] = []
         for segment in event.message.segments:
@@ -449,6 +476,7 @@ class BotOpsStore:
                 mentions=mentions,
                 reply=reply,
                 forward=forward,
+                msg_idx=_message_index(event),
             )
 
     def _append(
@@ -469,6 +497,7 @@ class BotOpsStore:
         mentions: list[dict[str, str]] | None = None,
         reply: dict[str, str] | None = None,
         forward: bool = False,
+        msg_idx: str = "",
     ) -> None:
         key = (platform, bot_id, kind, target_id)
         with self._lock:
@@ -493,6 +522,7 @@ class BotOpsStore:
                 "mentions": mentions or [],
                 "reply": reply,
                 "forward": forward,
+                "msg_idx": msg_idx,
             }
             bucket.append(item)
             subscribers = tuple(self._subscribers.get(key, ()))
@@ -552,10 +582,10 @@ class BotOpsStore:
         try:
             rows = connection.execute(
                 """
-                SELECT target_id, name, last_seen
+                SELECT target_id, name, last_seen, pinned
                 FROM botops_targets
                 WHERE platform = ? AND bot_id = ? AND kind = ?
-                ORDER BY last_seen DESC
+                ORDER BY pinned DESC, last_seen DESC
                 """,
                 (platform, bot_id, kind),
             ).fetchall()
@@ -565,13 +595,23 @@ class BotOpsStore:
 
     def groups(self, platform: str, bot_id: str) -> list[dict[str, Any]]:
         return [
-            {"group_id": row["target_id"], "name": row["name"], "last_seen": row["last_seen"]}
+            {
+                "group_id": row["target_id"],
+                "name": row["name"],
+                "last_seen": row["last_seen"],
+                "pinned": bool(row["pinned"]),
+            }
             for row in self.targets(platform, bot_id, "group")
         ]
 
     def privates(self, platform: str, bot_id: str) -> list[dict[str, Any]]:
         return [
-            {"user_id": row["target_id"], "name": row["name"], "last_seen": row["last_seen"]}
+            {
+                "user_id": row["target_id"],
+                "name": row["name"],
+                "last_seen": row["last_seen"],
+                "pinned": bool(row["pinned"]),
+            }
             for row in self.targets(platform, bot_id, "private")
         ]
 
@@ -595,6 +635,24 @@ class BotOpsStore:
 
     def set_group_name(self, platform: str, bot_id: str, group_id: str, name: str) -> None:
         self.set_target_name(platform, bot_id, "group", group_id, name)
+
+    def set_pinned(self, platform: str, bot_id: str, kind: str, target_id: str, pinned: bool) -> None:
+        """置顶状态立即落库，按会话独立保存。"""
+        connection = self._connect()
+        try:
+            connection.execute(
+                """
+                INSERT INTO botops_targets
+                    (platform, bot_id, kind, target_id, name, last_seen, pinned)
+                VALUES (?, ?, ?, ?, '', ?, ?)
+                ON CONFLICT(platform, bot_id, kind, target_id)
+                DO UPDATE SET pinned = excluded.pinned
+                """,
+                (platform, bot_id, kind, target_id, int(time.time()), 1 if pinned else 0),
+            )
+            connection.commit()
+        finally:
+            connection.close()
 
     def touch_target(self, platform: str, bot_id: str, kind: str, target_id: str, name: str = "") -> None:
         connection = self._connect()

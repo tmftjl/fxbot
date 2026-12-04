@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+import json
+import base64
 from copy import deepcopy
 from typing import Any
 from datetime import datetime, timezone
@@ -150,20 +152,33 @@ def parse_message(data: dict, *, guild: bool = False) -> Message:
     content = re.sub(r"<qqbot-at-everyone\s/>", "", content.replace("@everyone", ""))
     offset = 0
     pattern = (
-        r'<@!?(\w+)>|<qqbot-at-user id="(\w+)"\s/>'
-        r'|<emoji:(\w+)>|<faceType=\d+,faceId="(\d+)",ext="[\w=]+">|<#!?(\w+)>'
+        r'<@!?(?P<at>\w+)>|<qqbot-at-user id="(?P<at_id>\w+)"\s/>'
+        r'|<emoji:(?P<emoji>\w+)>'
+        r'|<faceType=(?P<face_type>\d+),faceId="(?P<face_id>[^"]*)",ext="(?P<face_ext>[^"]*)">'
+        r'|<#!?(?P<channel>\w+)>'
     )
     for match in re.finditer(pattern, content):
         if match.start() > offset:
             segments.append(MessageSegment.text(_unescape(content[offset : match.start()])))
-        if match[1] or match[2]:
+        if match.group("at") or match.group("at_id"):
+            user_id = match.group("at") or match.group("at_id")
             segments.append(
-                MessageSegment("mention_all") if match[1] == "all" else MessageSegment.mention(match[1] or match[2])
+                MessageSegment("mention_all") if user_id == "all" else MessageSegment.mention(user_id)
             )
-        elif match[4] and match[4] != "0":
-            segments.append(MessageSegment("qq:emoji", {"id": match[4]}))
-        elif match[5]:
-            segments.append(MessageSegment("qq:mention_channel", {"channel_id": match[5]}))
+        elif match.group("emoji"):
+            segments.append(MessageSegment("qq:emoji", {"id": match.group("emoji")}))
+        elif match.group("face_type") is not None:
+            face_type = match.group("face_type")
+            text = _face_text(match.group("face_ext"))
+            if text is not None:
+                segments.append(MessageSegment.text(text))
+            elif face_type != "6":
+                # 极端情况下 ext 缺失：保留确定的 faceId，不用通用占位符。
+                face_id = match.group("face_id")
+                label = f"[表情:{face_id}]" if face_id else match.group(0)
+                segments.append(MessageSegment.text(label))
+        elif match.group("channel"):
+            segments.append(MessageSegment("qq:mention_channel", {"channel_id": match.group("channel")}))
         offset = match.end()
     if offset < len(content):
         segments.append(MessageSegment.text(_unescape(content[offset:])))
@@ -203,6 +218,20 @@ def parse_message(data: dict, *, guild: bool = False) -> Message:
 
 def _unescape(value: str) -> str:
     return value.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+
+
+def _face_text(ext: str) -> str | None:
+    """解析 QQ face 标记的 ext，取官方给出的精确展示文本。"""
+    if not ext:
+        return None
+    try:
+        data = json.loads(base64.b64decode(ext).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    text = data.get("text") if isinstance(data, dict) else None
+    if not isinstance(text, str) or not text.strip():
+        return None
+    return _unescape(text)
 
 
 def _ext_index(ext: list, name: str) -> str | None:

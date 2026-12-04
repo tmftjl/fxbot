@@ -145,6 +145,23 @@ class BotOpsRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(item["mentions"], [{"user_id": "42", "name": "小明"}])
         self.assertEqual(item["reply"], {"message_id": "m0"})
 
+    async def test_pin_route_persists_and_returns_state(self) -> None:
+        bot = FakeBot()
+        result = await botops.set_pinned(
+            request_for(bot, self.store),
+            {
+                "platform": "onebot11",
+                "bot_id": "100",
+                "target_type": "group",
+                "target_id": "300",
+                "pinned": True,
+            },
+        )
+        self.assertEqual(result, {"ok": True, "pinned": True})
+        groups = self.store.groups("onebot11", "100")
+        self.assertEqual(groups[0]["group_id"], "300")
+        self.assertTrue(groups[0]["pinned"])
+
     async def test_group_list_merges_live_list(self) -> None:
         bot = FakeBot()
         groups = await botops.list_groups(request_for(bot, self.store), "onebot11", "100")

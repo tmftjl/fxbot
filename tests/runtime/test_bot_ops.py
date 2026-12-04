@@ -6,8 +6,9 @@ import tempfile
 import unittest
 from pathlib import Path
 from datetime import datetime, timezone
+from dataclasses import replace
 
-from fxbot.core import Event, Message, SessionTarget, MessageSegment
+from fxbot.core import Event, Message, ReplyTarget, SessionTarget, MessageSegment
 from fxbot.runtime.bot_ops import BotOpsStore
 
 
@@ -202,6 +203,39 @@ class BotOpsStoreTests(unittest.TestCase):
         item = self.store.messages("qq", "102445077", "G")[0]
         self.assertEqual(item["mentions"], [{"user_id": "42", "name": "小明"}])
         self.assertEqual(item["reply"], {"message_id": "m1"})
+
+    def test_pinned_target_sorts_first_and_survives_reopen(self) -> None:
+        self.store.touch_group("onebot11", "100", "300")
+        self.store.touch_group("onebot11", "100", "400")
+        self.store.set_pinned("onebot11", "100", "group", "300", True)
+        groups = self.store.groups("onebot11", "100")
+        self.assertEqual([item["group_id"] for item in groups], ["300", "400"])
+        self.assertTrue(groups[0]["pinned"])
+        reopened = BotOpsStore(self.store.path)
+        groups = reopened.groups("onebot11", "100")
+        self.assertEqual([item["group_id"] for item in groups], ["300", "400"])
+        self.assertTrue(groups[0]["pinned"])
+        reopened.set_pinned("onebot11", "100", "group", "300", False)
+        self.assertFalse(reopened.groups("onebot11", "100")[0]["pinned"])
+
+    def test_qq_reply_index_and_message_index_are_recorded(self) -> None:
+        event = replace(
+            group_event("m12", text="回复"),
+            reply=ReplyTarget("REFIDX_QUOTED", "1", "作者"),
+            metadata={
+                "qq_data": {
+                    "message_scene": {"ext": ["msg_idx=MSG_SELF"]},
+                    "msg_idx": "MSG_SELF",
+                },
+                "qq_reply": {"msg_idx": "MSG_QUOTED"},
+            },
+        )
+        self.store._record(event)
+        item = self.store.messages("onebot11", "100", "300")[0]
+        self.assertEqual(item["msg_idx"], "MSG_SELF")
+        self.assertEqual(item["reply"]["index"], "MSG_QUOTED")
+        self.assertEqual(item["reply"]["message_id"], "REFIDX_QUOTED")
+        self.assertEqual(item["reply"]["user_name"], "作者")
 
     def test_private_message_is_recorded_separately(self) -> None:
         private = Event(

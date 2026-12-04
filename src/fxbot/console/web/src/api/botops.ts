@@ -22,6 +22,7 @@ export interface BotOpsGroup {
   group_id: string
   name: string
   last_seen: number
+  pinned?: boolean
 }
 
 export interface BotOpsMember {
@@ -55,8 +56,9 @@ export interface BotOpsMessage {
   can_recall: boolean
   media: BotOpsMedia[]
   mentions?: BotOpsMention[]
-  reply?: { message_id: string; user_name?: string } | null
+  reply?: { message_id: string; user_name?: string; index?: string } | null
   forward?: boolean
+  msg_idx?: string
 }
 
 export interface UploadedFile {
@@ -81,6 +83,7 @@ export interface BotOpsPrivate {
   user_id: string
   name: string
   last_seen: number
+  pinned?: boolean
 }
 
 export interface ActionPayload {
@@ -136,6 +139,13 @@ export const botOpsApi = {
   send: (payload: SendPayload) =>
     api.post<{ ok: boolean; message_id: string }>('/botops/send', payload, { timeout: 180000 }),
   action: (payload: ActionPayload) => api.post<{ ok: boolean }>('/botops/action', payload),
+  pin: (payload: {
+    platform: string
+    bot_id: string
+    target_type: 'group' | 'private'
+    target_id: string
+    pinned: boolean
+  }) => api.post<{ ok: boolean; pinned: boolean }>('/botops/pin', payload),
   wsUrl: () => {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
     return `${protocol}//${window.location.host}/fxbot/botops/ws?token=${encodeURIComponent(getToken())}`

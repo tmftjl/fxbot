@@ -1,7 +1,7 @@
 <!-- -*- coding: utf-8 -*- -->
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
-import { Microphone, Picture, User, VideoCamera } from '@element-plus/icons-vue'
+import { Microphone, Picture, Top, User, VideoCamera } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox, type UploadFile } from 'element-plus'
 import {
   botOpsApi,
@@ -17,6 +17,7 @@ interface Target {
   id: string
   name: string
   lastSeen: number
+  pinned: boolean
 }
 
 const bots = ref<BotOpsBot[]>([])
@@ -56,6 +57,7 @@ const muteVisible = ref(false)
 const muteTarget = ref<BotOpsMember | null>(null)
 const muteSeconds = ref(600)
 const messageBox = ref<HTMLElement>()
+const highlightedId = ref<number | null>(null)
 const pinnedToBottom = ref(true)
 const mentions = ref<BotOpsMention[]>([])
 const quote = ref<BotOpsMessage | null>(null)
@@ -94,10 +96,12 @@ const targets = computed(() => (mode.value === 'group' ? groups.value : privates
 const selectedTarget = computed(() => targets.value.find((item) => item.id === selectedTargetId.value))
 const filteredTargets = computed(() => {
   const keyword = filterText.value.trim().toLowerCase()
-  if (!keyword) return targets.value
-  return targets.value.filter(
-    (item) => item.id.toLowerCase().includes(keyword) || item.name.toLowerCase().includes(keyword),
-  )
+  const list = keyword
+    ? targets.value.filter(
+        (item) => item.id.toLowerCase().includes(keyword) || item.name.toLowerCase().includes(keyword),
+      )
+    : [...targets.value]
+  return list.sort((left, right) => Number(right.pinned) - Number(left.pinned))
 })
 const canSend = computed(
   () =>
@@ -318,6 +322,29 @@ function targetAvatar(target?: Target) {
   return userAvatar(bot.platform, bot.bot_id, target.id)
 }
 
+function isPinned(target: Target) {
+  return target.pinned
+}
+
+async function togglePin(target: Target) {
+  const bot = currentBot.value
+  if (!bot) return
+  const next = !target.pinned
+  try {
+    await botOpsApi.pin({
+      platform: bot.platform,
+      bot_id: bot.bot_id,
+      target_type: mode.value,
+      target_id: target.id,
+      pinned: next,
+    })
+    target.pinned = next
+    ElMessage.success(next ? '已置顶' : '已取消置顶')
+  } catch (error) {
+    ElMessage.error(errorText(error, '置顶失败'))
+  }
+}
+
 function memberAvatar(member: BotOpsMember | null) {
   const bot = currentBot.value
   if (!bot || !member) return ''
@@ -352,6 +379,7 @@ async function loadTargets() {
         id: item.group_id,
         name: item.name,
         lastSeen: item.last_seen,
+        pinned: item.pinned ?? false,
       }))
     } else {
       const data = await botOpsApi.privates(bot.platform, bot.bot_id)
@@ -359,6 +387,7 @@ async function loadTargets() {
         id: item.user_id,
         name: item.name,
         lastSeen: item.last_seen,
+        pinned: item.pinned ?? false,
       }))
     }
   } catch (error) {
@@ -446,9 +475,9 @@ async function selectManualTarget() {
   if (!value) return
   const list = mode.value === 'group' ? groups : privates
   if (!list.value.some((item) => item.id === value)) {
-    list.value = [{ id: value, name: '', lastSeen: 0 }, ...list.value]
+    list.value = [{ id: value, name: '', lastSeen: 0, pinned: false }, ...list.value]
   }
-  await selectTarget({ id: value, name: '', lastSeen: 0 })
+  await selectTarget({ id: value, name: '', lastSeen: 0, pinned: false })
 }
 
 function pickMedia(file: UploadFile, kind: MediaKind) {
@@ -502,6 +531,11 @@ function previewOf(message: BotOpsMessage) {
 }
 
 function quotedMessage(message: BotOpsMessage) {
+  const index = message.reply?.index
+  if (index) {
+    const byIndex = messages.value.find((item) => item.msg_idx && item.msg_idx === index)
+    if (byIndex) return byIndex
+  }
   const id = message.reply?.message_id
   if (!id) return null
   return messages.value.find((item) => item.message_id === id) || null
@@ -514,6 +548,27 @@ function quotedName(message: BotOpsMessage) {
 function quotedPreview(message: BotOpsMessage) {
   const target = quotedMessage(message)
   return target ? previewOf(target) : '引用了一条消息'
+}
+
+async function jumpToQuote(message: BotOpsMessage) {
+  const target = quotedMessage(message)
+  if (!target) {
+    ElMessage.info('原消息不在当前记录中')
+    return
+  }
+  await nextTick()
+  const element = messageBox.value?.querySelector<HTMLElement>(
+    `[data-message-id="${target.id}"]`,
+  )
+  if (!element) {
+    ElMessage.info('原消息不在当前记录中')
+    return
+  }
+  element.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  highlightedId.value = target.id
+  window.setTimeout(() => {
+    if (highlightedId.value === target.id) highlightedId.value = null
+  }, 1600)
 }
 
 function fallbackLabel(message: BotOpsMessage) {
@@ -810,6 +865,14 @@ onUnmounted(() => {
                 <span class="target-name">{{ target.name || target.id }}</span>
                 <span v-if="target.name" class="target-id">{{ target.id }}</span>
               </span>
+              <span
+                class="pin-button"
+                :class="{ pinned: isPinned(target) }"
+                :title="isPinned(target) ? '取消置顶' : '置顶'"
+                @click.stop="togglePin(target)"
+              >
+                <el-icon><Top /></el-icon>
+              </span>
             </button>
             <el-empty
               v-if="!filteredTargets.length"
@@ -892,7 +955,11 @@ onUnmounted(() => {
                 v-for="message in messages"
                 :key="message.id"
                 class="chat-row"
-                :class="[message.direction, { recalled: message.recalled }]"
+                :class="[
+                  message.direction,
+                  { recalled: message.recalled, highlight: highlightedId === message.id },
+                ]"
+                :data-message-id="message.id"
               >
                 <el-avatar :size="38" :src="avatarFor(message)" class="chat-avatar">
                   {{ initialOf(message.user_name, message.user_id) }}
@@ -907,7 +974,7 @@ onUnmounted(() => {
                     <el-button
                       v-else-if="canRecall(message)"
                       link
-                      type="danger"
+                      type="primary"
                       size="small"
                       :title="currentBot?.platform === 'qq' ? 'QQ 官方只能撤回当前进程刚发送的消息' : ''"
                       @click="recall(message)"
@@ -922,6 +989,7 @@ onUnmounted(() => {
                       link
                       type="primary"
                       size="small"
+                      class="at-action"
                       title="直接 @ 该成员"
                       @click="mentionSender(message)"
                     >
@@ -929,8 +997,13 @@ onUnmounted(() => {
                     </el-button>
                   </div>
                   <div v-if="message.reply" class="quote-block">
-                    <span class="quote-name">{{ quotedName(message) }}</span>
-                    <span class="quote-text">{{ quotedPreview(message) }}</span>
+                    <div class="quote-main">
+                      <span class="quote-name">{{ quotedName(message) }}</span>
+                      <span class="quote-text">{{ quotedPreview(message) }}</span>
+                    </div>
+                    <span class="quote-jump" title="定位原消息" @click="jumpToQuote(message)">
+                      <el-icon><Top /></el-icon>
+                    </span>
                   </div>
                   <div v-if="message.text" class="bubble">
                     <div class="bubble-text">{{ message.text }}</div>
@@ -1266,9 +1339,41 @@ onUnmounted(() => {
 
 .target-lines {
   display: flex;
+  flex: 1;
   flex-direction: column;
   gap: 2px;
   min-width: 0;
+}
+
+.pin-button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  color: var(--color-text-tertiary);
+  opacity: 0;
+  transition:
+    opacity 0.15s ease,
+    color 0.15s ease,
+    background 0.15s ease;
+
+  &:hover {
+    background: var(--color-bg-secondary);
+    color: var(--color-primary);
+  }
+
+  &.pinned {
+    background: var(--color-primary-soft);
+    color: var(--color-primary);
+    opacity: 1;
+  }
+}
+
+.target-item:hover .pin-button {
+  opacity: 1;
 }
 
 .target-title-wrap {
@@ -1341,6 +1446,11 @@ onUnmounted(() => {
   &.recalled {
     opacity: 0.55;
   }
+
+  &.highlight {
+    border-radius: 8px;
+    background: var(--color-primary-soft);
+  }
 }
 
 .chat-avatar {
@@ -1372,9 +1482,19 @@ onUnmounted(() => {
 }
 
 .bubble-meta :deep(.el-button) {
-  height: auto;
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
   margin-left: 0;
   padding: 0 2px;
+  line-height: 18px;
+  vertical-align: middle;
+}
+
+.at-action {
+  font-size: 14px;
+  line-height: 1;
+  transform: translateY(-1px);
 }
 
 .sender {
@@ -1416,8 +1536,8 @@ onUnmounted(() => {
 
 .quote-block {
   display: flex;
-  flex-direction: column;
-  gap: 2px;
+  align-items: center;
+  gap: 8px;
   max-width: 100%;
   margin-bottom: 4px;
   padding: 5px 10px;
@@ -1426,6 +1546,31 @@ onUnmounted(() => {
   background: var(--color-bg-secondary);
   color: var(--color-text-secondary);
   font-size: 12px;
+}
+
+.quote-main {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.quote-jump {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  color: var(--color-text-tertiary);
+  cursor: pointer;
+
+  &:hover {
+    background: var(--color-primary-soft);
+    color: var(--color-primary);
+  }
 }
 
 .quote-name {

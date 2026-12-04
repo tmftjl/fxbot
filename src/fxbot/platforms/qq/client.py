@@ -16,7 +16,16 @@ from fxbot.core.errors import BotOffline, ActionFailed
 
 from .api import QQHTTP
 from .codec import api_path
-from ...core import Event, Message, Capability, Capabilities, QuotedMessage, SessionTarget, UnsupportedCapability
+from ...core import (
+    Event,
+    Message,
+    Capability,
+    Capabilities,
+    QuotedMessage,
+    SessionTarget,
+    MessageSegment,
+    UnsupportedCapability,
+)
 from .models import Message as GuildMessage
 from .recent import recent_reply, remember_sent, cached_message as cached_item_message
 from .actions import QQ_API, QQActions
@@ -151,6 +160,47 @@ class QQClient:
         if route == "v2/groups" and event is not None and self._is_member_add_mention(event, message):
             # QQ 群文本消息不支持 @；与原版一致，入群欢迎改用 markdown 的 at-user 语法。
             return await self._send_member_add_mention(target, event, message)
+        if route == "v2/groups" and any(part.type == "mention" for part in message.segments):
+            # QQ 群纯文本 @ 不生效，统一走 markdown 的 at-user 语法。
+            return await self._send_group_mention(target, event, route, target_id, message)
+        return await self._dispatch(target, route, target_id, message, event)
+
+    async def _send_group_mention(
+        self,
+        target: SessionTarget,
+        event: Event | None,
+        route: str,
+        target_id: str,
+        message: Message,
+    ) -> dict:
+        """把群聊的 @ 与文本编成 markdown；QQ 群同一条消息不能再带媒体，媒体逐条补发。"""
+        text_parts: list[str] = []
+        reply: MessageSegment | None = None
+        media: list[MessageSegment] = []
+        for part in message.segments:
+            if part.type == "text":
+                text_parts.append(part.text_value())
+            elif part.type == "mention":
+                text_parts.append(f'<qqbot-at-user id="{part.data["user_id"]}" />')
+            elif part.type == "reply":
+                reply = part
+            else:
+                media.append(part)
+        content = " ".join(part.strip() for part in text_parts if part.strip())
+        head = [part for part in (reply, markdown(content)) if part is not None]
+        result = await self._dispatch(target, route, target_id, Message(head), event)
+        for part in media:
+            result = await self._dispatch(target, route, target_id, Message([part]), event)
+        return result
+
+    async def _dispatch(
+        self,
+        target: SessionTarget,
+        route: str,
+        target_id: str,
+        message: Message,
+        event: Event | None,
+    ) -> dict:
         content, advanced = [], {}
         media = {}
         reference = passive = None
