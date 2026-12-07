@@ -176,27 +176,11 @@ class VideoParser:
         state.set_group_enabled(context.event.target, enabled)
         await context.finish(f"本群视频解析已{'开启' if enabled else '关闭'}")
 
-    async def can_manage(self, context: HandlerContext) -> bool:
-        """按钮回调没有 sender_role，先查群角色，再认 Bot 管理员。"""
-        if Capability.GROUP_ROLE in context.bot.capabilities:
-            try:
-                role = await context.bot.capabilities.require(Capability.GROUP_ROLE).member_role(
-                    context.event.target.target_id, context.event.user_id
-                )
-            except (ActionFailed, TimeoutError, OSError, ValueError, httpx.HTTPError):
-                logger.opt(exception=True).warning("视频解析按钮权限查询失败")
-            else:
-                if role in {"owner", "admin"}:
-                    return True
-        return await self.authorizer.check("video_parser:group_toggle", context.event)
-
     async def interaction(self, context: HandlerContext) -> None:
         action = button_action(context.event)
         if action is None:
             return
         await _ack_interaction(context)
-        if not await self.can_manage(context):
-            await context.finish("仅群管理员或群主可以操作")
         if action == "disable":
             state.set_group_enabled(context.event.target, False)
             await context.finish("本群视频解析已关闭，发送 #开启解析 可以恢复")

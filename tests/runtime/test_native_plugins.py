@@ -934,33 +934,26 @@ class NativePluginTests(unittest.IsolatedAsyncioTestCase):
             },
         )
 
-    async def test_video_button_callback_checks_group_role(self):
+    async def test_video_button_callback_allows_any_member(self):
         from fxbot.core.router import _Finished
         from fxbot.core.capabilities import Capabilities
 
         plugin = video.VideoParser(self.app, self.auth)
         self.auth.check.return_value = False
-        for role, allowed in (("admin", True), ("member", False)):
-            with self.subTest(role=role):
-                roles = SimpleNamespace(member_role=AsyncMock(return_value=role))
-                bot = SimpleNamespace(
-                    platform="qq",
-                    bot_id="100",
-                    capabilities=Capabilities().provide(Capability.GROUP_ROLE, roles),
-                    send=AsyncMock(),
-                )
-                context = HandlerContext(bot, self._qq_interaction("video_parser:no_upload"), MatchResult(""))
-                path = self.root / f"groups-{role}.json"
-                with patch.object(video.state, "STATE_PATH", path), self.assertRaises(_Finished):
-                    await plugin.interaction(context)
-                self.assertEqual(path.exists(), allowed)
-                if allowed:
-                    self.assertEqual(
-                        json.loads(path.read_text(encoding="utf-8")),
-                        {"groups": {"GROUP": {"parse_enabled": True, "upload_enabled": False}}},
-                    )
-                else:
-                    self.assertIn("仅群管理员", bot.send.await_args.args[1].plain_text())
+        bot = SimpleNamespace(
+            platform="qq",
+            bot_id="100",
+            capabilities=Capabilities(),
+            send=AsyncMock(),
+        )
+        context = HandlerContext(bot, self._qq_interaction("video_parser:no_upload"), MatchResult(""))
+        path = self.root / "groups.json"
+        with patch.object(video.state, "STATE_PATH", path), self.assertRaises(_Finished):
+            await plugin.interaction(context)
+        self.assertEqual(
+            json.loads(path.read_text(encoding="utf-8")),
+            {"groups": {"GROUP": {"parse_enabled": True, "upload_enabled": False}}},
+        )
 
     async def test_video_summary_button_reflects_upload_state(self):
         from fxbot.core.capabilities import Capabilities
@@ -1015,11 +1008,10 @@ class NativePluginTests(unittest.IsolatedAsyncioTestCase):
         from fxbot.core.capabilities import Capabilities
 
         plugin = video.VideoParser(self.app, self.auth)
-        roles = SimpleNamespace(member_role=AsyncMock(return_value="owner"))
         bot = SimpleNamespace(
             platform="qq",
             bot_id="100",
-            capabilities=Capabilities().provide(Capability.GROUP_ROLE, roles),
+            capabilities=Capabilities(),
             send=AsyncMock(),
         )
         group = SessionTarget("qq", "100", "group", "GROUP")

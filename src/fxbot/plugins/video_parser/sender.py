@@ -46,7 +46,7 @@ def _button(button_id: str, label: str, visited_label: str, data: str) -> dict[s
         "action": {
             # type=1 为回调按钮：点击后平台推送 INTERACTION_CREATE，不向群里发消息。
             "type": 1,
-            # permission.type=1 只允许群主/管理员点击；处理器仍会再次校验。
+            # permission.type=1 只允许群主/管理员点击，身份由平台判断；代码侧不再重复校验。
             "permission": {"type": 1},
             "data": data,
             "unsupport_tips": "当前客户端不支持此按钮",
