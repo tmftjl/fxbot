@@ -5,12 +5,39 @@ from __future__ import annotations
 import json
 import math
 from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from pathlib import Path
 from dataclasses import field, fields, dataclass
 from collections.abc import Mapping
 
 from ..platforms.qq.config import QQBotSettings
+
+if TYPE_CHECKING:
+    from ..core import Event
+
+
+def bot_switch_key(platform: str, bot_id: str) -> str:
+    """账号开关键：平台与 Bot 身份用单个冒号连接。"""
+    return f"{platform}:{bot_id}"
+
+
+def _disabled_bots(value: Any) -> tuple[str, ...]:
+    """校验停用账号名单，拒绝空项、重复项和含歧义冒号的键。"""
+    if not isinstance(value, (tuple, list)):
+        raise ValueError("disabled_bots 必须是数组")
+    keys: list[str] = []
+    for key in value:
+        if (
+            not isinstance(key, str)
+            or key != key.strip()
+            or key.count(":") != 1
+            or not all(part for part in key.split(":"))
+        ):
+            raise ValueError("disabled_bots 的每项必须是 平台:bot_id")
+        if key in keys:
+            raise ValueError("disabled_bots 不能包含重复项")
+        keys.append(key)
+    return tuple(keys)
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,6 +51,8 @@ class Settings:
     max_pending: int = 128
     close_timeout: float = 5.0
     qq_bots: Mapping[str, QQBotSettings] = field(default_factory=dict, repr=False)
+    # 停用账号只丢弃入站事件，连接与出站发送保持原样。
+    disabled_bots: tuple[str, ...] = ()
 
     @classmethod
     def load(cls, path: Path | None = None) -> "Settings":
@@ -60,6 +89,7 @@ class Settings:
             "max_pending": self.max_pending,
             "close_timeout": self.close_timeout,
             "qq_bots": {app_id: bot.to_payload() for app_id, bot in self.qq_bots.items()},
+            "disabled_bots": list(self.disabled_bots),
         }
 
     def __post_init__(self) -> None:
@@ -72,6 +102,7 @@ class Settings:
             if not isinstance(app_id, str) or not isinstance(credential, QQBotSettings):
                 raise ValueError("QQ AppID 必须为字符串，并配置有效凭证")
         object.__setattr__(self, "qq_bots", MappingProxyType(dict(self.qq_bots)))
+        object.__setattr__(self, "disabled_bots", _disabled_bots(self.disabled_bots))
         self._validate_listen()
 
     def _validate_listen(self) -> None:
@@ -100,3 +131,14 @@ class SettingsState:
 
     def replace(self, settings: Settings) -> None:
         self._settings = settings
+
+
+class BotSwitchGate:
+    """在业务路由前丢弃停用账号的入站事件；连接与出站发送不受影响。"""
+
+    def __init__(self, state: SettingsState) -> None:
+        self._state = state
+
+    async def __call__(self, event: "Event") -> bool:
+        """停用账号返回 False，由路由直接结束本次事件。"""
+        return bot_switch_key(event.platform, event.bot_id) not in self._state.current.disabled_bots

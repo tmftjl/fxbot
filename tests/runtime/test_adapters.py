@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import asyncio
 import unittest
+from types import SimpleNamespace
 from hashlib import sha1
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -16,7 +18,9 @@ from fxbot.console import auth
 from fxbot.config.storage import ConfigStorage
 from fxbot.runtime.server import create_app
 from fxbot.runtime.settings import Settings
+from fxbot.platforms.onebot11 import parse_event
 from tests.runtime.test_server import HEADERS
+from tests.migration.test_onebot11 import payload as onebot_payload
 
 APP_ID = "123456789"
 
@@ -50,6 +54,13 @@ class AdapterConfigTests(unittest.TestCase):
             "/fxbot/adapters",
             headers=self.headers,
             json={"config": config, "base_revision": revision if revision is not None else self._get()["revision"]},
+        )
+
+    def _switch(self, bot: str, enabled: bool) -> object:
+        return self.client.put(
+            "/fxbot/adapters/bots/switch",
+            headers=self.headers,
+            json={"bot": bot, "enabled": enabled},
         )
 
     def test_requires_console_authentication(self) -> None:
@@ -126,6 +137,82 @@ class AdapterConfigTests(unittest.TestCase):
         response = self._put(config)
         self.assertEqual(response.status_code, 200, response.text)
         self.assertNotIn(APP_ID, self.app.state.services.qq.connections)
+
+    def test_disabled_bots_payload_is_validated(self) -> None:
+        original = self.path.read_bytes()
+        config = self._get()["config"]
+        for value in (
+            "onebot11:100",
+            ["onebot11"],
+            ["a:b:c"],
+            ["onebot11:100", "onebot11:100"],
+            [" onebot11:100"],
+            ["onebot11:"],
+        ):
+            with self.subTest(value=value):
+                response = self._put({**config, "disabled_bots": value})
+                self.assertEqual(response.status_code, 400, response.text)
+                self.assertEqual(self.path.read_bytes(), original)
+
+    def test_bot_switch_persists_and_updates_running_settings(self) -> None:
+        data = self._get()
+        self.assertEqual(data["config"]["disabled_bots"], [])
+
+        response = self._switch("onebot11:100", False)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["config"]["disabled_bots"], ["onebot11:100"])
+        self.assertEqual(self.app.state.settings.current.disabled_bots, ("onebot11:100",))
+        saved = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["disabled_bots"], ["onebot11:100"])
+
+        response = self._switch("onebot11:100", True)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["config"]["disabled_bots"], [])
+        self.assertEqual(self.app.state.settings.current.disabled_bots, ())
+
+    def test_bot_switch_rejects_invalid_input(self) -> None:
+        for body in (
+            {"bot": "", "enabled": True},
+            {"bot": "onebot11", "enabled": True},
+            {"bot": "a:b:c", "enabled": True},
+            {"bot": " onebot11:100", "enabled": True},
+            {"bot": "onebot11:", "enabled": True},
+            {"bot": "onebot11:100", "enabled": 1},
+            {"bot": "onebot11:100", "enabled": "false"},
+        ):
+            with self.subTest(body=body):
+                response = self.client.put("/fxbot/adapters/bots/switch", headers=self.headers, json=body)
+                self.assertEqual(response.status_code, 400, response.text)
+
+    def test_qq_switch_keeps_connection_online(self) -> None:
+        config = self._get()["config"]
+        config["qq_bots"] = {APP_ID: {"secret": "app-secret", "mode": "webhook"}}
+        self.assertEqual(self._put(config).status_code, 200)
+        self.assertIn(APP_ID, self.app.state.services.qq.connections)
+
+        response = self._switch(f"qq:{APP_ID}", False)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIn(APP_ID, self.app.state.services.qq.connections)
+        self.assertEqual(self.app.state.settings.current.disabled_bots, (f"qq:{APP_ID}",))
+
+    def test_disabled_account_events_are_rejected_before_routes(self) -> None:
+        config = self._get()["config"]
+        config["disabled_bots"] = ["onebot11:100"]
+        self.assertEqual(self._put(config).status_code, 200)
+
+        event = parse_event(onebot_payload(), bot_id="100")
+        bot = SimpleNamespace(platform="onebot11", bot_id="100")
+        result = asyncio.run(self.app.state.runtime.router.dispatch(bot, event))
+        self.assertTrue(result.rejected)
+        self.assertEqual(result.handled, ())
+
+    def test_disabled_account_can_still_connect(self) -> None:
+        self.assertEqual(self._switch("onebot11:100", False).status_code, 200)
+        # 开关接口按磁盘配置替换运行期快照，连接令牌以文件中的值为准。
+        with self.client.websocket_connect(
+            "/onebot/v11/ws", headers={**HEADERS, "authorization": "Bearer runtime-token"}
+        ):
+            self.assertEqual(self.app.state.runtime.bots[0].bot_id, "100")
 
 
 if __name__ == "__main__":

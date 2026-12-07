@@ -20,7 +20,7 @@ from .runtime.browser import install as install_browser_renderer
 from .membership.guard import membership_guard
 from .membership.tasks import MembershipMaintenance
 from .runtime.commands import install
-from .runtime.settings import Settings
+from .runtime.settings import Settings, BotSwitchGate, SettingsState
 from .membership.service import membership_service
 from .permission.helpers import upsert_plugin_defaults, upsert_command_defaults
 from .permission.storage import get_storage
@@ -48,6 +48,7 @@ class Runtime:
     qq: QQService
     message_stats: MessageStats
     bot_ops: BotOpsStore
+    settings_state: SettingsState
 
 
 _dependencies_checked = False
@@ -62,6 +63,7 @@ def create_runtime(settings: Settings) -> Runtime:
         ensure_plugin_dependencies((definition.name for definition in plugins), plugins_dir())
         _dependencies_checked = True
     application = Application()
+    settings_state = SettingsState(settings)
     bot_ops = BotOpsStore()
     message_stats = MessageStats()
     application.add_send_observer(message_stats.record_send)
@@ -95,6 +97,8 @@ def create_runtime(settings: Settings) -> Runtime:
     application.resource(start_services, resources.aclose)
     application.resource(lambda: bot_ops.start(application), bot_ops.stop)
     application.resource(lambda: message_stats.start(application), message_stats.stop)
+    # 停用账号的事件在记录和业务准入之前丢弃，避免产生任何处理副作用。
+    application.router.add_preprocessor(BotSwitchGate(settings_state))
     application.router.add_preprocessor(bot_ops.capture)
     application.router.add_preprocessor(MembershipGate(config, membership_guard))
     application.router.add_preprocessor(MessagePolicy(config))
@@ -111,4 +115,15 @@ def create_runtime(settings: Settings) -> Runtime:
     application.resource(start_console, console_chat.stop)
     qq = QQService(application, settings)
     application.resource(qq.start, qq.close)
-    return Runtime(application, config, maintenance, scheduler, authorizer, chat, qq, message_stats, bot_ops)
+    return Runtime(
+        application,
+        config,
+        maintenance,
+        scheduler,
+        authorizer,
+        chat,
+        qq,
+        message_stats,
+        bot_ops,
+        settings_state,
+    )

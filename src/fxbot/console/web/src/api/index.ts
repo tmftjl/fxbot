@@ -212,6 +212,7 @@ export interface RuntimeConfigPayload {
   max_pending: number
   close_timeout: number
   qq_bots: Record<string, QQBotPayload>
+  disabled_bots: string[]
 }
 
 export interface AdapterStatus {
@@ -230,6 +231,8 @@ export const adapterApi = {
   get: () => api.get<AdapterConfigResponse>('/adapters'),
   save: (config: RuntimeConfigPayload, baseRevision: string) =>
     api.put<AdapterConfigResponse>('/adapters', { config, base_revision: baseRevision }),
+  switchBot: (bot: string, enabled: boolean) =>
+    api.put<AdapterConfigResponse>('/adapters/bots/switch', { bot, enabled }),
 }
 
 // 权限 API

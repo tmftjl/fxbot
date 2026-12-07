@@ -13,7 +13,7 @@ from fastapi.responses import JSONResponse
 
 from fxbot.core.application import ApplicationState, DuplicateBotError
 
-from .settings import Settings, SettingsState
+from .settings import Settings
 from ..bootstrap import Runtime, create_runtime
 from .connection import WireProtocol, ProtocolConnection
 from ..console.routes import (
@@ -69,8 +69,8 @@ def create_app(settings: Settings, services: Runtime | None = None) -> FastAPI:
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.runtime = runtime
     app.state.services = services
-    # 令牌与 QQ 凭证可在控制台修改；新连接读取当前快照，监听地址仍需重启生效。
-    app.state.settings = SettingsState(settings)
+    # 令牌、QQ 凭证和账号开关可由控制台热更新；监听地址仍需重启生效。
+    app.state.settings = services.settings_state
     app.state.adapter_lock = asyncio.Lock()
 
     @app.exception_handler(Exception)

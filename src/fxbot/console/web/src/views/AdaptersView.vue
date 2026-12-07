@@ -66,6 +66,7 @@ const appliedToken = ref('')
 const initialHost = ref('')
 const initialPort = ref(0)
 const botSaving = ref(false)
+const switching = ref('')
 
 const dialogVisible = ref(false)
 const editingAppId = ref<string | null>(null)
@@ -78,10 +79,35 @@ const qqBots = computed(() =>
 )
 
 const onlineKeys = computed(() => new Set(online.value.map((item) => `${item.adapter}:${item.self_id}`)))
+const disabledBots = computed(() => new Set(config.value?.disabled_bots || []))
 const onebotBots = computed(() => online.value.filter((item) => item.adapter.startsWith('onebot')))
+const accountKey = (adapter: string, selfId: string) => `${adapter}:${selfId}`
+const isAccountEnabled = (adapter: string, selfId: string) => !disabledBots.value.has(accountKey(adapter, selfId))
+const onebotAccounts = computed(() => {
+  // 在线账号和已停用的离线账号合并展示，确保停用后仍能在页面上重新启用。
+  const rows = new Map<string, { key: string; adapter: string; selfId: string; online: boolean }>()
+  for (const item of onebotBots.value) {
+    const key = accountKey(item.adapter, item.self_id)
+    rows.set(key, { key, adapter: item.adapter, selfId: item.self_id, online: true })
+  }
+  for (const key of disabledBots.value) {
+    if (!key.startsWith('onebot') || rows.has(key)) continue
+    const index = key.indexOf(':')
+    rows.set(key, { key, adapter: key.slice(0, index), selfId: key.slice(index + 1), online: false })
+  }
+  return [...rows.values()].sort(
+    (a, b) => a.adapter.localeCompare(b.adapter) || a.selfId.localeCompare(b.selfId),
+  )
+})
 const isBotOnline = (appId: string) => onlineKeys.value.has(`qq:${appId}`)
 const botStatusLabel = (appId: string, mode: string) =>
-  isBotOnline(appId) ? '在线' : mode === 'webhook' ? '待事件' : '离线'
+  !isAccountEnabled('qq', appId)
+    ? '已停用'
+    : isBotOnline(appId)
+      ? '在线'
+      : mode === 'webhook'
+        ? '待事件'
+        : '离线'
 const dirty = computed(
   () => !!config.value && !!applied.value && JSON.stringify(config.value) !== JSON.stringify(applied.value),
 )
@@ -176,7 +202,7 @@ const load = async () => {
 }
 
 const save = async () => {
-  if (!config.value || saving.value) return
+  if (!config.value || saving.value || switching.value) return
   const normalized: RuntimeConfigPayload = { ...config.value, host: config.value.host.trim() }
   const invalid = validateConfig(normalized)
   if (invalid) {
@@ -223,6 +249,32 @@ const saveBots = async (bots: Record<string, QQBotPayload>) => {
     return false
   } finally {
     botSaving.value = false
+  }
+}
+
+const toggleAccount = async (adapter: string, selfId: string, enabled: boolean) => {
+  const key = accountKey(adapter, selfId)
+  if (switching.value || !config.value) return
+  const previous = config.value.disabled_bots || []
+  // 先本地切换，点下去立刻有反馈；请求失败再恢复原状态。
+  config.value = {
+    ...config.value,
+    disabled_bots: enabled
+      ? previous.filter((item) => item !== key)
+      : [...previous.filter((item) => item !== key), key],
+  }
+  switching.value = key
+  try {
+    // 开关独立保存，立即生效；不需要再点顶部「保存」。
+    const data = await adapterApi.switchBot(key, enabled)
+    applyResponse(data, true)
+    ElMessage.success(enabled ? `已启用账号 ${key}` : `已停用账号 ${key}`)
+    if (data.warning) ElMessage.warning(data.warning)
+  } catch (error: any) {
+    if (config.value) config.value = { ...config.value, disabled_bots: previous }
+    ElMessage.error('切换开关失败：' + (error?.response?.data?.detail || error?.message || error))
+  } finally {
+    switching.value = ''
   }
 }
 
@@ -351,11 +403,13 @@ onMounted(() => {
   <div class="adapters-view">
     <PageHeader title="适配器配置" subtitle="OneBot 接入令牌与 QQ 官方 Bot 凭证">
       <template #actions>
-        <el-button :icon="Refresh" :loading="loading" :disabled="saving || botSaving" @click="load">重新加载</el-button>
+        <el-button :icon="Refresh" :loading="loading" :disabled="saving || botSaving || !!switching" @click="load">
+          重新加载
+        </el-button>
         <el-button
           type="primary"
           :loading="saving"
-          :disabled="!loaded || !dirty || loading || botSaving"
+          :disabled="!loaded || !dirty || loading || botSaving || !!switching"
           @click="save"
         >
           保存
@@ -438,12 +492,31 @@ onMounted(() => {
             </div>
           </el-form-item>
 
-          <el-form-item v-if="onebotBots.length" label="在线 OneBot Bot">
-            <div class="bot-chips">
-              <el-tag v-for="bot in onebotBots" :key="`${bot.adapter}:${bot.self_id}`" size="small">
-                {{ bot.adapter }} · {{ bot.self_id }}
-              </el-tag>
-            </div>
+          <el-form-item v-if="onebotAccounts.length" label="账号开关">
+            <el-table :data="onebotAccounts" size="small" row-key="key" class="account-table">
+              <el-table-column label="开关" width="80">
+                <template #default="{ row }">
+                  <el-switch
+                    :model-value="!disabledBots.has(row.key)"
+                    :loading="switching === row.key"
+                    :disabled="!!switching && switching !== row.key"
+                    @change="(value: any) => toggleAccount(row.adapter, row.selfId, value === true)"
+                  />
+                </template>
+              </el-table-column>
+              <el-table-column label="账号" min-width="200">
+                <template #default="{ row }">{{ row.adapter }} · {{ row.selfId }}</template>
+              </el-table-column>
+              <el-table-column label="状态" width="120">
+                <template #default="{ row }">
+                  <span class="status-cell" :class="{ online: row.online && !disabledBots.has(row.key) }">
+                    <span class="status-dot" />
+                    {{ disabledBots.has(row.key) ? '已停用' : row.online ? '在线' : '离线' }}
+                  </span>
+                </template>
+              </el-table-column>
+            </el-table>
+            <div class="field-help">开关即时生效；关闭后保持连接，但该账号收到的消息不再交给插件处理。</div>
           </el-form-item>
         </el-form>
       </el-card>
@@ -466,6 +539,16 @@ onMounted(() => {
         <el-empty v-if="!qqBots.length" description="还没有配置 QQ 官方 Bot" :image-size="72" />
 
         <el-table v-else :data="qqBots" row-key="appId">
+          <el-table-column label="开关" width="80" fixed="left">
+            <template #default="{ row }">
+              <el-switch
+                :model-value="isAccountEnabled('qq', row.appId)"
+                :loading="switching === accountKey('qq', row.appId)"
+                :disabled="!!switching && switching !== accountKey('qq', row.appId)"
+                @change="(value: any) => toggleAccount('qq', row.appId, value === true)"
+              />
+            </template>
+          </el-table-column>
           <el-table-column prop="appId" label="AppID" min-width="130" />
           <el-table-column label="接入方式" width="120">
             <template #default="{ row }">
@@ -476,7 +559,7 @@ onMounted(() => {
           </el-table-column>
           <el-table-column label="状态" width="100">
             <template #default="{ row }">
-              <span class="status-cell" :class="{ online: isBotOnline(row.appId) }">
+              <span class="status-cell" :class="{ online: isBotOnline(row.appId) && isAccountEnabled('qq', row.appId) }">
                 <span class="status-dot" />
                 {{ botStatusLabel(row.appId, row.mode) }}
               </span>
@@ -499,6 +582,9 @@ onMounted(() => {
             </template>
           </el-table-column>
         </el-table>
+        <div v-if="qqBots.length" class="field-help">
+          开关即时生效；关闭后保持连接，但该账号收到的消息不再交给插件处理。
+        </div>
       </el-card>
     </template>
 
@@ -646,6 +732,11 @@ onMounted(() => {
 <style scoped lang="scss">
 .adapters-view {
   padding: 24px 28px 32px;
+
+  // 关闭态统一灰色，避免与启用态的强调色混淆。
+  :deep(.el-switch) {
+    --el-switch-off-color: var(--color-text-tertiary);
+  }
 }
 
 .adapter-alert {
@@ -755,10 +846,8 @@ onMounted(() => {
   }
 }
 
-.bot-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
+.account-table {
+  width: 100%;
 }
 
 .intent-options {

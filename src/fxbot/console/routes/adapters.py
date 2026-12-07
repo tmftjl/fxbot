@@ -52,6 +52,16 @@ def _payload(request: Request, settings: Settings, revision: str, warning: str |
     }
 
 
+def _switch_key(value: Any) -> str:
+    """账号键只接受 平台:bot_id，避免与嵌套平台名混淆。"""
+    if not isinstance(value, str) or value != value.strip() or value.count(":") != 1:
+        raise HTTPException(400, "账号键必须是 平台:bot_id")
+    platform, bot_id = value.split(":")
+    if not platform or not bot_id:
+        raise HTTPException(400, "账号键必须是 平台:bot_id")
+    return value
+
+
 async def _disconnect_onebot(application) -> list[str]:
     """令牌变更后关闭旧 OneBot 连接，要求客户端用新令牌重新握手。"""
     bots = [bot for bot in application.bots if bot.platform == "onebot11" or bot.platform.startswith("onebot12.")]
@@ -105,3 +115,31 @@ async def update_adapters(request: Request, payload: dict[str, Any]) -> dict[str
             if failed:
                 warnings.append(f"令牌已保存，但以下 OneBot 连接未能主动断开：{', '.join(failed)}")
         return _payload(request, candidate, _revision(storage), "；".join(warnings) or None)
+
+
+@router.put("/bots/switch")
+async def switch_bot(request: Request, payload: dict[str, Any]) -> dict[str, Any]:
+    """切换单个账号的入站处理；不断开连接，也不重载 QQ 凭证。"""
+    key = _switch_key(payload.get("bot"))
+    enabled = payload.get("enabled")
+    if type(enabled) is not bool:
+        raise HTTPException(400, "enabled 必须是布尔值")
+    storage = _storage()
+    async with request.app.state.adapter_lock:
+        settings, _disk_revision, warning = _load(request)
+        disabled = [item for item in settings.disabled_bots if item != key]
+        if not enabled:
+            disabled.append(key)
+        values = settings.to_payload()
+        values["disabled_bots"] = disabled
+        try:
+            candidate = Settings.from_mapping(values)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        try:
+            storage.write(values)
+        except OSError as exc:
+            logger.opt(exception=True).error("[Console] 保存账号开关失败")
+            raise HTTPException(500, "保存失败，请稍后再试") from exc
+        request.app.state.settings.replace(candidate)
+        return _payload(request, candidate, _revision(storage), warning)
