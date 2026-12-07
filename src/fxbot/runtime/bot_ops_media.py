@@ -6,8 +6,11 @@ import os
 import time
 import shutil
 import threading
+from typing import Any
 from hashlib import sha256
 from pathlib import Path
+
+from PIL import Image
 
 from ..utils.paths import cache_dir
 
@@ -15,6 +18,25 @@ MEDIA_BYTES = 500 * 1024 * 1024
 DISK_RESERVE = 1024 * 1024 * 1024
 CACHE_LOCK = threading.RLock()
 DOWNLOAD_LOCKS = tuple(threading.Lock() for _ in range(32))
+
+
+def dimensions(value: dict[str, Any]) -> dict[str, int]:
+    width, height = value.get("width"), value.get("height")
+    if type(width) is int and type(height) is int and 0 < width <= 100000 and 0 < height <= 100000:
+        return {"width": width, "height": height}
+    return {}
+
+
+def image_dimensions(path: Path) -> dict[str, int]:
+    """只读本地图片头，不为布局下载远程图片。"""
+    try:
+        with Image.open(path) as image:
+            width, height = image.size
+            if image.getexif().get(274) in {5, 6, 7, 8}:
+                width, height = height, width
+            return dimensions({"width": width, "height": height})
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return {}
 
 
 def make_room(size: int) -> bool:

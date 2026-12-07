@@ -30,7 +30,15 @@ from ...core.types import UnsupportedCapability
 from ...core.errors import BotOffline, ActionFailed
 from ...utils.paths import cache_dir
 from ..dependencies import runtime_for
-from ...runtime.bot_ops_media import CACHE_LOCK, DOWNLOAD_LOCKS, touch, make_room, save_bytes
+from ...runtime.bot_ops_media import (
+    CACHE_LOCK,
+    DOWNLOAD_LOCKS,
+    touch,
+    make_room,
+    dimensions,
+    save_bytes,
+    image_dimensions,
+)
 
 router = APIRouter(prefix="/botops", tags=["fxbot-botops"], dependencies=[Depends(bearer_auth)])
 # 图片由 img 标签直接加载，不能带 Authorization 头，单独用查询参数令牌鉴权。
@@ -157,7 +165,10 @@ def _save_media(
     voices: list[tuple[bytes, str]],
 ) -> list[Any]:
     """把控制台发出的媒体落到缓存目录，消息里只存相对文件名。"""
-    media: list[Any] = [f"local:{name}" for data in images if (name := _save_bytes(data))]
+    media: list[Any] = [
+        {"type": "image", "src": f"local:{name}", **image_dimensions(cache_dir("botops") / name)}
+        for data in images if (name := _save_bytes(data))
+    ]
     media.extend({"type": kind, "src": f"local:{name}" if name else ""}
                  for kind, files in (("video", videos), ("voice", voices))
                  for data, _ in files for name in [_save_bytes(data)])
@@ -269,7 +280,7 @@ def _decode_files(
     return result
 
 
-def _media_entry(value: Any, token: str) -> dict[str, str] | None:
+def _media_entry(value: Any, token: str) -> dict[str, Any] | None:
     """统一成 {type, src}；兼容旧数据里的纯图片 URL。"""
     if isinstance(value, str):
         kind, src = "image", value
@@ -289,6 +300,8 @@ def _media_entry(value: Any, token: str) -> dict[str, str] | None:
     else:
         return None
     entry = {"type": kind, "src": src}
+    if isinstance(value, dict):
+        entry.update(dimensions(value))
     if kind == "image":
         entry["thumb"] = f"{src}&thumb=1"
     return entry
@@ -512,10 +525,13 @@ async def botops_ws(websocket: WebSocket, token: str = "") -> None:
     subscription: tuple[str, str, str, str] | None = None
     version = 0
     bot = None
+    activity_queue = store.subscribe_activity()
+    activity_task = asyncio.create_task(activity_queue.get())
 
     try:
+        await websocket.send_json({"type": "activity", "data": await asyncio.to_thread(store.history.activities)})
         while True:
-            tasks = {receive}
+            tasks = {receive, activity_task}
             if queue_task is not None:
                 tasks.add(queue_task)
             done, _ = await asyncio.wait(tasks, timeout=15, return_when=asyncio.FIRST_COMPLETED)
@@ -582,6 +598,14 @@ async def botops_ws(websocket: WebSocket, token: str = "") -> None:
                 elif action == "ping":
                     await websocket.send_json({"type": "pong"})
                 continue
+            if activity_task in done:
+                activity = [activity_task.result()]
+                while not activity_queue.empty() and len(activity) < 64:
+                    activity.append(activity_queue.get_nowait())
+                if any(item.get("resync") for item in activity):
+                    activity = await asyncio.to_thread(store.history.activities)
+                await websocket.send_json({"type": "activity", "data": activity})
+                activity_task = asyncio.create_task(activity_queue.get())
             if queue_task is not None and queue_task in done:
                 try:
                     item = queue_task.result()
@@ -603,9 +627,13 @@ async def botops_ws(websocket: WebSocket, token: str = "") -> None:
         pass
     finally:
         receive.cancel()
+        activity_task.cancel()
+        store.unsubscribe_activity(activity_queue)
         if queue_task is not None:
             queue_task.cancel()
-        await asyncio.gather(receive, *([queue_task] if queue_task is not None else []), return_exceptions=True)
+        await asyncio.gather(
+            receive, activity_task, *([queue_task] if queue_task is not None else []), return_exceptions=True,
+        )
         if queue is not None and subscription is not None:
             store.unsubscribe(*subscription, queue)
 

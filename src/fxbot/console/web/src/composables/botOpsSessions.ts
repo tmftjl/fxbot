@@ -1,5 +1,6 @@
 import type { BotOpsMessage, BotOpsMention } from '@/api/botops'
 import type { ReadingPosition } from './useChatScroll'
+import { clearImageSizes } from './botOpsImageSizes'
 
 export interface Attachment {
   kind: 'image' | 'video' | 'voice'
@@ -22,10 +23,11 @@ export interface BotOpsSession {
 
 // 页面卸载后仍保留近期会话；不把聊天和附件写入 localStorage。
 export const botOpsSessions = new Map<string, BotOpsSession>()
-export const targetLists = new Map<string, { id: string; name: string; lastSeen: number; pinned: boolean }[]>()
+export const targetLists = new Map<string, { id: string; name: string; lastSeen: number; pinned: boolean; activityId?: number }[]>()
 export const botOpsSelection = { botKey: '', mode: 'group' as 'group' | 'private', targetId: '' }
 
 export function clearBotOpsSessions() {
+  clearImageSizes()
   botOpsSessions.clear()
   targetLists.clear()
   botOpsSelection.botKey = ''

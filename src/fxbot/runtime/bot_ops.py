@@ -21,7 +21,7 @@ from loguru import logger
 
 from ..core import Event
 from ..utils.paths import data_dir, cache_dir
-from .bot_ops_media import CACHE_LOCK, make_room, save_bytes
+from .bot_ops_media import CACHE_LOCK, make_room, dimensions, save_bytes, image_dimensions
 from .bot_ops_history import BotOpsHistory
 
 DATABASE_NAME = "bot_ops.db"
@@ -68,6 +68,7 @@ class Outbound:
     mentions: list[dict[str, str]] = field(default_factory=list)
     reply: dict[str, str] | None = None
     forward: bool = False
+    media_dimensions: list[dict[str, int]] = field(default_factory=list)
 
 
 def _media_ext(data: bytes) -> str:
@@ -140,7 +141,7 @@ def _link_media_file(path: Path) -> str | None:
         return None
 
 
-def _media_value(source: Any, kind: str) -> Any:
+def _media_value(source: Any, kind: str, size: dict[str, int] | None = None) -> Any:
     """把消息段来源转成媒体引用；无法展示时返回 None。"""
     value: str | None = None
     if isinstance(source, bytes):
@@ -164,7 +165,13 @@ def _media_value(source: Any, kind: str) -> Any:
         value = _link_media_file(source)
     if value is None:
         return None
-    return value if kind == "image" else {"type": kind, "src": value}
+    entry = {"type": kind, "src": value}
+    if kind == "image":
+        measured = size or {}
+        if not measured and value.startswith("local:"):
+            measured = image_dimensions(cache_dir("botops") / value.removeprefix("local:"))
+        entry.update(measured)
+    return entry
 
 
 def _format_segments(segments: list[Any]) -> tuple[str, list[dict[str, str]], dict[str, str] | None, bool]:
@@ -234,6 +241,7 @@ class BotOpsStore:
         self._closed = False
         self._messages: dict[tuple[str, str, str, str], deque[dict[str, Any]]] = {}
         self._subscribers: dict[tuple[str, str, str, str], set[asyncio.Queue]] = {}
+        self._activity_subscribers: set[asyncio.Queue] = set()
         self._target_writes: dict[tuple[str, str, str, str], float] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
         # 用时间戳做起点，进程重启后新消息 ID 仍大于旧 ID。
@@ -390,6 +398,7 @@ class BotOpsStore:
             return
         text, mentions, reply, forward = _format_segments(message.segments)
         sources: list[tuple[str, Any]] = []
+        sizes: list[dict[str, int]] = []
         images = 0
         for segment in message.segments:
             if segment.type == "image":
@@ -401,6 +410,7 @@ class BotOpsStore:
                 continue
             kind = "video" if segment.type == "video" else "voice" if segment.type != "image" else "image"
             sources.append((kind, source))
+            sizes.append(dimensions(segment.data))
         item = Outbound(
             platform=bot.platform,
             bot_id=bot.bot_id,
@@ -413,6 +423,7 @@ class BotOpsStore:
             mentions=mentions,
             reply=reply,
             forward=forward,
+            media_dimensions=sizes,
         )
         queue = self._queue
         if queue is None:
@@ -421,12 +432,22 @@ class BotOpsStore:
         await queue.put(item)
 
     def subscribe(self, platform: str, bot_id: str, kind: str, target_id: str) -> asyncio.Queue:
-        """订阅某个会话的新消息，供控制台 SSE 实时推送。"""
+        """订阅某个会话的新消息。"""
         queue: asyncio.Queue = asyncio.Queue(maxsize=200)
         key = (platform, bot_id, kind, target_id)
         with self._lock:
             self._subscribers.setdefault(key, set()).add(queue)
         return queue
+
+    def subscribe_activity(self) -> asyncio.Queue:
+        queue: asyncio.Queue = asyncio.Queue(maxsize=200)
+        with self._lock:
+            self._activity_subscribers.add(queue)
+        return queue
+
+    def unsubscribe_activity(self, queue: asyncio.Queue) -> None:
+        with self._lock:
+            self._activity_subscribers.discard(queue)
 
     def unsubscribe(self, platform: str, bot_id: str, kind: str, target_id: str, queue: asyncio.Queue) -> None:
         key = (platform, bot_id, kind, target_id)
@@ -468,8 +489,9 @@ class BotOpsStore:
 
     def _record_send_sync(self, item: Outbound) -> None:
         media: list[Any] = []
-        for kind, source in item.sources:
-            value = _media_value(source, kind)
+        for index, (kind, source) in enumerate(item.sources):
+            size = item.media_dimensions[index] if index < len(item.media_dimensions) else None
+            value = _media_value(source, kind, size)
             if value is not None:
                 media.append(value)
             elif kind != "image":
@@ -585,7 +607,7 @@ class BotOpsStore:
             if segment.type == "image":
                 images += 1
                 source = segment.data.get("url") or segment.data.get("file")
-                value = _media_value(source, "image")
+                value = _media_value(source, "image", dimensions(segment.data))
                 if value is not None:
                     media.append(value)
                 continue
@@ -702,6 +724,16 @@ class BotOpsStore:
             subscribers = tuple(self._subscribers.get(key, ()))
             loop = self._loop
             if loop is not None:
+                if not item["recalled"]:
+                    activity = {"platform": key[0], "bot_id": key[1], "kind": key[2],
+                                "target_id": key[3], "activity_id": item["id"],
+                                "last_seen": item["created_at"],
+                                "name": item["user_name"] if key[2] == "private" and item["direction"] == "in" else ""}
+                    for queue in tuple(self._activity_subscribers):
+                        try:
+                            loop.call_soon_threadsafe(self._offer, queue, activity)
+                        except RuntimeError:
+                            pass
                 for queue in subscribers:
                     try:
                         loop.call_soon_threadsafe(self._offer, queue, dict(item))

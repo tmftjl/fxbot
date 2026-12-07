@@ -25,6 +25,16 @@ export interface BotOpsGroup {
   pinned?: boolean
 }
 
+export interface BotOpsActivity {
+  platform: string
+  bot_id: string
+  kind: 'group' | 'private'
+  target_id: string
+  activity_id: number
+  last_seen: number
+  name: string
+}
+
 export interface BotOpsMember {
   user_id: string
   nickname: string
@@ -36,6 +46,8 @@ export interface BotOpsMedia {
   type: 'image' | 'video' | 'voice'
   src: string
   thumb?: string
+  width?: number
+  height?: number
 }
 
 export interface BotOpsMention {

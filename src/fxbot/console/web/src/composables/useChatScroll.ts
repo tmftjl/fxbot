@@ -14,6 +14,7 @@ export function useChatScroll(root: Ref<HTMLElement | undefined>) {
   let frame = 0
   let observer: ResizeObserver | undefined
   let disposed = false
+  let dragging = false
   let reading: ReadingPosition = { bottom: true, top: 0 }
 
   function capture(): ReadingPosition {
@@ -48,7 +49,7 @@ export function useChatScroll(root: Ref<HTMLElement | undefined>) {
   }
 
   function schedule() {
-    if (frame) return
+    if (frame || dragging || disposed) return
     const version = generation
     frame = requestAnimationFrame(() => {
       frame = 0
@@ -79,6 +80,8 @@ export function useChatScroll(root: Ref<HTMLElement | undefined>) {
   }
 
   function onScroll() {
+    // 程序定位和布局补偿产生的 scroll 不能覆盖原来的阅读锚点。
+    if (frame) return
     const box = root.value
     if (!box) return
     if (!pinned.value && box.scrollHeight - box.scrollTop - box.clientHeight <= 4) {
@@ -102,13 +105,33 @@ export function useChatScroll(root: Ref<HTMLElement | undefined>) {
 
   function onPointer(event: PointerEvent) {
     const box = root.value
-    if (box && (event.pointerType === 'touch' || event.clientX >= box.getBoundingClientRect().right - 16)) intent()
+    if (box && (event.pointerType === 'touch' || event.clientX >= box.getBoundingClientRect().right - 16)) {
+      dragging = true
+      intent()
+      window.addEventListener('pointerup', endDrag, { once: true })
+      window.addEventListener('pointercancel', endDrag, { once: true })
+    }
+  }
+
+  function endDrag() {
+    window.removeEventListener('pointerup', endDrag)
+    window.removeEventListener('pointercancel', endDrag)
+    dragging = false
+    capture()
+    schedule()
   }
 
   function changed(added = 0) {
     if (!pinned.value) unread.value += added
     schedule()
   }
+
+  function beforeLayout() {
+    if (!frame) capture()
+    schedule()
+  }
+
+  function afterLayout() { schedule() }
 
   const stop = watch(root, async (element) => {
     observer?.disconnect()
@@ -126,8 +149,10 @@ export function useChatScroll(root: Ref<HTMLElement | undefined>) {
     stop()
     observer?.disconnect()
     cancelAnimationFrame(frame)
+    window.removeEventListener('pointerup', endDrag)
+    window.removeEventListener('pointercancel', endDrag)
   })
 
   return { pinned, unread, capture, restore, intent, onScroll, onWheel, onPointer, changed,
-    bottom: () => restore({ bottom: true, top: 0 }), layoutChanged: schedule }
+    bottom: () => restore({ bottom: true, top: 0 }), beforeLayout, afterLayout, layoutChanged: schedule }
 }

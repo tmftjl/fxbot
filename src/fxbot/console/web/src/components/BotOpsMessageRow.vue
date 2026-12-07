@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import { Top } from '@element-plus/icons-vue'
-import type { BotOpsBot, BotOpsMessage } from '@/api/botops'
+import type { BotOpsBot, BotOpsMedia, BotOpsMessage } from '@/api/botops'
+import { cachedImageSize, rememberImageSize, validImageSize, type ImageSize } from '@/composables/botOpsImageSizes'
 
 const props = defineProps<{
   message: BotOpsMessage
@@ -16,9 +17,12 @@ const emit = defineEmits<{
   mention: [message: BotOpsMessage]
   jump: [message: BotOpsMessage]
   record: [message: BotOpsMessage]
+  beforeLayout: []
+  afterLayout: []
 }>()
 const failed = ref(new Set<number>())
 const original = ref(new Set<number>())
+const measured = ref<Record<string, ImageSize>>({})
 const avatar = computed(() => {
   if (props.message.direction === 'out') return props.bot?.avatar || ''
   const id = props.message.user_id
@@ -40,11 +44,37 @@ const quotePreview = computed(() => {
   return source.forward ? '[合并转发]' : '[媒体消息]'
 })
 const labels = { image: '图片', video: '视频', voice: '语音' }
-function imageError(index: number) {
+async function imageError(index: number) {
+  emit('beforeLayout')
   if (props.message.media[index]?.thumb && !original.value.has(index)) original.value = new Set([...original.value, index])
   else failed.value = new Set([...failed.value, index])
+  await nextTick()
+  emit('afterLayout')
 }
 function openImage(src: string) { window.open(src, '_blank', 'noopener') }
+
+function sizeOf(item: BotOpsMedia) {
+  return validImageSize(item.width, item.height) || measured.value[item.src] || cachedImageSize(item.src)
+}
+
+function imageStyle(item: BotOpsMedia) {
+  const size = sizeOf(item)
+  if (!size) return { width: 'min(180px, 48vw)', aspectRatio: '1' }
+  const scale = Math.min(1, 320 / size.width, 400 / size.height)
+  return { width: `min(${Math.round(size.width * scale)}px, 48vw)`, aspectRatio: `${size.width} / ${size.height}` }
+}
+
+async function imageLoaded(item: BotOpsMedia, event: Event) {
+  const image = event.target as HTMLImageElement
+  const size = validImageSize(image.naturalWidth, image.naturalHeight)
+  if (!size) return
+  if (sizeOf(item)) return
+  emit('beforeLayout')
+  rememberImageSize(item.src, size)
+  measured.value = { ...measured.value, [item.src]: size }
+  await nextTick()
+  emit('afterLayout')
+}
 </script>
 
 <template>
@@ -70,9 +100,9 @@ function openImage(src: string) { window.open(src, '_blank', 'noopener') }
       </div>
       <div v-else-if="message.text" class="bubble">{{ message.text }}</div>
       <template v-for="(item, index) in message.media" :key="`${item.type}-${index}-${item.src}`">
-        <div v-if="item.type === 'image' && item.src && !failed.has(index)" class="image-slot">
+        <div v-if="item.type === 'image' && item.src && !failed.has(index)" class="image-slot" :style="imageStyle(item)">
           <img :src="original.has(index) ? item.src : (item.thumb || item.src)" loading="lazy" decoding="async"
-            alt="图片消息" @error="imageError(index)" @click="openImage(item.src)" />
+            alt="图片消息" @load="imageLoaded(item, $event)" @error="imageError(index)" @click="openImage(item.src)" />
         </div>
         <video v-else-if="item.type === 'video' && item.src" :src="item.src" controls preload="none" />
         <audio v-else-if="item.type === 'voice' && item.src" :src="item.src" controls preload="none" />
@@ -102,8 +132,9 @@ function openImage(src: string) { window.open(src, '_blank', 'noopener') }
 .quote-block { display: flex; align-items: center; gap: 8px; max-width: 100%; padding: 8px 10px; margin-bottom: 6px; border-left: 3px solid var(--color-primary); background: var(--color-bg-secondary); border-radius: 6px; font-size: 12px; cursor: pointer; }
 .quote-name { flex: none; font-weight: 600; }
 .quote-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.image-slot { width: min(240px, 48vw); height: 180px; margin-top: 6px; border-radius: 8px; background: var(--color-bg-secondary); overflow: hidden; }
-.image-slot img { display: block; width: 100%; height: 100%; object-fit: contain; cursor: zoom-in; }
+.image-slot { flex: none; margin-top: 6px; border-radius: 8px; overflow: hidden; background: var(--color-bg-secondary); }
+.image-slot img { display: block; width: 100%; height: 100%; object-fit: contain; object-position: left top; cursor: zoom-in; }
+.out .image-slot img { object-position: right top; }
 video { width: min(280px, 48vw); height: 210px; margin-top: 6px; border-radius: 8px; background: black; }
 audio { width: min(260px, 48vw); height: 54px; margin-top: 6px; }
 .expired { color: var(--color-text-tertiary); font-size: 12px; }

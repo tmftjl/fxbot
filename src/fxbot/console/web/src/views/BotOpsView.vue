@@ -10,6 +10,7 @@ import {
   botOpsApi,
   type ActionPayload,
   type BotOpsBot,
+  type BotOpsActivity,
   type BotOpsMember,
   type BotOpsMessage,
   type BotOpsMention,
@@ -22,6 +23,7 @@ interface Target {
   name: string
   lastSeen: number
   pinned: boolean
+  activityId?: number
 }
 
 const bots = ref<BotOpsBot[]>([])
@@ -74,6 +76,9 @@ const messageError = ref('')
 const connectionStatus = ref('连接中')
 const pendingMessages = new Map<number, BotOpsMessage>()
 let messageFrame = 0
+const activityByList = new Map<string, Map<string, BotOpsActivity>>()
+const pendingActivity = new Map<string, BotOpsActivity>()
+let activityFrame = 0
 
 const draft = ref('')
 const attachments = ref<Attachment[]>([])
@@ -139,7 +144,8 @@ const filteredTargets = computed(() => {
         (item) => item.id.toLowerCase().includes(keyword) || item.name.toLowerCase().includes(keyword),
       )
     : [...targets.value]
-  return list.sort((left, right) => Number(right.pinned) - Number(left.pinned))
+  return list.sort((left, right) => Number(right.pinned) - Number(left.pinned)
+    || (right.activityId ?? right.lastSeen * 1000) - (left.activityId ?? left.lastSeen * 1000))
 })
 const canSend = computed(
   () =>
@@ -222,6 +228,56 @@ function clearPending() {
   pendingMessages.clear()
 }
 
+function withActivity(listKey: string, items: Target[]): Target[] {
+  const activity = activityByList.get(listKey)
+  if (!activity) return items
+  const byId = new Map(items.map(item => [item.id, item]))
+  for (const item of activity.values()) {
+    const old = byId.get(item.target_id)
+    if (old?.activityId && old.activityId > item.activity_id) continue
+    byId.set(item.target_id, {
+      id: item.target_id, name: old?.name || item.name, pinned: old?.pinned ?? false,
+      lastSeen: item.last_seen, activityId: item.activity_id,
+    })
+  }
+  return [...byId.values()]
+}
+
+function flushActivity() {
+  activityFrame = 0
+  const changed = new Set<string>()
+  for (const item of pendingActivity.values()) {
+    const listKey = `${item.platform}:${item.bot_id}:${item.kind}`
+    const activity = activityByList.get(listKey) ?? new Map<string, BotOpsActivity>()
+    if ((activity.get(item.target_id)?.activity_id ?? 0) >= item.activity_id) continue
+    activity.set(item.target_id, item)
+    activityByList.set(listKey, activity)
+    changed.add(listKey)
+  }
+  pendingActivity.clear()
+  for (const listKey of changed) {
+    const bot = currentBot.value
+    const groupKey = bot ? `${bot.platform}:${bot.bot_id}:group` : ''
+    const privateKey = bot ? `${bot.platform}:${bot.bot_id}:private` : ''
+    const current = listKey === groupKey ? groups.value : listKey === privateKey ? privates.value : undefined
+    // 未显示过的列表只保留摘要，首次打开时与本地群名、置顶状态一起合并。
+    const cached = current ?? targetLists.get(listKey)
+    if (!cached) continue
+    const updated = withActivity(listKey, cached)
+    targetLists.set(listKey, updated)
+    if (listKey === groupKey) groups.value = updated
+    else if (listKey === privateKey) privates.value = updated
+  }
+}
+
+function queueActivity(items: BotOpsActivity[]) {
+  for (const item of items) {
+    const key = `${item.platform}:${item.bot_id}:${item.kind}:${item.target_id}`
+    if ((pendingActivity.get(key)?.activity_id ?? 0) < item.activity_id) pendingActivity.set(key, item)
+  }
+  if (!activityFrame) activityFrame = requestAnimationFrame(flushActivity)
+}
+
 function scheduleReconnect() {
   if (disposed || reconnectTimer) return
   reconnectTimer = setTimeout(() => {
@@ -272,9 +328,13 @@ function connectSocket() {
     heartbeat()
     let payload: {
       type?: string; platform?: string; bot_id?: string; version?: number
-      kind?: string; target_id?: string; data?: BotOpsMessage[]; reset?: boolean
+      kind?: string; target_id?: string; data?: BotOpsMessage[] | BotOpsActivity[]; reset?: boolean
     }
     try { payload = JSON.parse(event.data) } catch { return }
+    if (payload.type === 'activity' && Array.isArray(payload.data)) {
+      queueActivity(payload.data as BotOpsActivity[])
+      return
+    }
     const bot = currentBot.value
     if (!bot || payload.platform !== bot.platform || payload.bot_id !== bot.bot_id ||
         payload.version !== requestVersion || payload.kind !== mode.value ||
@@ -287,7 +347,7 @@ function connectSocket() {
         void syncMessages()
         return
       }
-      queueMessages(payload.data)
+      queueMessages(payload.data as BotOpsMessage[])
     }
   }
 
@@ -454,6 +514,7 @@ async function loadTargets() {
   targetsLoading.value = !cached
   const apply = (items: Target[]) => {
     if (disposed || version !== targetVersion) return
+    items = withActivity(listKey, items)
     targetLists.set(listKey, items)
     while (targetLists.size > 20) targetLists.delete(targetLists.keys().next().value!)
     ;(kind === 'group' ? groups : privates).value = items
@@ -1088,6 +1149,8 @@ onUnmounted(() => {
   messageRequest?.abort()
   targetRequest?.abort()
   clearPending()
+  cancelAnimationFrame(activityFrame)
+  pendingActivity.clear()
   closeSocket()
 })
 </script>
@@ -1263,7 +1326,8 @@ onUnmounted(() => {
                   :message="message" :bot="currentBot" :group="isGroup"
                   :quoted="quotedMessage(message) || undefined" :highlight="highlightedId === message.id"
                   @recall="recall" @quote="startQuote" @mention="mentionSender"
-                  @jump="jumpToQuote" @record="openChatRecord" />
+                  @jump="jumpToQuote" @record="openChatRecord"
+                  @before-layout="chatScroll.beforeLayout" @after-layout="chatScroll.afterLayout" />
               </div>
 
               <el-empty

@@ -44,6 +44,25 @@ class BotOpsHistory:
         with self._lock:
             return int(self.connection.execute("SELECT COALESCE(MAX(revision), 0) FROM history").fetchone()[0])
 
+    def activities(self) -> list[dict[str, Any]]:
+        """每个会话只发送最新消息摘要，不把其他会话正文推给页面。"""
+        with self._lock:
+            rows = self.connection.execute(
+                "SELECT h.platform,h.bot_id,h.kind,h.target_id,h.id,h.created_at,h.payload "
+                "FROM history h JOIN (SELECT MAX(id) AS id FROM history WHERE created_at>=? "
+                "GROUP BY platform,bot_id,kind,target_id) latest ON latest.id=h.id",
+                (int(time.time()) - HISTORY_DAYS * 86400,),
+            ).fetchall()
+        result = []
+        for row in rows:
+            item = json.loads(row["payload"])
+            result.append({
+                "platform": row["platform"], "bot_id": row["bot_id"], "kind": row["kind"],
+                "target_id": row["target_id"], "activity_id": row["id"], "last_seen": row["created_at"],
+                "name": item["user_name"] if row["kind"] == "private" and item["direction"] == "in" else "",
+            })
+        return result
+
     def append(self, key: tuple[str, str, str, str], item: dict[str, Any]) -> bool:
         return bool(self.append_many([(key, item)]))
 

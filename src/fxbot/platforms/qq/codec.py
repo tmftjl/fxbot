@@ -193,8 +193,12 @@ def parse_message(data: dict, *, guild: bool = False) -> Message:
         if item.get("url") is None:
             continue
         url = media_url(item.get("url"))
+        dimensions = {
+            key: item[key] for key in ("width", "height")
+            if type(item.get(key)) is int and item[key] > 0
+        }
         if guild:
-            segments.append(MessageSegment("image", {"file": url, "url": url, "name": ""}))
+            segments.append(MessageSegment("image", {"file": url, "url": url, "name": "", **dimensions}))
             continue
         if not isinstance(item.get("content_type"), str):
             raise ValueError("QQ 媒体信息格式无效")
@@ -208,7 +212,7 @@ def parse_message(data: dict, *, guild: bool = False) -> Message:
             if mime.startswith("video/")
             else "file"
         )
-        segments.append(MessageSegment(kind, {"file": url, "url": url, "name": item.get("filename", "")}))
+        segments.append(MessageSegment(kind, {"file": url, "url": url, "name": item.get("filename", ""), **dimensions}))
     if guild:
         segments.extend(MessageSegment("qq:embed", item) for item in data.get("embeds") or [])
         if data.get("ark"):
