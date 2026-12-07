@@ -15,6 +15,7 @@ export function useChatScroll(root: Ref<HTMLElement | undefined>) {
   let observer: ResizeObserver | undefined
   let disposed = false
   let dragging = false
+  let programmaticTop: number | null = null
   let reading: ReadingPosition = { bottom: true, top: 0 }
 
   function capture(): ReadingPosition {
@@ -39,6 +40,7 @@ export function useChatScroll(root: Ref<HTMLElement | undefined>) {
   function apply(position: ReadingPosition) {
     const box = root.value
     if (!box) return
+    const oldTop = box.scrollTop
     if (position.bottom) box.scrollTop = box.scrollHeight
     else {
       const row = position.anchor === undefined ? null :
@@ -46,6 +48,7 @@ export function useChatScroll(root: Ref<HTMLElement | undefined>) {
       if (row) box.scrollTop += row.getBoundingClientRect().top - box.getBoundingClientRect().top - (position.offset ?? 0)
       else box.scrollTop = position.top
     }
+    if (Math.abs(oldTop - box.scrollTop) > 0.5) programmaticTop = box.scrollTop
   }
 
   function schedule() {
@@ -75,27 +78,48 @@ export function useChatScroll(root: Ref<HTMLElement | undefined>) {
     ++generation
     cancelAnimationFrame(frame)
     frame = 0
+    programmaticTop = null
     pinned.value = false
     capture()
   }
 
   function onScroll() {
-    // 程序定位和布局补偿产生的 scroll 不能覆盖原来的阅读锚点。
-    if (frame) return
     const box = root.value
     if (!box) return
-    if (!pinned.value && box.scrollHeight - box.scrollTop - box.clientHeight <= 4) {
+    if (programmaticTop !== null && Math.abs(box.scrollTop - programmaticTop) <= 1) {
+      programmaticTop = null
+      return
+    }
+    // 只忽略确实到达程序目标的事件；真实滚动会取消待执行的定位。
+    if (frame || programmaticTop !== null) intent()
+    reconcileBottom()
+    capture()
+  }
+
+  function reconcileBottom() {
+    const box = root.value
+    if (box && box.scrollHeight - box.scrollTop - box.clientHeight <= 4) {
       pinned.value = true
       unread.value = 0
     }
-    capture()
+  }
+
+  function onKeydown(event: KeyboardEvent) {
+    const box = root.value
+    if (event.defaultPrevented || !box || event.target !== box || event.ctrlKey || event.metaKey || event.altKey) return
+    const upward = ['ArrowUp', 'PageUp', 'Home'].includes(event.key) || (event.key === ' ' && event.shiftKey)
+    const downward = ['ArrowDown', 'PageDown', 'End', ' '].includes(event.key)
+    if (upward && box.scrollTop > 0) intent()
+    else if (downward && box.scrollHeight - box.scrollTop - box.clientHeight > 4) intent()
   }
 
   function onWheel(event: WheelEvent) {
     if (event.ctrlKey || event.shiftKey || event.deltaX || !event.deltaY) return
-    intent()
     const box = root.value
     if (!box) return
+    if ((event.deltaY < 0 && box.scrollTop <= 0) ||
+        (event.deltaY > 0 && box.scrollHeight - box.scrollTop - box.clientHeight <= 4)) return
+    intent()
     // 只增强离散滚轮；高精度触控板的像素增量保持原生。
     if (event.deltaMode === 1 || (event.deltaMode === 0 && Math.abs(event.deltaY) >= 100 && event.deltaY % 100 === 0)) {
       event.preventDefault()
@@ -117,6 +141,7 @@ export function useChatScroll(root: Ref<HTMLElement | undefined>) {
     window.removeEventListener('pointerup', endDrag)
     window.removeEventListener('pointercancel', endDrag)
     dragging = false
+    reconcileBottom()
     capture()
     schedule()
   }
@@ -153,6 +178,6 @@ export function useChatScroll(root: Ref<HTMLElement | undefined>) {
     window.removeEventListener('pointercancel', endDrag)
   })
 
-  return { pinned, unread, capture, restore, intent, onScroll, onWheel, onPointer, changed,
+  return { pinned, unread, capture, restore, intent, onScroll, onWheel, onPointer, onKeydown, changed,
     bottom: () => restore({ bottom: true, top: 0 }), beforeLayout, afterLayout, layoutChanged: schedule }
 }

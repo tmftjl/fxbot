@@ -17,6 +17,7 @@ from pathlib import Path
 
 from ..utils.tz import now as shanghai_now
 from ..utils.paths import data_dir
+from ..db.resources import SQLiteDatabase
 
 _QUEUE_SIZE = 10000
 _BATCH_SIZE = 200
@@ -53,6 +54,8 @@ _start_lock = threading.Lock()
 _writer: _Writer | None = None
 _dropped = 0
 _stopped = True
+_database: SQLiteDatabase | None = None
+_database_lock = threading.Lock()
 
 
 def log_db_path() -> Path:
@@ -60,21 +63,19 @@ def log_db_path() -> Path:
     return data_dir("db") / "logs.db"
 
 
+def _log_database() -> SQLiteDatabase:
+    global _database
+    path = log_db_path()
+    with _database_lock:
+        if _database is None or _database.path != path:
+            _database = SQLiteDatabase(path, log_slow=False)
+        return _database
+
+
 def _connect() -> sqlite3.Connection:
-    """打开日志库并确保表结构存在。"""
-    conn = sqlite3.connect(log_db_path(), timeout=5.0)
-    ready = False
-    try:
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute("PRAGMA busy_timeout=5000")
-        conn.executescript(_SCHEMA)
-        conn.commit()
-        ready = True
-        return conn
-    finally:
-        if not ready:
-            conn.close()
+    database = _log_database()
+    database.initialize(_SCHEMA)
+    return database.connect()
 
 
 def _take_dropped() -> int:
@@ -182,8 +183,8 @@ class _Writer(threading.Thread):
                     f"日志落库队列已满，丢弃 {dropped} 条",
                 )
             )
-        conn.executemany("INSERT INTO log (ts, ts_ms, boot, level, name, text) VALUES (?, ?, ?, ?, ?, ?)", rows)
-        conn.commit()
+        with _log_database().write(conn):
+            conn.executemany("INSERT INTO log (ts, ts_ms, boot, level, name, text) VALUES (?, ?, ?, ?, ?, ?)", rows)
         self._prune(conn)
 
     def _prune(self, conn: sqlite3.Connection) -> None:
@@ -192,8 +193,8 @@ class _Writer(threading.Thread):
             return
         self._last_prune = moment
         cutoff = int((time.time() - _RETENTION_DAYS * 86400) * 1000)
-        conn.execute("DELETE FROM log WHERE ts_ms < ?", (cutoff,))
-        conn.commit()
+        with _log_database().write(conn):
+            conn.execute("DELETE FROM log WHERE ts_ms < ?", (cutoff,))
 
 
 def _ensure_writer() -> None:
@@ -263,15 +264,14 @@ def query(
     empty = {"items": [], "total": 0, "page": page, "page_size": page_size}
     if not log_db_path().exists():
         return empty
-    conn = _connect()
-    try:
+    with _log_database().read() as conn:
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='log'").fetchone() is None:
+            return empty
         total = int(conn.execute(f"SELECT COUNT(*) FROM log {where}", params).fetchone()[0])
         rows = conn.execute(
             f"SELECT id, ts, ts_ms, boot, level, name, text FROM log {where} ORDER BY id DESC LIMIT ? OFFSET ?",
             [*params, page_size, (page - 1) * page_size],
         ).fetchall()
-    finally:
-        conn.close()
     columns = ("id", "ts", "ts_ms", "boot", "level", "name", "text")
     items = [dict(zip(columns, row)) for row in rows]
     return {"items": items, "total": total, "page": page, "page_size": page_size}
@@ -281,12 +281,8 @@ def clear() -> None:
     """清空历史日志。"""
     if not log_db_path().exists():
         return
-    conn = _connect()
-    try:
+    with _log_database().write() as conn:
         conn.execute("DELETE FROM log")
-        conn.commit()
-    finally:
-        conn.close()
 
 
 def flush() -> None:

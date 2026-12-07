@@ -259,10 +259,9 @@ function flushActivity() {
     const bot = currentBot.value
     const groupKey = bot ? `${bot.platform}:${bot.bot_id}:group` : ''
     const privateKey = bot ? `${bot.platform}:${bot.bot_id}:private` : ''
-    const current = listKey === groupKey ? groups.value : listKey === privateKey ? privates.value : undefined
-    // 未显示过的列表只保留摘要，首次打开时与本地群名、置顶状态一起合并。
-    const cached = current ?? targetLists.get(listKey)
-    if (!cached) continue
+    // Map 中存在该键才表示列表已完成加载；空数组也可能是有效结果。
+    const cached = targetLists.get(listKey)
+    if (cached === undefined) continue
     const updated = withActivity(listKey, cached)
     targetLists.set(listKey, updated)
     if (listKey === groupKey) groups.value = updated
@@ -1313,8 +1312,7 @@ onUnmounted(() => {
               @wheel="chatScroll.onWheel"
               @pointerdown="chatScroll.onPointer"
               @touchmove.passive="chatScroll.intent"
-              @keydown.up="chatScroll.intent"
-              @keydown.page-up="chatScroll.intent"
+              @keydown="chatScroll.onKeydown"
               tabindex="0"
             >
               <div class="message-content" v-memo="[messages, currentBot, isGroup, highlightedId, nextBefore, historyLoading]">

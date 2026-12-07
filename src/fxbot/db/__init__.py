@@ -6,6 +6,7 @@ from .base_models import (
     init_database,
     close_database,
     is_initialized,
+    with_read_session,
 )
 
 __all__ = [
@@ -14,4 +15,5 @@ __all__ = [
     "init_database",
     "is_initialized",
     "with_session",
+    "with_read_session",
 ]

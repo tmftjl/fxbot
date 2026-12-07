@@ -7,7 +7,6 @@ import time
 import base64
 import shutil
 import asyncio
-import sqlite3
 import threading
 from typing import Any
 from hashlib import sha256
@@ -21,6 +20,7 @@ from loguru import logger
 
 from ..core import Event
 from ..utils.paths import data_dir, cache_dir
+from ..db.resources import SQLiteDatabase
 from .bot_ops_media import CACHE_LOCK, make_room, dimensions, save_bytes, image_dimensions
 from .bot_ops_history import BotOpsHistory
 
@@ -233,12 +233,16 @@ class BotOpsStore:
 
     def __init__(self, path: Path | None = None) -> None:
         self.path = path or (data_dir("db") / DATABASE_NAME)
+        self.database = SQLiteDatabase(self.path)
         self._queue: asyncio.Queue[Any] | None = None
         self._writer: asyncio.Task | None = None
         self._cleanup: asyncio.Task | None = None
+        self._last_history_maintenance = 0.0
         self._lock = threading.Lock()
         self._write_lock = threading.RLock()
         self._closed = False
+        self._storage_lock = threading.RLock()
+        self._history: BotOpsHistory | None = None
         self._messages: dict[tuple[str, str, str, str], deque[dict[str, Any]]] = {}
         self._subscribers: dict[tuple[str, str, str, str], set[asyncio.Queue]] = {}
         self._activity_subscribers: set[asyncio.Queue] = set()
@@ -246,23 +250,27 @@ class BotOpsStore:
         self._loop: asyncio.AbstractEventLoop | None = None
         # 用时间戳做起点，进程重启后新消息 ID 仍大于旧 ID。
         self._sequence = int(time.time() * 1000)
-        self._init()
-        self.history = BotOpsHistory(self.path.with_name(f"{self.path.stem}_history.db"))
-        self._sequence = max(self._sequence, self.history.max_id())
         self._batch = threading.local()
 
-    def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.path, timeout=5)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA busy_timeout=5000")
-        return connection
+    @property
+    def history(self) -> BotOpsHistory:
+        self._initialize_storage()
+        assert self._history is not None
+        return self._history
+
+    def _initialize_storage(self) -> None:
+        with self._storage_lock:
+            if self._history is not None and not self._closed:
+                return
+            self._init()
+            history = BotOpsHistory(self.path.with_name(f"{self.path.stem}_history.db"))
+            self._sequence = max(self._sequence, history.max_id())
+            self._history = history
+            self._closed = False
 
     def _init(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        connection = self._connect()
-        try:
-            connection.execute("PRAGMA journal_mode=WAL")
-            connection.executescript(SCHEMA)
+        self.database.initialize(SCHEMA)
+        with self.database.write() as connection:
             columns = {row[1] for row in connection.execute("PRAGMA table_info(botops_targets)")}
             if "pinned" not in columns:
                 connection.execute(
@@ -279,9 +287,6 @@ class BotOpsStore:
                     """
                 )
                 connection.execute("DROP TABLE botops_groups")
-            connection.commit()
-        finally:
-            connection.close()
 
     # ---------- 后台写入 ----------
 
@@ -289,9 +294,8 @@ class BotOpsStore:
         """启动后台写入任务，事件分发只入队，不等待 SQLite。"""
         if self._writer is not None and not self._writer.done():
             return
-        if self._closed:
-            self.history = await asyncio.to_thread(BotOpsHistory, self.path.with_name(f"{self.path.stem}_history.db"))
-            self._closed = False
+        # 初始化迁移需要完成后才接收消息，但不能同步阻塞事件循环。
+        await asyncio.to_thread(self._initialize_storage)
         self._loop = asyncio.get_running_loop()
         self._queue = asyncio.Queue(maxsize=2000)
         self._writer = application.spawn(self._run(), name="bot-ops-writer")
@@ -321,8 +325,8 @@ class BotOpsStore:
                 for _ in pending:
                     queue.task_done()
 
-        if not self._closed:
-            await asyncio.to_thread(self.history.close)
+        if self._history is not None and not self._closed:
+            await asyncio.to_thread(self._history.close)
             self._closed = True
 
     async def _run(self) -> None:
@@ -373,6 +377,9 @@ class BotOpsStore:
         while True:
             try:
                 await asyncio.to_thread(self.history.prune)
+                if time.monotonic() - self._last_history_maintenance >= 3600:
+                    await asyncio.to_thread(self.history.maintain)
+                    self._last_history_maintenance = time.monotonic()
                 removed = await asyncio.to_thread(self._prune_media_locked)
                 if removed:
                     logger.info("[BotOps] 清理媒体缓存 {} 个", removed)
@@ -788,7 +795,8 @@ class BotOpsStore:
                     continue
                 try:
                     stat = path.stat()
-                    if path.stem not in keep and now - stat.st_mtime >= 600:
+                    old_thumb = folder.name == "thumbs" and not path.name.endswith("-exif2.jpg")
+                    if old_thumb or (path.stem.removesuffix("-exif2") not in keep and now - stat.st_mtime >= 600):
                         path.unlink()
                         removed += 1
                     else:
@@ -812,24 +820,21 @@ class BotOpsStore:
             return self.prune_media_cache()
 
     def update_groups(self, platform: str, bot_id: str, groups: list[dict[str, Any]]) -> None:
-        connection = self._connect()
-        try:
-            with connection:
-                connection.executemany(
-                    "INSERT INTO botops_targets(platform,bot_id,kind,target_id,name,last_seen) "
-                    "VALUES (?,?,'group',?,?,0) ON CONFLICT(platform,bot_id,kind,target_id) "
-                    "DO UPDATE SET name=CASE WHEN excluded.name!='' THEN excluded.name ELSE botops_targets.name END",
-                    [(platform, bot_id, str(item["group_id"]), str(item.get("group_name") or ""))
-                     for item in groups if isinstance(item, dict) and item.get("group_id")],
-                )
-        finally:
-            connection.close()
+        self._initialize_storage()
+        with self.database.write() as connection:
+            connection.executemany(
+                "INSERT INTO botops_targets(platform,bot_id,kind,target_id,name,last_seen) "
+                "VALUES (?,?,'group',?,?,0) ON CONFLICT(platform,bot_id,kind,target_id) "
+                "DO UPDATE SET name=CASE WHEN excluded.name!='' THEN excluded.name ELSE botops_targets.name END",
+                [(platform, bot_id, str(item["group_id"]), str(item.get("group_name") or ""))
+                 for item in groups if isinstance(item, dict) and item.get("group_id")],
+            )
 
     # ---------- 目标持久化 ----------
 
     def targets(self, platform: str, bot_id: str, kind: str) -> list[dict[str, Any]]:
-        connection = self._connect()
-        try:
+        self._initialize_storage()
+        with self.database.read() as connection:
             rows = connection.execute(
                 """
                 SELECT target_id, name, last_seen, pinned
@@ -839,8 +844,6 @@ class BotOpsStore:
                 """,
                 (platform, bot_id, kind),
             ).fetchall()
-        finally:
-            connection.close()
         return [dict(row) for row in rows]
 
     def groups(self, platform: str, bot_id: str) -> list[dict[str, Any]]:
@@ -868,8 +871,8 @@ class BotOpsStore:
     def set_target_name(self, platform: str, bot_id: str, kind: str, target_id: str, name: str) -> None:
         if not name:
             return
-        connection = self._connect()
-        try:
+        self._initialize_storage()
+        with self.database.write() as connection:
             connection.execute(
                 """
                 INSERT INTO botops_targets (platform, bot_id, kind, target_id, name, last_seen)
@@ -879,17 +882,14 @@ class BotOpsStore:
                 """,
                 (platform, bot_id, kind, target_id, name, int(time.time())),
             )
-            connection.commit()
-        finally:
-            connection.close()
 
     def set_group_name(self, platform: str, bot_id: str, group_id: str, name: str) -> None:
         self.set_target_name(platform, bot_id, "group", group_id, name)
 
     def set_pinned(self, platform: str, bot_id: str, kind: str, target_id: str, pinned: bool) -> None:
         """置顶状态立即落库，按会话独立保存。"""
-        connection = self._connect()
-        try:
+        self._initialize_storage()
+        with self.database.write() as connection:
             connection.execute(
                 """
                 INSERT INTO botops_targets
@@ -900,13 +900,10 @@ class BotOpsStore:
                 """,
                 (platform, bot_id, kind, target_id, int(time.time()), 1 if pinned else 0),
             )
-            connection.commit()
-        finally:
-            connection.close()
 
     def touch_target(self, platform: str, bot_id: str, kind: str, target_id: str, name: str = "") -> None:
-        connection = self._connect()
-        try:
+        self._initialize_storage()
+        with self.database.write() as connection:
             connection.execute(
                 """
                 INSERT INTO botops_targets (platform, bot_id, kind, target_id, name, last_seen)
@@ -921,23 +918,17 @@ class BotOpsStore:
                 """,
                 (platform, bot_id, kind, target_id, name, int(time.time())),
             )
-            connection.commit()
-        finally:
-            connection.close()
 
     def touch_group(self, platform: str, bot_id: str, group_id: str) -> None:
         self.touch_target(platform, bot_id, "group", group_id)
 
     def remove_target(self, platform: str, bot_id: str, kind: str, target_id: str) -> None:
-        connection = self._connect()
-        try:
+        self._initialize_storage()
+        with self.database.write() as connection:
             connection.execute(
                 "DELETE FROM botops_targets WHERE platform = ? AND bot_id = ? AND kind = ? AND target_id = ?",
                 (platform, bot_id, kind, target_id),
             )
-            connection.commit()
-        finally:
-            connection.close()
         key = (platform, bot_id, kind, target_id)
         with self._lock:
             self._messages.pop(key, None)

@@ -27,7 +27,27 @@ export default defineConfig({
   },
   build: {
     outDir: 'dist',
-    assetsDir: 'assets'
+    assetsDir: 'assets',
+    cssCodeSplit: false,
+    rollupOptions: {
+      output: {
+        onlyExplicitManualChunks: true,
+        manualChunks(id) {
+          const path = id.replace(/\\/g, '/')
+          if (path.startsWith('\0commonjs') || path.startsWith('\0vite/')) return 'vendor'
+          if (path.startsWith('\0plugin-vue:')) return 'shared'
+          if (path.includes('/node_modules/')) return 'vendor'
+          if (path.includes('/src/api/') || path.includes('/src/composables/') || path.includes('/src/utils/')) {
+            return 'shared'
+          }
+          if (path.includes('/views/BotOpsView.vue') || path.includes('/components/BotOpsMessageRow.vue')) {
+            return 'bot-ops'
+          }
+          if (path.includes('/views/LoginView.vue') || path.includes('/components/PasswordDialog.vue')) return
+          if (path.includes('/src/views/') || path.includes('/src/components/')) return 'pages'
+        },
+      },
+    },
   },
   base: '/fxbot/'
 })

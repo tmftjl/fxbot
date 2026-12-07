@@ -19,9 +19,9 @@ from pathlib import Path
 from urllib.parse import quote, urlparse
 from urllib.request import Request as UrlRequest, urlopen
 
-from PIL import Image
+from PIL import Image, ImageOps
 from loguru import logger
-from fastapi import Depends, Request, APIRouter, WebSocket, HTTPException, WebSocketDisconnect
+from fastapi import Depends, Request, Response, APIRouter, WebSocket, HTTPException, WebSocketDisconnect
 from fastapi.responses import FileResponse
 
 from ..auth import sse_auth, bearer_auth, get_console_token
@@ -134,7 +134,8 @@ def _download_media(source: str, digest: str) -> Path:
 def _thumb_path(path: Path) -> Path:
     """生成 320px 缩略图；失败时回退原图。"""
     directory = cache_dir("botops") / "thumbs"
-    target = directory / f"{path.stem}.jpg"
+    # 版本化名称让旧的未旋转缩略图自然失效，由缓存维护淘汰。
+    target = directory / f"{path.stem}-exif2.jpg"
     with CACHE_LOCK:
         if target.exists():
             touch(target)
@@ -142,6 +143,7 @@ def _thumb_path(path: Path) -> Path:
         try:
             directory.mkdir(parents=True, exist_ok=True)
             with Image.open(path) as image:
+                image = ImageOps.exif_transpose(image)
                 image.thumbnail((320, 320))
                 image = image.convert("RGB")
                 buffer = BytesIO()
@@ -149,7 +151,7 @@ def _thumb_path(path: Path) -> Path:
                 if not make_room(buffer.tell()):
                     return path
                 target.write_bytes(buffer.getvalue())
-        except (OSError, ValueError):
+        except (OSError, ValueError, Image.DecompressionBombError):
             return path
     return target
 
@@ -527,11 +529,14 @@ async def botops_ws(websocket: WebSocket, token: str = "") -> None:
     bot = None
     activity_queue = store.subscribe_activity()
     activity_task = asyncio.create_task(activity_queue.get())
+    snapshot = asyncio.create_task(asyncio.to_thread(store.history.activities))
+    pending_resync = False
 
     try:
-        await websocket.send_json({"type": "activity", "data": await asyncio.to_thread(store.history.activities)})
         while True:
             tasks = {receive, activity_task}
+            if snapshot is not None:
+                tasks.add(snapshot)
             if queue_task is not None:
                 tasks.add(queue_task)
             done, _ = await asyncio.wait(tasks, timeout=15, return_when=asyncio.FIRST_COMPLETED)
@@ -598,13 +603,24 @@ async def botops_ws(websocket: WebSocket, token: str = "") -> None:
                 elif action == "ping":
                     await websocket.send_json({"type": "pong"})
                 continue
+            if snapshot is not None and snapshot in done:
+                await websocket.send_json({"type": "activity", "data": snapshot.result()})
+                snapshot = None
+                if pending_resync:
+                    pending_resync = False
+                    snapshot = asyncio.create_task(asyncio.to_thread(store.history.activities))
             if activity_task in done:
                 activity = [activity_task.result()]
                 while not activity_queue.empty() and len(activity) < 64:
                     activity.append(activity_queue.get_nowait())
                 if any(item.get("resync") for item in activity):
-                    activity = await asyncio.to_thread(store.history.activities)
-                await websocket.send_json({"type": "activity", "data": activity})
+                    if snapshot is None:
+                        snapshot = asyncio.create_task(asyncio.to_thread(store.history.activities))
+                    else:
+                        pending_resync = True
+                    activity = [item for item in activity if not item.get("resync")]
+                if activity:
+                    await websocket.send_json({"type": "activity", "data": activity})
                 activity_task = asyncio.create_task(activity_queue.get())
             if queue_task is not None and queue_task in done:
                 try:
@@ -628,11 +644,14 @@ async def botops_ws(websocket: WebSocket, token: str = "") -> None:
     finally:
         receive.cancel()
         activity_task.cancel()
+        if snapshot is not None:
+            snapshot.cancel()
         store.unsubscribe_activity(activity_queue)
         if queue_task is not None:
             queue_task.cancel()
         await asyncio.gather(
-            receive, activity_task, *([queue_task] if queue_task is not None else []), return_exceptions=True,
+            receive, activity_task, *([queue_task] if queue_task is not None else []),
+            *([snapshot] if snapshot is not None else []), return_exceptions=True,
         )
         if queue is not None and subscription is not None:
             store.unsubscribe(*subscription, queue)
@@ -664,6 +683,7 @@ async def list_members(request: Request, platform: str, bot_id: str, group_id: s
 @router.get("/messages")
 async def list_messages(
     request: Request,
+    response: Response,
     platform: str,
     bot_id: str,
     group_id: str,
@@ -676,11 +696,12 @@ async def list_messages(
     if kind not in {"group", "private"}:
         raise HTTPException(status_code=400, detail="kind 必须是 group 或 private")
     store = runtime_for(request).bot_ops
-    cursor = await asyncio.to_thread(store.history.cursor, (platform, bot_id, kind, group_id))
     count = max(1, min(int(limit), 200))
-    items = await asyncio.to_thread(
-        store.messages, platform, bot_id, group_id, kind=kind, limit=count + 1, before_id=before_id, after_id=after_id
+    started = time.perf_counter()
+    items, cursor, cached = await asyncio.to_thread(
+        store.history.page, (platform, bot_id, kind, group_id), count + 1, before_id, after_id,
     )
+    read_ms = (time.perf_counter() - started) * 1000
     has_more = len(items) > count
     items = items[:count]
     bot = next(
@@ -701,6 +722,12 @@ async def list_messages(
             media = []
         item["media"] = [entry for value in media if (entry := _media_entry(value, token))]
     next_before = items[-1]["id"] if items and has_more else None
+    total_ms = (time.perf_counter() - started) * 1000
+    source = "cache" if cached else "sqlite"
+    response.headers["Server-Timing"] = f'history;dur={read_ms:.1f};desc="{source}", total;dur={total_ms:.1f}'
+    if total_ms >= 250:
+        logger.debug("[BotOps] 消息读取 {}:{} target={} cache={} read={:.1f}ms total={:.1f}ms",
+                     platform, bot_id, group_id, cached, read_ms, total_ms)
     return {"items": items, "next_before": next_before, "has_more": has_more, "cursor": cursor}
 
 
