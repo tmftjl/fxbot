@@ -1,4 +1,4 @@
-"""Bot 操作台的会话与消息记录：目标落库，消息只保留进程内最近记录。"""
+"""Bot 操作台会话、有限历史与最近消息媒体缓存。"""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ import shutil
 import asyncio
 import sqlite3
 import threading
-from uuid import uuid4
 from typing import Any
 from hashlib import sha256
 from pathlib import Path
@@ -22,18 +21,23 @@ from loguru import logger
 
 from ..core import Event
 from ..utils.paths import data_dir, cache_dir
+from .bot_ops_media import CACHE_LOCK, make_room, save_bytes
+from .bot_ops_history import BotOpsHistory
 
 DATABASE_NAME = "bot_ops.db"
-"""群/私聊目标独立存放；消息不落库。"""
+"""群/私聊目标；消息另存有限容量的历史数据库。"""
 
 MESSAGES_PER_TARGET = 100
 """每个会话只保留最近 N 条消息（进程内）。"""
 
+MAX_CACHED_TARGETS = 128
+"""内存仅保留活跃会话；其余会话从有限历史库读取。"""
+
 TARGET_WRITE_INTERVAL = 60.0
 """同一目标最多每分钟写一次 SQLite，避免每条消息都落库。"""
 
-CACHE_CLEAN_INTERVAL = 86400
-"""BotOps 媒体缓存每天清理一次，只保留当前内存消息还引用的文件。"""
+CACHE_CLEAN_INTERVAL = 60
+"""历史和媒体缓存维护间隔。"""
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS botops_targets (
@@ -88,10 +92,9 @@ def _media_ext(data: bytes) -> str:
     return ".bin"
 
 
-def _save_media_bytes(data: bytes) -> str:
-    name = f"{uuid4().hex}{_media_ext(data)}"
-    (cache_dir("botops") / name).write_bytes(data)
-    return f"local:{name}"
+def _save_media_bytes(data: bytes) -> str | None:
+    path = save_bytes(data, _media_ext(data))
+    return f"local:{path.name}" if path else None
 
 
 def _link_media_file(path: Path) -> str | None:
@@ -115,12 +118,23 @@ def _link_media_file(path: Path) -> str | None:
         }:
             with path.open("rb") as handle:
                 suffix = _media_ext(handle.read(16))
-        name = f"{uuid4().hex}{suffix or '.bin'}"
+        if suffix == ".jpeg":
+            suffix = ".jpg"
+        digest = sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        name = f"{digest.hexdigest()}{suffix or '.bin'}"
         target = cache_dir("botops") / name
-        try:
-            os.link(path, target)
-        except OSError:
-            shutil.copyfile(path, target)
+        with CACHE_LOCK:
+            if target.is_file():
+                return f"local:{name}"
+            if not make_room(path.stat().st_size):
+                return None
+            try:
+                os.link(path, target)
+            except OSError:
+                shutil.copyfile(path, target)
         return f"local:{name}"
     except OSError:
         return None
@@ -208,15 +222,16 @@ def _result_message_id(result: Any) -> str:
 
 
 class BotOpsStore:
-    """目标写 SQLite；消息写在内存环形缓冲，进程退出即丢弃。"""
+    """历史可靠落盘后推送；内存只缓存近期消息。"""
 
     def __init__(self, path: Path | None = None) -> None:
         self.path = path or (data_dir("db") / DATABASE_NAME)
         self._queue: asyncio.Queue[Any] | None = None
         self._writer: asyncio.Task | None = None
         self._cleanup: asyncio.Task | None = None
-        self._dropped = 0
         self._lock = threading.Lock()
+        self._write_lock = threading.RLock()
+        self._closed = False
         self._messages: dict[tuple[str, str, str, str], deque[dict[str, Any]]] = {}
         self._subscribers: dict[tuple[str, str, str, str], set[asyncio.Queue]] = {}
         self._target_writes: dict[tuple[str, str, str, str], float] = {}
@@ -224,6 +239,9 @@ class BotOpsStore:
         # 用时间戳做起点，进程重启后新消息 ID 仍大于旧 ID。
         self._sequence = int(time.time() * 1000)
         self._init()
+        self.history = BotOpsHistory(self.path.with_name(f"{self.path.stem}_history.db"))
+        self._sequence = max(self._sequence, self.history.max_id())
+        self._batch = threading.local()
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.path, timeout=5)
@@ -253,8 +271,6 @@ class BotOpsStore:
                     """
                 )
                 connection.execute("DROP TABLE botops_groups")
-            # 消息不再落库：清掉旧表。
-            connection.execute("DROP TABLE IF EXISTS botops_messages")
             connection.commit()
         finally:
             connection.close()
@@ -265,6 +281,9 @@ class BotOpsStore:
         """启动后台写入任务，事件分发只入队，不等待 SQLite。"""
         if self._writer is not None and not self._writer.done():
             return
+        if self._closed:
+            self.history = await asyncio.to_thread(BotOpsHistory, self.path.with_name(f"{self.path.stem}_history.db"))
+            self._closed = False
         self._loop = asyncio.get_running_loop()
         self._queue = asyncio.Queue(maxsize=2000)
         self._writer = application.spawn(self._run(), name="bot-ops-writer")
@@ -273,6 +292,9 @@ class BotOpsStore:
     async def stop(self) -> None:
         writer, self._writer = self._writer, None
         cleanup, self._cleanup = self._cleanup, None
+        queue = self._queue
+        if queue is not None and writer is not None and not writer.done():
+            await queue.join()
         self._queue = None
         for task in (writer, cleanup):
             if task is None or task.done():
@@ -282,6 +304,18 @@ class BotOpsStore:
                 await task
             except asyncio.CancelledError:
                 pass
+        if queue is not None:
+            pending = []
+            while not queue.empty():
+                pending.append(queue.get_nowait())
+            if pending:
+                await asyncio.to_thread(self._record_batch, pending)
+                for _ in pending:
+                    queue.task_done()
+
+        if not self._closed:
+            await asyncio.to_thread(self.history.close)
+            self._closed = True
 
     async def _run(self) -> None:
         queue = self._queue
@@ -289,21 +323,49 @@ class BotOpsStore:
             return
         while True:
             item = await queue.get()
+            batch = [item]
+            while len(batch) < 64 and not queue.empty():
+                batch.append(queue.get_nowait())
             try:
-                if isinstance(item, Event):
-                    await asyncio.to_thread(self._record, item)
-                elif isinstance(item, Outbound):
-                    await asyncio.to_thread(self._record_send_sync, item)
+                work = asyncio.create_task(asyncio.to_thread(self._record_batch, batch))
+                try:
+                    await asyncio.shield(work)
+                except asyncio.CancelledError:
+                    await work
+                    raise
             except Exception:
                 logger.opt(exception=True).warning("[BotOps] 记录会话消息失败")
             finally:
-                queue.task_done()
+                for _ in batch:
+                    queue.task_done()
+
+    def _record_batch(self, batch: list[Any]) -> None:
+        with self._write_lock:
+            self._batch.records = []
+            try:
+                for item in batch:
+                    if isinstance(item, Event):
+                        self._record(item)
+                    elif isinstance(item, Outbound):
+                        self._record_send_sync(item)
+                self._flush_batch()
+            finally:
+                del self._batch.records
+
+    def _flush_batch(self) -> None:
+        records = self._batch.records
+        inserted = {item["id"] for item in self.history.append_many(records)}
+        for key, item in records:
+            if item["id"] in inserted:
+                self._publish(key, item)
+        records.clear()
 
     async def _cleanup_loop(self) -> None:
-        """每天清理一次媒体缓存；消息只留 100 条，没人引用的文件没有价值。"""
+        """定期维护七天历史和每个会话最近 100 条消息的媒体。"""
         while True:
             try:
-                removed = await asyncio.to_thread(self.prune_media_cache)
+                await asyncio.to_thread(self.history.prune)
+                removed = await asyncio.to_thread(self._prune_media_locked)
                 if removed:
                     logger.info("[BotOps] 清理媒体缓存 {} 个", removed)
             except Exception:
@@ -319,12 +381,7 @@ class BotOpsStore:
             except Exception:
                 logger.opt(exception=True).warning("[BotOps] 记录会话消息失败")
             return True
-        try:
-            queue.put_nowait(event)
-        except asyncio.QueueFull:
-            self._dropped += 1
-            if self._dropped % 100 == 1:
-                logger.warning("[BotOps] 记录队列已满，累计丢弃 {} 条事件", self._dropped)
+        await queue.put(event)
         return True
 
     async def record_send(self, bot: Any, target: Any, message: Any, result: Any) -> None:
@@ -359,14 +416,9 @@ class BotOpsStore:
         )
         queue = self._queue
         if queue is None:
-            asyncio.create_task(asyncio.to_thread(self._record_send_sync, item))
+            await asyncio.to_thread(self._record_send_sync, item)
             return
-        try:
-            queue.put_nowait(item)
-        except asyncio.QueueFull:
-            self._dropped += 1
-            if self._dropped % 100 == 1:
-                logger.warning("[BotOps] 记录队列已满，累计丢弃 {} 条事件", self._dropped)
+        await queue.put(item)
 
     def subscribe(self, platform: str, bot_id: str, kind: str, target_id: str) -> asyncio.Queue:
         """订阅某个会话的新消息，供控制台 SSE 实时推送。"""
@@ -391,7 +443,10 @@ class BotOpsStore:
         try:
             queue.put_nowait(item)
         except asyncio.QueueFull:
-            pass
+            # 丢弃过期积压，明确要求客户端重同步，禁止静默漏消息。
+            while not queue.empty():
+                queue.get_nowait()
+            queue.put_nowait({"resync": True})
 
     def _touch_if_due(
         self,
@@ -459,7 +514,7 @@ class BotOpsStore:
         return ""
 
     def _reply_from_cache(self, key: tuple[str, str, str, str], reply: Any) -> Any:
-        """像 get_reply 一样，从 BotOps 自己的 100 条缓存里补引用原文。"""
+        """从同会话的近期缓存或持久历史补全引用摘要。"""
         if not isinstance(reply, dict):
             return reply
         index = str(reply.get("index") or "")
@@ -467,12 +522,8 @@ class BotOpsStore:
         if not index and not message_id:
             return reply
         with self._lock:
-            buckets = [self._messages.get(key)]
-            buckets.extend(
-                bucket
-                for bucket_key, bucket in self._messages.items()
-                if bucket_key[:2] == key[:2] and bucket_key != key
-            )
+            pending = [item for item_key, item in getattr(self._batch, "records", []) if item_key == key]
+            buckets = [pending, self._messages.get(key)]
             for bucket in buckets:
                 if bucket is None:
                     continue
@@ -489,9 +540,18 @@ class BotOpsStore:
                     if item.get("user_name") and not updated.get("user_name"):
                         updated["user_name"] = item["user_name"]
                     return updated
+        item = self.history.find_reply(key, message_id)
+        if item is not None:
+            return {**reply, "text": self._message_preview(item),
+                    "user_name": reply.get("user_name") or item.get("user_name", "")}
         return reply
 
     def _record(self, event: Event) -> None:
+        if event.event_type == "message_deleted" and event.message_id:
+            if getattr(self._batch, "records", None):
+                self._flush_batch()
+            self.mark_recalled(event.platform, event.bot_id, event.message_id)
+            return
         kind = (
             "group"
             if event.target.kind == "group"
@@ -589,34 +649,56 @@ class BotOpsStore:
         chat_record: bool = False,
         msg_idx: str = "",
     ) -> None:
-        key = (platform, bot_id, kind, target_id)
+        with self._write_lock:
+            key = (platform, bot_id, kind, target_id)
+            reply = self._reply_from_cache(key, reply)
+            with self._lock:
+                bucket = self._messages.get(key)
+                if bucket is None:
+                    bucket = deque(maxlen=MESSAGES_PER_TARGET)
+                    self._messages[key] = bucket
+                if message_id and any(item["message_id"] == message_id for item in bucket):
+                    return
+                self._sequence += 1
+                item = {
+                    "id": self._sequence,
+                    "revision": self._sequence,
+                    "message_id": message_id,
+                    "user_id": user_id,
+                    "user_name": user_name,
+                    "text": text,
+                    "images": images,
+                    "recalled": 0,
+                    "created_at": int(time.time()) if created_at is None else created_at,
+                    "direction": direction,
+                    "media": media,
+                    "mentions": mentions or [],
+                    "reply": reply,
+                    "forward": forward,
+                    "forward_id": forward_id,
+                    "chat_record": chat_record,
+                    "msg_idx": msg_idx,
+                }
+            records = getattr(self._batch, "records", None)
+            if records is not None:
+                records.append((key, item))
+            elif self.history.append(key, item):
+                self._publish(key, item)
+
+    def _publish(self, key: tuple[str, str, str, str], item: dict[str, Any]) -> None:
         with self._lock:
-            bucket = self._messages.get(key)
+            bucket = self._messages.pop(key, None)
             if bucket is None:
                 bucket = deque(maxlen=MESSAGES_PER_TARGET)
-                self._messages[key] = bucket
-            if message_id and any(item["message_id"] == message_id for item in bucket):
-                return
-            self._sequence += 1
-            item = {
-                "id": self._sequence,
-                "message_id": message_id,
-                "user_id": user_id,
-                "user_name": user_name,
-                "text": text,
-                "images": images,
-                "recalled": 0,
-                "created_at": int(time.time()) if created_at is None else created_at,
-                "direction": direction,
-                "media": media,
-                "mentions": mentions or [],
-                "reply": reply,
-                "forward": forward,
-                "forward_id": forward_id,
-                "chat_record": chat_record,
-                "msg_idx": msg_idx,
-            }
-            bucket.append(item)
+            self._messages[key] = bucket
+            while len(self._messages) > MAX_CACHED_TARGETS:
+                self._messages.pop(next(iter(self._messages)))
+            if item["recalled"]:
+                for previous in bucket:
+                    if previous["id"] == item["id"]:
+                        previous["recalled"] = 1
+            else:
+                bucket.append(item)
             subscribers = tuple(self._subscribers.get(key, ()))
             loop = self._loop
             if loop is not None:
@@ -637,65 +719,79 @@ class BotOpsStore:
         kind: str = "group",
         limit: int = 50,
         before_id: int | None = None,
+        after_id: int | None = None,
     ) -> list[dict[str, Any]]:
-        """按时间倒序返回进程内消息，before_id 用于翻页。"""
-        key = (platform, bot_id, kind, target_id)
-        with self._lock:
-            items = list(self._messages.get(key, ()))
-        if before_id is not None:
-            items = [item for item in items if item["id"] < before_id]
-        items.reverse()
-        return [dict(item) for item in items[:limit]]
+        """按 ID 倒序读取有限历史，支持前后游标。"""
+        return self.history.messages((platform, bot_id, kind, target_id), limit, before_id, after_id)
 
     def message_direction(self, platform: str, bot_id: str, message_id: str) -> str:
         """返回消息方向；未知消息返回空串。"""
-        with self._lock:
-            for (item_platform, item_bot, _, _), bucket in self._messages.items():
-                if item_platform != platform or item_bot != bot_id:
-                    continue
-                for item in bucket:
-                    if item["message_id"] == message_id:
-                        return str(item["direction"])
-        return ""
+        return self.history.direction(platform, bot_id, message_id)
 
     def mark_recalled(self, platform: str, bot_id: str, message_id: str) -> None:
-        with self._lock:
-            for (item_platform, item_bot, _, _), bucket in self._messages.items():
-                if item_platform != platform or item_bot != bot_id:
-                    continue
-                for item in bucket:
-                    if item["message_id"] == message_id:
-                        item["recalled"] = 1
+        with self._write_lock:
+            with self._lock:
+                self._sequence += 1
+                revision = self._sequence
+            for key, item in self.history.recall(platform, bot_id, message_id, revision):
+                self._publish(key, item)
 
     def prune_media_cache(self) -> int:
-        """删除没有被当前内存消息引用的媒体文件；刚写入的文件留 10 分钟宽限。"""
+        """保留各会话最近 100 条媒体引用，清理孤立文件并执行全局容量预算。"""
         directory = cache_dir("botops")
         keep: set[str] = set()
-        with self._lock:
-            for bucket in self._messages.values():
-                for item in bucket:
-                    for value in item.get("media", ()):
-                        source = value if isinstance(value, str) else str(value.get("src") or "")
-                        if source.startswith("local:"):
-                            keep.add(Path(source.removeprefix("local:")).stem)
-                        elif source.startswith(("http://", "https://")):
-                            keep.add(sha256(source.encode("utf-8")).hexdigest())
+        for source in self.history.media_sources():
+            if source.startswith("local:"):
+                keep.add(Path(source.removeprefix("local:")).stem)
+            elif source.startswith(("http://", "https://")):
+                keep.add(sha256(source.encode("utf-8")).hexdigest())
         removed = 0
         now = time.time()
+        files: list[tuple[Path, Any]] = []
         for folder in (directory, directory / "thumbs"):
             if not folder.is_dir():
                 continue
             for path in folder.iterdir():
-                if not path.is_file() or path.stem in keep:
+                if not path.is_file():
                     continue
                 try:
-                    if now - path.stat().st_mtime < 600:
-                        continue
-                    path.unlink()
-                    removed += 1
+                    stat = path.stat()
+                    if path.stem not in keep and now - stat.st_mtime >= 600:
+                        path.unlink()
+                        removed += 1
+                    else:
+                        files.append((path, stat))
                 except OSError:
                     continue
+        total = sum(stat.st_size for _, stat in files)
+        for path, stat in sorted(files, key=lambda pair: pair[1].st_mtime):
+            if total <= 500 * 1024 * 1024:
+                break
+            try:
+                path.unlink()
+                total -= stat.st_size
+                removed += 1
+            except OSError:
+                continue
         return removed
+
+    def _prune_media_locked(self) -> int:
+        with CACHE_LOCK:
+            return self.prune_media_cache()
+
+    def update_groups(self, platform: str, bot_id: str, groups: list[dict[str, Any]]) -> None:
+        connection = self._connect()
+        try:
+            with connection:
+                connection.executemany(
+                    "INSERT INTO botops_targets(platform,bot_id,kind,target_id,name,last_seen) "
+                    "VALUES (?,?,'group',?,?,0) ON CONFLICT(platform,bot_id,kind,target_id) "
+                    "DO UPDATE SET name=CASE WHEN excluded.name!='' THEN excluded.name ELSE botops_targets.name END",
+                    [(platform, bot_id, str(item["group_id"]), str(item.get("group_name") or ""))
+                     for item in groups if isinstance(item, dict) and item.get("group_id")],
+                )
+        finally:
+            connection.close()
 
     # ---------- 目标持久化 ----------
 
@@ -814,6 +910,7 @@ class BotOpsStore:
         with self._lock:
             self._messages.pop(key, None)
             self._target_writes.pop(key, None)
+        self.history.remove(key)
 
     def remove_group(self, platform: str, bot_id: str, group_id: str) -> None:
         self.remove_target(platform, bot_id, "group", group_id)
@@ -834,7 +931,7 @@ class BotOpsStore:
         reply: dict[str, str] | None = None,
         forward: bool = False,
     ) -> None:
-        """记录控制台发出的消息；只进内存，不写消息表。"""
+        """保存控制台出站消息，提交后推送订阅者。"""
         self._touch_if_due(platform, bot_id, kind, target_id)
         self._append(
             platform,

@@ -1,6 +1,9 @@
 <!-- -*- coding: utf-8 -*- -->
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef } from 'vue'
+import BotOpsMessageRow from '@/components/BotOpsMessageRow.vue'
+import { useChatScroll } from '@/composables/useChatScroll'
+import { botOpsSelection, botOpsSessions, rememberSession, targetLists, type Attachment } from '@/composables/botOpsSessions'
 import { Microphone, Picture, Top, User, VideoCamera } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox, type UploadFile } from 'element-plus'
 import {
@@ -9,7 +12,6 @@ import {
   type BotOpsBot,
   type BotOpsMember,
   type BotOpsMessage,
-  type BotOpsMedia,
   type BotOpsMention,
   type BotOpsForwardNode,
 } from '@/api/botops'
@@ -23,22 +25,18 @@ interface Target {
 }
 
 const bots = ref<BotOpsBot[]>([])
-const selectedKey = ref('')
-const mode = ref<Mode>('group')
+const selectedKey = ref(botOpsSelection.botKey)
+const mode = ref<Mode>(botOpsSelection.mode)
 const groups = ref<Target[]>([])
 const privates = ref<Target[]>([])
 const filterText = ref('')
 const selectedTargetId = ref('')
 const manualTarget = ref('')
-const messages = ref<BotOpsMessage[]>([])
+const messages = shallowRef<BotOpsMessage[]>([])
 const members = ref<BotOpsMember[]>([])
 const membersVisible = ref(false)
 type MediaKind = 'image' | 'video' | 'voice'
-interface Attachment {
-  kind: MediaKind
-  data: string
-  name: string
-}
+
 
 interface ChatRecordAttachment {
   kind: string
@@ -60,13 +58,22 @@ interface ChatRecordNode {
   quotes: ChatRecordQuote[]
 }
 
-interface CachedConversation {
-  messages: BotOpsMessage[]
-  scrollTop: number
-}
-
-const conversationCache = new Map<string, CachedConversation>()
-const CACHE_LIMIT = 10
+const PAGE_SIZE = 30
+const MAX_RENDERED = 200
+let activeConversationKey = ''
+let requestVersion = 0
+let messageRequest: AbortController | null = null
+let targetRequest: AbortController | null = null
+let targetVersion = 0
+const nextBefore = ref<number | null>(null)
+let syncCursor = 0
+let syncPromise: Promise<void> | null = null
+const detachedHistory = ref(false)
+const historyLoading = ref(false)
+const messageError = ref('')
+const connectionStatus = ref('连接中')
+const pendingMessages = new Map<number, BotOpsMessage>()
+let messageFrame = 0
 
 const draft = ref('')
 const attachments = ref<Attachment[]>([])
@@ -80,7 +87,11 @@ const muteTarget = ref<BotOpsMember | null>(null)
 const muteSeconds = ref(600)
 const messageBox = ref<HTMLElement>()
 const highlightedId = ref<number | null>(null)
-const pinnedToBottom = ref(true)
+const chatScroll = useChatScroll(messageBox)
+const pinnedToBottom = chatScroll.pinned
+const unread = chatScroll.unread
+const messageIndex = computed(() => new Map(messages.value.filter(item => item.message_id).map(item => [item.message_id!, item])))
+const replyIndex = computed(() => new Map(messages.value.filter(item => item.msg_idx).map(item => [item.msg_idx!, item])))
 const mentions = ref<BotOpsMention[]>([])
 const quote = ref<BotOpsMessage | null>(null)
 const mentionVisible = ref(false)
@@ -112,6 +123,7 @@ const CONFIRM_CLASS = 'botops-confirm'
 
 let socket: WebSocket | null = null
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+let heartbeatTimer: ReturnType<typeof setTimeout> | null = null
 let reconnectDelay = 1000
 let disposed = false
 
@@ -155,60 +167,59 @@ function errorText(error: unknown, fallback: string) {
   return typeof detail === 'string' && detail ? detail : fallback
 }
 
-function formatTime(timestamp: number) {
-  if (!timestamp) return ''
-  return new Date(timestamp * 1000).toLocaleString('zh-CN', {
-    year: 'numeric',
-    month: 'numeric',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  })
+function quotedMessage(message: BotOpsMessage) {
+  return (message.reply?.index ? replyIndex.value.get(message.reply.index) : undefined)
+    || (message.reply?.message_id ? messageIndex.value.get(message.reply.message_id) : undefined) || null
 }
 
-function openImage(source: string) {
-  window.open(source, '_blank', 'noopener')
-}
+const scrollBottom = chatScroll.bottom
+const updatePinned = chatScroll.onScroll
 
-function onImageError(item: BotOpsMedia) {
-  if (item.thumb && item.thumb !== item.src) {
-    item.thumb = undefined
-    return
+function mergeMessages(items: BotOpsMessage[], countUnread = false, history = false) {
+  const previous = messages.value
+  const byId = new Map(previous.map(item => [item.id, item]))
+  let added = 0
+  for (const item of items) {
+    if (!byId.has(item.id) && item.id > (previous[previous.length - 1]?.id ?? 0)) added++
+    const old = byId.get(item.id)
+    if (old && old.revision > item.revision) continue
+    if (detachedHistory.value && !history && !old) continue
+    byId.set(item.id, old && JSON.stringify(old) === JSON.stringify(item) ? old : item)
   }
-  item.src = ''
+  let merged = [...byId.values()].sort((a, b) => a.id - b.id)
+  if (!detachedHistory.value && !history && merged.length > 100) {
+    merged = merged.map((item, index) => index < merged.length - 100 && item.media.length
+      ? { ...item, media: [], media_expired: true } : item)
+  }
+  // 看历史时不从头裁剪，否则会挤走当前阅读位置。
+  if (merged.length > MAX_RENDERED) {
+    if (history || !pinnedToBottom.value) {
+      merged = merged.slice(0, MAX_RENDERED)
+      detachedHistory.value = true
+    } else merged = merged.slice(-MAX_RENDERED)
+    nextBefore.value = merged[0]?.id ?? null
+  }
+  messages.value = merged
+  chatScroll.changed(countUnread ? added : 0)
+  saveCache()
 }
 
-async function scrollBottom() {
-  pinnedToBottom.value = true
-  await nextTick()
-  if (messageBox.value) messageBox.value.scrollTop = messageBox.value.scrollHeight
+function flushMessages() {
+  messageFrame = 0
+  const items = [...pendingMessages.values()]
+  pendingMessages.clear()
+  if (items.length) mergeMessages(items, true)
 }
 
-function nearBottom() {
-  const element = messageBox.value
-  return !element || element.scrollHeight - element.scrollTop - element.clientHeight < 80
+function queueMessages(items: BotOpsMessage[]) {
+  for (const item of items) pendingMessages.set(item.id, item)
+  if (!messageFrame) messageFrame = requestAnimationFrame(flushMessages)
 }
 
-function updatePinned() {
-  pinnedToBottom.value = nearBottom()
-}
-
-function scrollBottomIfPinned() {
-  // 懒加载的图片/视频加载完时，只有原本就在底部才跟随；看历史时不能抢滚动位置。
-  if (pinnedToBottom.value) void scrollBottom()
-}
-
-function appendMessage(item: BotOpsMessage) {
-  const duplicated = messages.value.some(
-    (message) => (item.message_id && message.message_id === item.message_id) || message.id === item.id,
-  )
-  if (duplicated) return
-  const stick = nearBottom()
-  pinnedToBottom.value = stick
-  messages.value.push(item)
-  if (messages.value.length > 100) messages.value.splice(0, messages.value.length - 100)
-  if (stick) void scrollBottom()
+function clearPending() {
+  cancelAnimationFrame(messageFrame)
+  messageFrame = 0
+  pendingMessages.clear()
 }
 
 function scheduleReconnect() {
@@ -224,7 +235,6 @@ function subscribeConversation() {
   if (!socket || socket.readyState !== WebSocket.OPEN) return
   const bot = currentBot.value
   if (!bot || !selectedTargetId.value) return
-  const last = messages.value.length ? messages.value[messages.value.length - 1]!.id : 0
   socket.send(
     JSON.stringify({
       action: 'subscribe',
@@ -232,7 +242,8 @@ function subscribeConversation() {
       bot_id: bot.bot_id,
       kind: mode.value,
       target_id: selectedTargetId.value,
-      after_id: last,
+      cursor: syncCursor,
+      version: requestVersion,
     }),
   )
 }
@@ -246,34 +257,55 @@ function connectSocket() {
   if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) return
   const ws = new WebSocket(botOpsApi.wsUrl())
   socket = ws
+  const heartbeat = () => {
+    if (heartbeatTimer) clearTimeout(heartbeatTimer)
+    heartbeatTimer = setTimeout(() => ws.close(), 45000)
+  }
   ws.onopen = () => {
+    heartbeat()
     reconnectDelay = 1000
+    connectionStatus.value = '已连接'
     subscribeConversation()
+    if (selectedTargetId.value && syncCursor) void syncMessages()
   }
   ws.onmessage = (event) => {
-    try {
-      const payload = JSON.parse(event.data) as {
-        type?: string
-        kind?: string
-        target_id?: string
-        data?: BotOpsMessage
+    heartbeat()
+    let payload: {
+      type?: string; platform?: string; bot_id?: string; version?: number
+      kind?: string; target_id?: string; data?: BotOpsMessage[]; reset?: boolean
+    }
+    try { payload = JSON.parse(event.data) } catch { return }
+    const bot = currentBot.value
+    if (!bot || payload.platform !== bot.platform || payload.bot_id !== bot.bot_id ||
+        payload.version !== requestVersion || payload.kind !== mode.value ||
+        payload.target_id !== selectedTargetId.value) return
+    if (payload.type === 'resync') { void syncMessages(); return }
+    if (payload.type === 'batch' && Array.isArray(payload.data)) {
+      if (payload.reset) {
+        clearPending()
+        // 断线期间的缺口作为一页重新读取，避免把不连续消息伪装成完整历史。
+        void syncMessages()
+        return
       }
-      if (payload.type !== 'message' || !payload.data) return
-      if (payload.kind !== mode.value || payload.target_id !== selectedTargetId.value) return
-      appendMessage(payload.data)
-    } catch {
-      // 忽略无法解析的帧
+      queueMessages(payload.data)
     }
   }
+
+
   ws.onerror = () => ws.close()
   ws.onclose = () => {
+    if (heartbeatTimer) clearTimeout(heartbeatTimer)
+    heartbeatTimer = null
     if (socket === ws) socket = null
+    connectionStatus.value = '重连中'
     scheduleReconnect()
   }
 }
 
 function closeSocket() {
   disposed = true
+  if (heartbeatTimer) clearTimeout(heartbeatTimer)
+  heartbeatTimer = null
   if (reconnectTimer) {
     clearTimeout(reconnectTimer)
     reconnectTimer = null
@@ -289,39 +321,41 @@ function cacheKey() {
 }
 
 function saveCache() {
-  const key = cacheKey()
-  if (!key) return
-  const previous = conversationCache.get(key)
-  conversationCache.delete(key)
-  conversationCache.set(key, {
-    messages: messages.value,
-    scrollTop: messageBox.value?.scrollTop ?? previous?.scrollTop ?? 0,
+  if (!activeConversationKey) return
+  rememberSession(activeConversationKey, {
+    messages: messages.value, position: chatScroll.capture(), before: nextBefore.value,
+    cursor: syncCursor, detached: detachedHistory.value,
+    draft: draft.value, attachments: [...attachments.value], mentions: [...mentions.value],
+    quote: quote.value, sending: sending.value,
   })
-  while (conversationCache.size > CACHE_LIMIT) {
-    const oldest = conversationCache.keys().next().value
-    if (oldest === undefined) break
-    conversationCache.delete(oldest)
-  }
 }
 
-async function syncMessages() {
+function syncMessages(): Promise<void> {
+  if (syncPromise) return syncPromise
+  const promise = performSync()
+  syncPromise = promise
+  void promise.finally(() => { if (syncPromise === promise) syncPromise = null })
+  return promise
+}
+
+async function performSync() {
   const bot = currentBot.value
   const target = selectedTargetId.value
+  const version = requestVersion
   if (!bot || !target) return
   try {
-    const data = await botOpsApi.messages(bot.platform, bot.bot_id, target, mode.value, 80)
-    const fetched = [...data.items].reverse()
-    const byKey = new Map(fetched.map((item) => [item.message_id || item.id, item]))
-    const merged = messages.value.map((item) => byKey.get(item.message_id || item.id) ?? item)
-    const known = new Set(merged.map((item) => item.message_id || item.id))
-    for (const item of fetched) {
-      if (!known.has(item.message_id || item.id)) merged.push(item)
+    messageError.value = ''
+    let more = true
+    while (more) {
+      const data = await botOpsApi.changes(bot.platform, bot.bot_id, target, mode.value, syncCursor, messageRequest?.signal)
+      if (disposed || version !== requestVersion) return
+      mergeMessages(data.items, true)
+      syncCursor = data.cursor
+      more = data.has_more
     }
-    merged.sort((left, right) => left.id - right.id)
-    messages.value = merged.slice(-100)
     saveCache()
-  } catch {
-    // 后台同步失败不打扰当前界面，SSE 和手动刷新仍可用
+  } catch (error) {
+    if (version === requestVersion && !messageRequest?.signal.aborted) messageError.value = errorText(error, '同步失败，点击重试')
   }
 }
 
@@ -336,18 +370,6 @@ function userAvatar(platform: string, botId: string, userId: string) {
   if (platform === 'qq') return `https://q.qlogo.cn/qqapp/${botId}/${userId}/100`
   if (platform.startsWith('onebot')) return `https://q1.qlogo.cn/g?b=qq&nk=${userId}&s=100`
   return ''
-}
-
-function avatarFor(message: BotOpsMessage) {
-  const bot = currentBot.value
-  if (!bot) return ''
-  if (message.direction === 'out') return bot.avatar
-  return userAvatar(bot.platform, bot.bot_id, message.user_id)
-}
-
-function canRecall(message: BotOpsMessage) {
-  // 后端按客户端当前发送缓存判断，旧进程发出的消息不会再显示撤回。
-  return message.can_recall
 }
 
 function targetAvatar(target?: Target) {
@@ -391,6 +413,7 @@ function memberAvatar(member: BotOpsMember | null) {
 async function loadBots() {
   try {
     const data = await botOpsApi.bots()
+    if (disposed) return
     bots.value = data.bots
     if (!bots.value.length) {
       selectedKey.value = ''
@@ -399,112 +422,181 @@ async function loadBots() {
     if (!bots.value.some((bot) => keyOf(bot) === selectedKey.value)) {
       selectedKey.value = keyOf(bots.value[0]!)
     }
-    await loadTargets()
+    void loadTargets()
+    if (botOpsSelection.botKey === selectedKey.value && botOpsSelection.targetId) {
+      void selectTarget({ id: botOpsSelection.targetId, name: '', pinned: false, lastSeen: 0 })
+    }
+    void refreshAvatars()
   } catch (error) {
     ElMessage.error(errorText(error, '加载在线 Bot 失败'))
   }
 }
 
+async function refreshAvatars() {
+  try {
+    const data = await botOpsApi.bots(true)
+    if (disposed) return
+    const avatars = new Map(data.bots.map(bot => [keyOf(bot), bot.avatar]))
+    bots.value = bots.value.map(bot => ({ ...bot, avatar: avatars.get(keyOf(bot)) || bot.avatar }))
+  } catch { /* 头像失败保留首字占位，不影响会话。 */ }
+}
+
 async function loadTargets() {
   const bot = currentBot.value
   if (!bot) return
-  targetsLoading.value = true
+  const kind = mode.value
+  const version = ++targetVersion
+  targetRequest?.abort()
+  const controller = targetRequest = new AbortController()
+  const listKey = `${bot.platform}:${bot.bot_id}:${kind}`
+  const cached = targetLists.get(listKey)
+  if (cached) (kind === 'group' ? groups : privates).value = cached
+  targetsLoading.value = !cached
+  const apply = (items: Target[]) => {
+    if (disposed || version !== targetVersion) return
+    targetLists.set(listKey, items)
+    while (targetLists.size > 20) targetLists.delete(targetLists.keys().next().value!)
+    ;(kind === 'group' ? groups : privates).value = items
+    targetsLoading.value = false
+  }
   try {
-    if (mode.value === 'group') {
-      const data = await botOpsApi.groups(bot.platform, bot.bot_id)
-      groups.value = data.groups.map((item) => ({
-        id: item.group_id,
-        name: item.name,
-        lastSeen: item.last_seen,
-        pinned: item.pinned ?? false,
-      }))
+    if (kind === 'group') {
+      const mapGroups = (items: Awaited<ReturnType<typeof botOpsApi.groups>>['groups']) =>
+        items.map(item => ({ id: item.group_id, name: item.name, lastSeen: item.last_seen, pinned: item.pinned ?? false }))
+      const local = await botOpsApi.groups(bot.platform, bot.bot_id, false, controller.signal)
+      apply(mapGroups(local.groups))
+      if (controller.signal.aborted) return
+      const live = await botOpsApi.groups(bot.platform, bot.bot_id, true, controller.signal)
+      apply(mapGroups(live.groups))
     } else {
       const data = await botOpsApi.privates(bot.platform, bot.bot_id)
-      privates.value = data.privates.map((item) => ({
-        id: item.user_id,
-        name: item.name,
-        lastSeen: item.last_seen,
-        pinned: item.pinned ?? false,
-      }))
+      apply(data.privates.map(item => ({ id: item.user_id, name: item.name, lastSeen: item.last_seen, pinned: item.pinned ?? false })))
     }
   } catch (error) {
-    ElMessage.error(errorText(error, '加载会话列表失败'))
+    if (version === targetVersion && !controller.signal.aborted) ElMessage.error(errorText(error, '加载会话列表失败'))
   } finally {
-    targetsLoading.value = false
+    if (version === targetVersion) targetsLoading.value = false
   }
 }
 
 async function loadMessages(silent = false) {
+  if (silent) { await syncMessages(); return }
   const bot = currentBot.value
+  const version = requestVersion
   if (!bot || !selectedTargetId.value) return
-  if (!silent) messagesLoading.value = true
+  messagesLoading.value = true
+  messageError.value = ''
   try {
-    const data = await botOpsApi.messages(
-      bot.platform,
-      bot.bot_id,
-      selectedTargetId.value,
-      mode.value,
-      80,
-    )
-    messages.value = [...data.items].reverse()
+    const data = await botOpsApi.messages(bot.platform, bot.bot_id, selectedTargetId.value,
+      mode.value, PAGE_SIZE, undefined, undefined, messageRequest?.signal)
+    if (disposed || version !== requestVersion) return
+    mergeMessages(data.items.reverse())
+    nextBefore.value = data.next_before
+    syncCursor = data.cursor
+    subscribeConversation()
     await scrollBottom()
     saveCache()
   } catch (error) {
-    if (!silent) ElMessage.error(errorText(error, '加载消息失败'))
+    if (version === requestVersion && !messageRequest?.signal.aborted) messageError.value = errorText(error, '加载失败，点击重试')
   } finally {
-    if (!silent) messagesLoading.value = false
+    if (version === requestVersion) messagesLoading.value = false
   }
+}
+
+async function loadOlder() {
+  const bot = currentBot.value
+  if (!bot || !nextBefore.value || historyLoading.value) return
+  const version = requestVersion
+  chatScroll.intent()
+  const position = chatScroll.capture()
+  historyLoading.value = true
+  messageError.value = ''
+  try {
+    const data = await botOpsApi.messages(bot.platform, bot.bot_id, selectedTargetId.value,
+      mode.value, PAGE_SIZE, nextBefore.value, undefined, messageRequest?.signal)
+    if (disposed || version !== requestVersion) return
+    mergeMessages(data.items.reverse(), false, true)
+    nextBefore.value = data.next_before
+    await chatScroll.restore(position)
+    saveCache()
+  } catch (error) {
+    if (version === requestVersion && !messageRequest?.signal.aborted) messageError.value = errorText(error, '历史加载失败')
+  } finally {
+    if (version === requestVersion) historyLoading.value = false
+  }
+}
+
+function cancelConversation() {
+  saveCache()
+  ++requestVersion
+  messageRequest?.abort()
+  messageRequest = new AbortController()
+  syncPromise = null
+  clearPending()
+  messagesLoading.value = false
+  historyLoading.value = false
+  messageError.value = ''
+  members.value = []
+  membersVisible.value = false
+  mentionVisible.value = false
+  recordVisible.value = false
+  wholeBan.value = false
+  muteVisible.value = false
+  muteTarget.value = null
 }
 
 async function selectTarget(target: Target) {
-  saveCache()
-  unsubscribeConversation()
+  if (selectedTargetId.value === target.id && activeConversationKey === cacheKey()) return
+  cancelConversation()
   selectedTargetId.value = target.id
+  activeConversationKey = cacheKey()
+  Object.assign(botOpsSelection, { botKey: selectedKey.value, mode: mode.value, targetId: target.id })
   manualTarget.value = ''
-  wholeBan.value = false
-  mentions.value = []
-  quote.value = null
-  members.value = []
-  const cached = conversationCache.get(cacheKey())
-  if (cached) {
-    messages.value = cached.messages
-    await nextTick()
-    if (messageBox.value) messageBox.value.scrollTop = cached.scrollTop
-    updatePinned()
-    subscribeConversation()
-    void syncMessages()
-    return
-  }
-  messages.value = []
-  await loadMessages()
+  const cached = botOpsSessions.get(activeConversationKey)
+  messages.value = cached?.messages ?? []
+  syncCursor = cached?.cursor ?? 0
+  detachedHistory.value = cached?.detached ?? false
+  nextBefore.value = cached?.before ?? null
+  draft.value = cached?.draft ?? ''
+  attachments.value = cached?.attachments ?? []
+  mentions.value = cached?.mentions ?? []
+  quote.value = cached?.quote ?? null
+  sending.value = cached?.sending ?? false
+  const version = requestVersion
+  await chatScroll.restore(cached?.position)
+  if (version !== requestVersion) return
   subscribeConversation()
+  if (cached?.cursor) void syncMessages()
+  else void loadMessages()
 }
 
-async function onModeChange() {
-  saveCache()
+async function resetConversation() {
+  cancelConversation()
   unsubscribeConversation()
   selectedTargetId.value = ''
-  messages.value = []
-  wholeBan.value = false
-  filterText.value = ''
-  mentions.value = []
-  quote.value = null
-  members.value = []
-  await loadTargets()
-}
-
-async function onBotChange() {
-  saveCache()
-  unsubscribeConversation()
-  selectedTargetId.value = ''
+  activeConversationKey = ''
+  Object.assign(botOpsSelection, { botKey: selectedKey.value, mode: mode.value, targetId: '' })
   messages.value = []
   groups.value = []
   privates.value = []
-  wholeBan.value = false
-  mentions.value = []
-  quote.value = null
-  members.value = []
-  await loadTargets()
+  filterText.value = ''
+  resetComposer()
+  sending.value = false
+  await chatScroll.restore()
+  void loadTargets()
+}
+
+const onModeChange = resetConversation
+const onBotChange = resetConversation
+
+async function showLatest() {
+  if (detachedHistory.value) {
+    cancelConversation()
+    detachedHistory.value = false
+    messages.value = []
+    syncCursor = 0
+    await loadMessages()
+  } else await scrollBottom()
 }
 
 async function selectManualTarget() {
@@ -531,12 +623,16 @@ function pickMedia(file: UploadFile, kind: MediaKind) {
     ElMessage.warning(`单个${MEDIA_LABELS[kind]}不能超过 ${maxMb}MB`)
     return
   }
-  const reader = new FileReader()
-  reader.onload = () => {
-    if (typeof reader.result !== 'string') return
-    attachments.value.push({ kind, data: reader.result, name: file.name })
-  }
-  reader.readAsDataURL(raw)
+  attachments.value = [...attachments.value, { kind, file: raw, name: file.name }]
+}
+
+function fileData(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result))
+    reader.onerror = () => reject(reader.error)
+    reader.readAsDataURL(file)
+  })
 }
 
 function pickImage(file: UploadFile) {
@@ -562,10 +658,6 @@ function isChatRecord(message: BotOpsMessage) {
 function chatRecordTitle(message: BotOpsMessage) {
   const first = (message.text || '').split(/\r?\n/, 1)[0]?.trim() || ''
   return /^\[[^\]]*的聊天记录\]$/.test(first) ? first : '[聊天记录]'
-}
-
-function chatRecordCount(message: BotOpsMessage) {
-  return ((message.text || '').match(/^=== 消息 \d+ ===$/gm) || []).length
 }
 
 function parseChatRecord(text: string): ChatRecordNode[] {
@@ -669,6 +761,7 @@ async function resolveRecordSenders() {
 }
 
 async function openChatRecord(message: BotOpsMessage) {
+  const version = requestVersion
   recordTitle.value = `${message.user_name || message.user_id} 的聊天记录`
   recordNodes.value = []
   recordVisible.value = true
@@ -678,15 +771,19 @@ async function openChatRecord(message: BotOpsMessage) {
       const bot = currentBot.value
       if (!bot) return
       const data = await botOpsApi.forward(bot.platform, bot.bot_id, message.forward_id)
+      if (disposed || version !== requestVersion) return
       recordNodes.value = nodesFromForward(data.nodes)
     } else {
       recordNodes.value = parseChatRecord(message.text || '')
+    }
+    if (message.media_expired) {
+      recordNodes.value = recordNodes.value.map(node => ({ ...node, attachments: [] }))
     }
     await resolveRecordSenders()
   } catch (error) {
     ElMessage.error(errorText(error, '读取聊天记录失败'))
   } finally {
-    recordLoading.value = false
+    if (version === requestVersion) recordLoading.value = false
   }
 }
 
@@ -716,27 +813,6 @@ function previewOf(message: BotOpsMessage) {
   return '[消息]'
 }
 
-function quotedMessage(message: BotOpsMessage) {
-  const index = message.reply?.index
-  if (index) {
-    const byIndex = messages.value.find((item) => item.msg_idx && item.msg_idx === index)
-    if (byIndex) return byIndex
-  }
-  const id = message.reply?.message_id
-  if (!id) return null
-  return messages.value.find((item) => item.message_id === id) || null
-}
-
-function quotedName(message: BotOpsMessage) {
-  return quotedMessage(message)?.user_name || message.reply?.user_name || '原消息'
-}
-
-function quotedPreview(message: BotOpsMessage) {
-  const target = quotedMessage(message)
-  if (target) return previewOf(target)
-  return message.reply?.text || '引用了一条消息'
-}
-
 async function jumpToQuote(message: BotOpsMessage) {
   const target = quotedMessage(message)
   if (!target) {
@@ -751,18 +827,12 @@ async function jumpToQuote(message: BotOpsMessage) {
     ElMessage.info('原消息不在当前记录中')
     return
   }
+  chatScroll.intent()
   element.scrollIntoView({ block: 'center', behavior: 'smooth' })
   highlightedId.value = target.id
   window.setTimeout(() => {
     if (highlightedId.value === target.id) highlightedId.value = null
   }, 1600)
-}
-
-function fallbackLabel(message: BotOpsMessage) {
-  if (message.images) return '[图片]'
-  if (message.reply) return '[引用消息]'
-  if (message.mentions?.length) return '[提及消息]'
-  return '[媒体消息]'
 }
 
 function startQuote(message: BotOpsMessage) {
@@ -821,45 +891,71 @@ function resetComposer() {
 async function send() {
   const bot = currentBot.value
   if (!bot || !canSend.value) return
+  const key = activeConversationKey
+  const targetId = selectedTargetId.value
+  const kind = mode.value
+  const text = draft.value.trim()
+  const files = [...attachments.value]
+  const mentionList = [...mentions.value]
+  const replyTo = quote.value?.message_id || undefined
   sending.value = true
+  saveCache()
   try {
-    const pick = (kind: MediaKind) => attachments.value.filter((item) => item.kind === kind)
+    const encoded = await Promise.all(files.map(async item => ({ ...item, data: await fileData(item.file) })))
+    const pick = (type: MediaKind) => encoded.filter(item => item.kind === type)
     await botOpsApi.send({
-      platform: bot.platform,
-      bot_id: bot.bot_id,
-      target_type: mode.value,
-      target_id: selectedTargetId.value,
-      text: draft.value.trim(),
-      images: pick('image').map((item) => item.data),
-      videos: pick('video').map((item) => ({ data: item.data, name: item.name })),
-      voices: pick('voice').map((item) => ({ data: item.data, name: item.name })),
-      mentions: mentions.value,
-      reply_to: quote.value?.message_id || undefined,
+      platform: bot.platform, bot_id: bot.bot_id, target_type: kind, target_id: targetId, text,
+      images: pick('image').map(item => item.data),
+      videos: pick('video').map(item => ({ data: item.data, name: item.name })),
+      voices: pick('voice').map(item => ({ data: item.data, name: item.name })),
+      mentions: mentionList, reply_to: replyTo,
     })
-    resetComposer()
+    const session = botOpsSessions.get(key)
+    if (session) {
+      session.draft = ''; session.attachments = []; session.mentions = []; session.quote = null
+    }
+    if (!disposed && activeConversationKey === key) {
+      resetComposer()
+      await scrollBottom()
+      void syncMessages()
+    }
     ElMessage.success('已发送')
-    await loadMessages(true)
   } catch (error) {
     ElMessage.error(errorText(error, '发送失败'))
   } finally {
-    sending.value = false
+    const session = botOpsSessions.get(key)
+    if (session) session.sending = false
+    if (!disposed && activeConversationKey === key) {
+      sending.value = false
+      saveCache()
+    }
   }
 }
 
-async function run(action: ActionPayload['action'], extra: Partial<ActionPayload> = {}) {
+function actionTarget() {
   const bot = currentBot.value
   if (!bot) return
-  await botOpsApi.action({
+  return {
     platform: bot.platform,
     bot_id: bot.bot_id,
-    action,
     target_type: mode.value,
     target_id: selectedTargetId.value,
+  }
+}
+
+async function run(action: ActionPayload['action'], extra: Partial<ActionPayload> = {}, target = actionTarget()) {
+  if (!target) return
+  await botOpsApi.action({
+    ...target,
+    action,
     ...extra,
   })
 }
 
 async function leaveGroup() {
+  const target = actionTarget()
+  const version = requestVersion
+  const key = activeConversationKey
   const label = selectedTarget.value?.name || selectedTargetId.value
   try {
     await ElMessageBox.confirm(
@@ -873,27 +969,33 @@ async function leaveGroup() {
         distinguishCancelAndClose: true,
       },
     )
-    await run('leave')
+    await run('leave', {}, target)
     ElMessage.success('已退群')
-    selectedTargetId.value = ''
-    messages.value = []
-    await loadTargets()
+    botOpsSessions.delete(key)
+    if (version === requestVersion) {
+      activeConversationKey = ''
+      await resetConversation()
+    }
   } catch (error) {
     if (error !== 'cancel' && error !== 'close') ElMessage.error(errorText(error, '退群失败'))
   }
 }
 
 async function toggleWholeBan() {
+  const version = requestVersion
+  const enabled = !wholeBan.value
   try {
-    await run('whole_ban', { enabled: !wholeBan.value })
-    wholeBan.value = !wholeBan.value
-    ElMessage.success(wholeBan.value ? '已开启全员禁言' : '已解除全员禁言')
+    await run('whole_ban', { enabled })
+    if (version === requestVersion) wholeBan.value = enabled
+    ElMessage.success(enabled ? '已开启全员禁言' : '已解除全员禁言')
   } catch (error) {
     ElMessage.error(errorText(error, '操作失败'))
   }
 }
 
 async function recall(message: BotOpsMessage) {
+  const target = actionTarget()
+  const version = requestVersion
   if (!message.message_id) {
     ElMessage.warning('这条消息没有消息 ID，无法撤回')
     return
@@ -906,9 +1008,9 @@ async function recall(message: BotOpsMessage) {
       cancelButtonText: '取消',
       distinguishCancelAndClose: true,
     })
-    await run('recall', { message_id: message.message_id })
+    await run('recall', { message_id: message.message_id }, target)
     ElMessage.success('已撤回')
-    await loadMessages(true)
+    if (version === requestVersion) await loadMessages(true)
   } catch (error) {
     if (error !== 'cancel' && error !== 'close') ElMessage.error(errorText(error, '撤回失败'))
   }
@@ -922,14 +1024,15 @@ async function openMembers() {
 async function loadMembers() {
   const bot = currentBot.value
   if (!bot || !selectedTargetId.value || mode.value !== 'group') return
+  const version = requestVersion
   membersLoading.value = true
   try {
     const data = await botOpsApi.members(bot.platform, bot.bot_id, selectedTargetId.value)
-    members.value = data.members
+    if (version === requestVersion) members.value = data.members
   } catch (error) {
     ElMessage.error(errorText(error, '加载群成员失败'))
   } finally {
-    membersLoading.value = false
+    if (version === requestVersion) membersLoading.value = false
   }
 }
 
@@ -951,6 +1054,8 @@ async function confirmMute() {
 }
 
 async function kick(member: BotOpsMember) {
+  const target = actionTarget()
+  const version = requestVersion
   try {
     await ElMessageBox.confirm(
       '移出后，该成员将离开本群。',
@@ -963,21 +1068,26 @@ async function kick(member: BotOpsMember) {
         distinguishCancelAndClose: true,
       },
     )
-    await run('kick', { user_id: member.user_id })
+    await run('kick', { user_id: member.user_id }, target)
     ElMessage.success('已移出')
-    await loadMembers()
+    if (version === requestVersion) await loadMembers()
   } catch (error) {
     if (error !== 'cancel' && error !== 'close') ElMessage.error(errorText(error, '踢人失败'))
   }
 }
 
-onMounted(async () => {
-  await loadBots()
+onMounted(() => {
   connectSocket()
+  void loadBots()
 })
 
 onUnmounted(() => {
   saveCache()
+  ++requestVersion
+  ++targetVersion
+  messageRequest?.abort()
+  targetRequest?.abort()
+  clearPending()
   closeSocket()
 })
 </script>
@@ -1137,128 +1247,37 @@ onUnmounted(() => {
               v-loading="messagesLoading"
               class="message-list"
               @scroll.passive="updatePinned"
+              @wheel="chatScroll.onWheel"
+              @pointerdown="chatScroll.onPointer"
+              @touchmove.passive="chatScroll.intent"
+              @keydown.up="chatScroll.intent"
+              @keydown.page-up="chatScroll.intent"
+              tabindex="0"
             >
-              <div
-                v-for="message in messages"
-                :key="message.id"
-                class="chat-row"
-                :class="[
-                  message.direction,
-                  { recalled: message.recalled, highlight: highlightedId === message.id },
-                ]"
-                :data-message-id="message.id"
-              >
-                <el-avatar :size="38" :src="avatarFor(message)" class="chat-avatar">
-                  {{ initialOf(message.user_name, message.user_id) }}
-                </el-avatar>
-                <div class="chat-main">
-                  <div class="bubble-meta">
-                    <span v-if="message.direction === 'in'" class="sender">
-                      {{ message.user_name || message.user_id }}
-                    </span>
-                    <span class="time">{{ formatTime(message.created_at) }}</span>
-                    <el-tag v-if="message.recalled" size="small" type="info">已撤回</el-tag>
-                    <el-button
-                      v-else-if="canRecall(message)"
-                      link
-                      type="primary"
-                      size="small"
-                      :title="currentBot?.platform === 'qq' ? 'QQ 官方只能撤回当前进程刚发送的消息' : ''"
-                      @click="recall(message)"
-                    >
-                      撤回
-                    </el-button>
-                    <el-button v-if="!message.recalled" link type="primary" size="small" @click="startQuote(message)">
-                      引用
-                    </el-button>
-                    <el-button
-                      v-if="isGroup && message.direction === 'in' && !message.recalled"
-                      link
-                      type="primary"
-                      size="small"
-                      class="at-action"
-                      title="直接 @ 该成员"
-                      @click="mentionSender(message)"
-                    >
-                      @
-                    </el-button>
-                  </div>
-                  <div v-if="message.reply" class="quote-block">
-                    <div class="quote-main">
-                      <span class="quote-name">{{ quotedName(message) }}</span>
-                      <span class="quote-text">{{ quotedPreview(message) }}</span>
-                    </div>
-                    <span class="quote-jump" title="定位原消息" @click="jumpToQuote(message)">
-                      <el-icon><Top /></el-icon>
-                    </span>
-                  </div>
-                  <div
-                    v-if="message.text && !isChatRecord(message) && !message.forward"
-                    class="bubble"
-                  >
-                    <div class="bubble-text">{{ message.text }}</div>
-                  </div>
-                  <div
-                    v-if="isChatRecord(message)"
-                    class="bubble chat-record-card"
-                    @click="openChatRecord(message)"
-                  >
-                    <div class="bubble-text chat-record-title">{{ chatRecordTitle(message) }}</div>
-                    <div class="chat-record-sub">{{ chatRecordCount(message) }} 条消息 · 点击查看</div>
-                  </div>
-                  <div
-                    v-else-if="message.forward"
-                    class="bubble chat-record-card"
-                    @click="openChatRecord(message)"
-                  >
-                    <div class="bubble-text chat-record-title">[合并转发]</div>
-                    <div class="chat-record-sub">点击查看聊天记录</div>
-                  </div>
-                  <template v-for="(item, index) in message.media || []" :key="`${item.type}-${index}`">
-                    <img
-                      v-if="item.type === 'image' && item.src"
-                      :src="item.thumb || item.src"
-                      loading="lazy"
-                      alt="图片消息"
-                      title="点击查看原图"
-                      class="media-image"
-                      @load="scrollBottomIfPinned"
-                      @error="onImageError(item)"
-                      @click="openImage(item.src)"
-                    />
-                    <video
-                      v-else-if="item.type === 'video' && item.src"
-                      :src="item.src"
-                      controls
-                      preload="metadata"
-                      class="media-video"
-                      @loadedmetadata="scrollBottomIfPinned"
-                    />
-                    <audio
-                      v-else-if="item.type === 'voice' && item.src"
-                      :src="item.src"
-                      controls
-                      class="media-audio"
-                    />
-                    <div v-else class="bubble">
-                      <div class="bubble-text">[{{ MEDIA_LABELS[item.type] }}]</div>
-                    </div>
-                  </template>
-                  <div
-                    v-if="!message.text && !(message.media || []).length && !message.forward"
-                    class="bubble"
-                  >
-                    <div class="bubble-text">{{ fallbackLabel(message) }}</div>
-                  </div>
+              <div class="message-content" v-memo="[messages, currentBot, isGroup, highlightedId, nextBefore, historyLoading]">
+                <div class="history-bar">
+                  <el-button v-if="nextBefore" size="small" :loading="historyLoading" @click="loadOlder">加载更早消息</el-button>
+                  <span v-else-if="messages.length">没有更早记录了</span>
                 </div>
+                <BotOpsMessageRow v-for="message in messages" :key="message.id"
+                  :message="message" :bot="currentBot" :group="isGroup"
+                  :quoted="quotedMessage(message) || undefined" :highlight="highlightedId === message.id"
+                  @recall="recall" @quote="startQuote" @mention="mentionSender"
+                  @jump="jumpToQuote" @record="openChatRecord" />
               </div>
+
               <el-empty
-                v-if="!messages.length"
+                v-if="!messages.length && !messagesLoading && !messageError"
                 description="还没有记录到消息；先让对方发一条消息"
                 :image-size="56"
               />
             </div>
 
+            <div class="sync-bar">
+              <span>{{ connectionStatus }}<template v-if="messagesLoading"> · 正在加载</template></span>
+              <el-button v-if="messageError" link type="warning" @click="messages.length ? syncMessages() : loadMessages()">{{ messageError }} · 重试</el-button>
+              <el-button v-if="!pinnedToBottom || detachedHistory" size="small" type="primary" @click="showLatest">{{ unread ? `${unread} 条新消息 · ` : '' }}回到最新</el-button>
+            </div>
             <div class="composer">
               <div v-if="quote" class="quote-bar">
                 <div class="quote-bar-main">
@@ -1282,6 +1301,7 @@ onUnmounted(() => {
               </div>
               <el-input
                 v-model="draft"
+                :disabled="sending"
                 type="textarea"
                 :rows="3"
                 resize="none"
@@ -1684,137 +1704,17 @@ onUnmounted(() => {
   min-height: 0;
   padding: 6px 2px;
   overflow-y: auto;
+  overflow-anchor: none;
+  overscroll-behavior: contain;
+  scrollbar-width: auto;
+  scrollbar-gutter: stable;
 }
 
-.chat-row {
-  display: flex;
-  gap: 10px;
-  padding: 8px 10px;
-  align-items: flex-start;
-  content-visibility: auto;
-  contain-intrinsic-size: 72px;
-
-  &.out {
-    flex-direction: row-reverse;
-  }
-
-  &.recalled {
-    opacity: 0.55;
-  }
-
-  &.highlight {
-    border-radius: 8px;
-    background: var(--color-primary-soft);
-  }
-}
-
-.chat-avatar {
-  flex: none;
-  background: var(--color-bg-secondary);
-  color: var(--color-text-secondary);
-  font-size: 14px;
-}
-
-.chat-main {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  max-width: 72%;
-  min-width: 0;
-}
-
-.chat-row.out .chat-main {
-  align-items: flex-end;
-}
-
-.bubble-meta {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-bottom: 4px;
-  color: var(--color-text-tertiary);
-  font-size: 11px;
-}
-
-.bubble-meta :deep(.el-button) {
-  display: inline-flex;
-  align-items: center;
-  height: 18px;
-  margin-left: 0;
-  padding: 0 2px;
-  line-height: 18px;
-  vertical-align: middle;
-}
-
-.at-action {
-  font-size: 14px;
-  line-height: 1;
-  transform: translateY(-1px);
-}
-
-.sender {
-  color: var(--color-text-secondary);
-  font-weight: 600;
-}
-
-.time {
-  color: var(--color-text-tertiary);
-  font-size: 11px;
-}
-
-.bubble {
-  display: inline-block;
-  width: fit-content;
-  max-width: 100%;
-  padding: 8px 12px;
-  border: 1px solid var(--color-border-light);
-  border-radius: 10px;
-  background: var(--color-bg-tertiary);
-  color: var(--color-text);
-  font-size: 13px;
-  line-height: 1.6;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
-  word-break: break-word;
-}
-
-.chat-row.out .bubble {
-  background: var(--color-primary);
-  border-color: var(--color-primary);
-  color: #fff;
-  box-shadow: none;
-}
-
-.bubble-text {
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
-.chat-record-card {
-  min-width: 170px;
-  text-align: left;
-  cursor: pointer;
-  background: var(--color-bg-secondary);
-  border-color: var(--color-border-light);
-}
-
-.chat-row.out .chat-record-card {
-  background: var(--color-primary);
-  border-color: var(--color-primary);
-}
-
-.chat-record-title {
-  font-weight: 600;
-}
-
-.chat-record-sub {
-  margin-top: 2px;
-  color: var(--color-text-tertiary);
-  font-size: 11px;
-}
-
-.chat-row.out .chat-record-sub {
-  color: rgba(255, 255, 255, 0.75);
-}
+.message-list::-webkit-scrollbar { width: 12px; }
+.message-list::-webkit-scrollbar-thumb { border: 2px solid transparent; background-clip: padding-box; border-radius: 8px; }
+.history-bar { display: flex; justify-content: center; padding: 8px; color: var(--color-text-tertiary); font-size: 12px; }
+.sync-bar { display: flex; align-items: center; gap: 12px; min-height: 30px; color: var(--color-text-tertiary); font-size: 12px; }
+.sync-bar > :last-child { margin-left: auto; }
 
 .record-viewer {
   min-height: 80px;
@@ -1906,56 +1806,6 @@ onUnmounted(() => {
   }
 }
 
-.quote-block {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  max-width: 100%;
-  margin-bottom: 4px;
-  padding: 5px 10px;
-  border-left: 3px solid var(--color-border);
-  border-radius: 6px;
-  background: var(--color-bg-secondary);
-  color: var(--color-text-secondary);
-  font-size: 12px;
-}
-
-.quote-main {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
-.quote-jump {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  justify-content: center;
-  width: 22px;
-  height: 22px;
-  border-radius: 6px;
-  color: var(--color-text-tertiary);
-  cursor: pointer;
-
-  &:hover {
-    background: var(--color-primary-soft);
-    color: var(--color-primary);
-  }
-}
-
-.quote-name {
-  font-weight: 600;
-}
-
-.quote-text {
-  overflow: hidden;
-  color: var(--color-text-tertiary);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .quote-bar {
   display: flex;
   align-items: center;
@@ -2026,34 +1876,6 @@ onUnmounted(() => {
 .mention-id {
   color: var(--color-text-tertiary);
   font-size: 11px;
-}
-
-.media-image {
-  display: block;
-  width: auto;
-  height: auto;
-  max-width: 320px;
-  max-height: 600px;
-  margin-top: 6px;
-  border-radius: 8px;
-  object-fit: contain;
-  cursor: zoom-in;
-}
-
-.media-video {
-  display: block;
-  max-width: 280px;
-  max-height: 280px;
-  margin-top: 6px;
-  border-radius: 8px;
-  background: #000;
-}
-
-.media-audio {
-  display: block;
-  width: 240px;
-  max-width: 100%;
-  margin-top: 6px;
 }
 
 .composer {

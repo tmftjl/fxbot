@@ -45,6 +45,7 @@ export interface BotOpsMention {
 
 export interface BotOpsMessage {
   id: number
+  revision: number
   message_id: string | null
   user_id: string
   user_name: string
@@ -61,6 +62,7 @@ export interface BotOpsMessage {
   forward_id?: string
   chat_record?: boolean
   msg_idx?: string
+  media_expired?: boolean
 }
 
 export interface BotOpsForwardNode {
@@ -118,9 +120,9 @@ const query = (params: Record<string, string | number | undefined>) => {
 }
 
 export const botOpsApi = {
-  bots: () => api.get<{ bots: BotOpsBot[] }>('/botops/bots'),
-  groups: (platform: string, botId: string) =>
-    api.get<{ groups: BotOpsGroup[] }>(`/botops/groups?${query({ platform, bot_id: botId })}`),
+  bots: (refresh = false) => api.get<{ bots: BotOpsBot[] }>(`/botops/bots?refresh=${Number(refresh)}`),
+  groups: (platform: string, botId: string, refresh = false, signal?: AbortSignal) =>
+    api.get<{ groups: BotOpsGroup[] }>(`/botops/groups?${query({ platform, bot_id: botId, refresh: Number(refresh) })}`, { signal }),
   privates: (platform: string, botId: string) =>
     api.get<{ privates: BotOpsPrivate[] }>(`/botops/privates?${query({ platform, bot_id: botId })}`),
   members: (platform: string, botId: string, groupId: string) =>
@@ -138,8 +140,10 @@ export const botOpsApi = {
     kind: 'group' | 'private' = 'group',
     limit = 50,
     beforeId?: number,
+    afterId?: number,
+    signal?: AbortSignal,
   ) =>
-    api.get<{ items: BotOpsMessage[]; next_before: number | null }>(
+    api.get<{ items: BotOpsMessage[]; next_before: number | null; has_more: boolean; cursor: number }>(
       `/botops/messages?${query({
         platform,
         bot_id: botId,
@@ -147,7 +151,12 @@ export const botOpsApi = {
         kind,
         limit,
         before_id: beforeId,
-      })}`,
+        after_id: afterId,
+      })}`, { signal },
+    ),
+  changes: (platform: string, botId: string, targetId: string, kind: 'group' | 'private', cursor: number, signal?: AbortSignal) =>
+    api.get<{ items: BotOpsMessage[]; cursor: number; has_more: boolean }>(
+      `/botops/changes?${query({ platform, bot_id: botId, target_id: targetId, kind, cursor })}`, { signal },
     ),
   // 图片/视频要先上传到 QQ，可能超过全局 30 秒超时。
   send: (payload: SendPayload) =>

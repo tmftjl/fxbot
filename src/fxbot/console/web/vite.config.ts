@@ -1,9 +1,15 @@
 ﻿import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import { resolve } from 'path'
+import Components from 'unplugin-vue-components/vite'
+import { ElementPlusResolver } from 'unplugin-vue-components/resolvers'
 
 export default defineConfig({
-  plugins: [vue()],
+  plugins: [vue(), Components({
+    dirs: [],
+    dts: false,
+    resolvers: [ElementPlusResolver()],
+  })],
   resolve: {
     alias: {
       '@': resolve(__dirname, 'src')
@@ -14,7 +20,8 @@ export default defineConfig({
     proxy: {
       '/fxbot': {
         target: 'http://localhost:8080',
-        changeOrigin: true
+        changeOrigin: true,
+        ws: true,
       }
     }
   },

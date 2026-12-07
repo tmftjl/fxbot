@@ -1,0 +1,1 @@
+import{dV as s,cq as v,ak as n}from"./index-CXp9Rz7J.js";function i(e,l=20){const a=v(1),u=n(()=>e.value.length),o=n(()=>Math.max(1,Math.ceil(u.value/l))),c=n(()=>{const t=(a.value-1)*l;return e.value.slice(t,t+l)});return s(()=>e.value,()=>{a.value=1}),s(o,t=>{a.value>t&&(a.value=t)}),{page:a,total:u,pageCount:o,paged:c}}export{i as u};

@@ -86,14 +86,14 @@ class ApiClient {
           // 令牌失效：清掉本地凭证，界面回到登录页
           clearToken('登录已过期，请重新登录')
         }
-        console.error('API Error:', error)
+        if (!axios.isCancel(error)) console.error('API Error:', error)
         return Promise.reject(error)
       }
     )
   }
 
-  async get<T = any>(url: string): Promise<T> {
-    const response: AxiosResponse<T> = await this.client.get(url)
+  async get<T = any>(url: string, config?: AxiosRequestConfig): Promise<T> {
+    const response: AxiosResponse<T> = await this.client.get(url, config)
     return response.data
   }
 

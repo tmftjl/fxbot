@@ -1,6 +1,6 @@
 <!-- -*- coding: utf-8 -*- -->
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch, type Component } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch, type Component } from 'vue'
 import {
   ArrowDown,
   ArrowRight,
@@ -24,27 +24,28 @@ import {
   Tickets,
   User,
 } from '@element-plus/icons-vue'
-import DashboardView from '@/views/DashboardView.vue'
-import ConfigView from '@/views/ConfigView.vue'
-import PermissionsView from '@/views/PermissionsView.vue'
-import MembershipView from '@/views/MembershipView.vue'
-import PersonasView from '@/views/PersonasView.vue'
-import ProviderView from '@/views/ProviderView.vue'
-import StatsView from '@/views/StatsView.vue'
-import LogsView from '@/views/LogsView.vue'
-import CacheView from '@/views/CacheView.vue'
-import AmemorixView from '@/views/AmemorixView.vue'
-import ChatMemoryView from '@/views/ChatMemoryView.vue'
-import ChatReplyView from '@/views/ChatReplyView.vue'
-import LocalChatView from '@/views/LocalChatView.vue'
-import ChatSettingsView from '@/views/ChatSettingsView.vue'
-import AdaptersView from '@/views/AdaptersView.vue'
-import BotOpsView from '@/views/BotOpsView.vue'
+const DashboardView = defineAsyncComponent(() => import('@/views/DashboardView.vue'))
+const ConfigView = defineAsyncComponent(() => import('@/views/ConfigView.vue'))
+const PermissionsView = defineAsyncComponent(() => import('@/views/PermissionsView.vue'))
+const MembershipView = defineAsyncComponent(() => import('@/views/MembershipView.vue'))
+const PersonasView = defineAsyncComponent(() => import('@/views/PersonasView.vue'))
+const ProviderView = defineAsyncComponent(() => import('@/views/ProviderView.vue'))
+const StatsView = defineAsyncComponent(() => import('@/views/StatsView.vue'))
+const LogsView = defineAsyncComponent(() => import('@/views/LogsView.vue'))
+const CacheView = defineAsyncComponent(() => import('@/views/CacheView.vue'))
+const AmemorixView = defineAsyncComponent(() => import('@/views/AmemorixView.vue'))
+const ChatMemoryView = defineAsyncComponent(() => import('@/views/ChatMemoryView.vue'))
+const ChatReplyView = defineAsyncComponent(() => import('@/views/ChatReplyView.vue'))
+const LocalChatView = defineAsyncComponent(() => import('@/views/LocalChatView.vue'))
+const ChatSettingsView = defineAsyncComponent(() => import('@/views/ChatSettingsView.vue'))
+const AdaptersView = defineAsyncComponent(() => import('@/views/AdaptersView.vue'))
+const BotOpsView = defineAsyncComponent(() => import('@/views/BotOpsView.vue'))
 import LoginView from '@/views/LoginView.vue'
 import PasswordDialog from '@/components/PasswordDialog.vue'
 import { configApi } from '@/api'
 import { authState, clearToken, loadProfile } from '@/api/auth'
 import type { ConfigTab } from '@/types/schema'
+import { clearBotOpsSessions } from '@/composables/botOpsSessions'
 
 interface NavItem {
   index: string
@@ -234,6 +235,7 @@ watch(
   () => authState.token,
   (token) => {
     if (token) loadConfigTabs()
+    else clearBotOpsSessions()
   },
 )
 

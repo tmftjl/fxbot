@@ -12,7 +12,7 @@ import secrets
 import binascii
 import ipaddress
 import contextlib
-from uuid import uuid4
+from io import BytesIO
 from typing import Any
 from hashlib import sha256
 from pathlib import Path
@@ -22,7 +22,7 @@ from urllib.request import Request as UrlRequest, urlopen
 from PIL import Image
 from loguru import logger
 from fastapi import Depends, Request, APIRouter, WebSocket, HTTPException, WebSocketDisconnect
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse
 
 from ..auth import sse_auth, bearer_auth, get_console_token
 from ...core import Message, Capability, SessionTarget, MessageSegment
@@ -30,6 +30,7 @@ from ...core.types import UnsupportedCapability
 from ...core.errors import BotOffline, ActionFailed
 from ...utils.paths import cache_dir
 from ..dependencies import runtime_for
+from ...runtime.bot_ops_media import CACHE_LOCK, DOWNLOAD_LOCKS, touch, make_room, save_bytes
 
 router = APIRouter(prefix="/botops", tags=["fxbot-botops"], dependencies=[Depends(bearer_auth)])
 # 图片由 img 标签直接加载，不能带 Authorization 头，单独用查询参数令牌鉴权。
@@ -45,7 +46,8 @@ MAX_VIDEO_BYTES = 30 * 1024 * 1024
 MAX_VOICES = 1
 MAX_VOICE_BYTES = 10 * 1024 * 1024
 MAX_MUTE_SECONDS = 30 * 24 * 3600
-MEDIA_NAME = re.compile(r"^[0-9a-f]{32}\.(png|jpg|gif|webp|mp4|webm|ogg|mp3|wav|m4a|bin)$")
+_media_slots = asyncio.Semaphore(4)
+MEDIA_NAME = re.compile(r"^(?:[0-9a-f]{32}|[0-9a-f]{64})\.(png|jpg|gif|webp|mp4|webm|ogg|mp3|wav|m4a|bin)$")
 
 
 def _media_ext(data: bytes) -> str:
@@ -94,9 +96,17 @@ def _public_url(source: str) -> str:
 def _cache_media(source: str) -> Path:
     """下载远端图片并缓存；返回缓存文件路径。"""
     digest = sha256(source.encode("utf-8")).hexdigest()
+    with DOWNLOAD_LOCKS[int(digest[:2], 16) % len(DOWNLOAD_LOCKS)]:
+        return _download_media(source, digest)
+
+
+def _download_media(source: str, digest: str) -> Path:
     directory = cache_dir("botops")
     for cached in directory.glob(f"{digest}.*"):
-        return cached
+        if cached.suffix != ".part":
+            touch(cached)
+            return cached
+    _public_url(source)
     request = UrlRequest(source, headers={"User-Agent": "Mozilla/5.0"})
     with urlopen(request, timeout=15) as response:
         final = response.geturl()
@@ -107,8 +117,9 @@ def _cache_media(source: str) -> Path:
         raise HTTPException(status_code=400, detail="图片不能超过 32MB")
     if not data:
         raise HTTPException(status_code=400, detail="图片内容为空")
-    path = directory / f"{digest}{_media_ext(data)}"
-    path.write_bytes(data)
+    path = save_bytes(data, _media_ext(data), f"{digest}{_media_ext(data)}")
+    if path is None:
+        raise HTTPException(status_code=507, detail="媒体缓存空间不足")
     return path
 
 
@@ -116,23 +127,28 @@ def _thumb_path(path: Path) -> Path:
     """生成 320px 缩略图；失败时回退原图。"""
     directory = cache_dir("botops") / "thumbs"
     target = directory / f"{path.stem}.jpg"
-    if target.exists():
-        return target
-    try:
-        directory.mkdir(parents=True, exist_ok=True)
-        with Image.open(path) as image:
-            image = image.convert("RGB")
-            image.thumbnail((320, 320))
-            image.save(target, "JPEG", quality=80)
-    except Exception:
-        return path
+    with CACHE_LOCK:
+        if target.exists():
+            touch(target)
+            return target
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            with Image.open(path) as image:
+                image.thumbnail((320, 320))
+                image = image.convert("RGB")
+                buffer = BytesIO()
+                image.save(buffer, "JPEG", quality=80)
+                if not make_room(buffer.tell()):
+                    return path
+                target.write_bytes(buffer.getvalue())
+        except (OSError, ValueError):
+            return path
     return target
 
 
 def _save_bytes(data: bytes) -> str:
-    name = f"{uuid4().hex}{_media_ext(data)}"
-    (cache_dir("botops") / name).write_bytes(data)
-    return name
+    path = save_bytes(data, _media_ext(data))
+    return path.name if path else ""
 
 
 def _save_media(
@@ -141,9 +157,10 @@ def _save_media(
     voices: list[tuple[bytes, str]],
 ) -> list[Any]:
     """把控制台发出的媒体落到缓存目录，消息里只存相对文件名。"""
-    media: list[Any] = [f"local:{_save_bytes(data)}" for data in images]
-    media.extend({"type": "video", "src": f"local:{_save_bytes(data)}"} for data, _ in videos)
-    media.extend({"type": "voice", "src": f"local:{_save_bytes(data)}"} for data, _ in voices)
+    media: list[Any] = [f"local:{name}" for data in images if (name := _save_bytes(data))]
+    media.extend({"type": kind, "src": f"local:{name}" if name else ""}
+                 for kind, files in (("video", videos), ("voice", voices))
+                 for data, _ in files for name in [_save_bytes(data)])
     return media
 
 
@@ -295,7 +312,7 @@ _AVATAR_TTL = 3600.0
 _AVATAR_CACHE: dict[tuple[str, str], tuple[float, str]] = {}
 
 
-async def _bot_avatar(bot: Any, token: str) -> str:
+async def _bot_avatar(bot: Any, token: str, refresh: bool = False) -> str:
     """取 Bot 自己的头像；QQ 官方走 /users/@me，结果缓存一小时。"""
     key = (bot.platform, bot.bot_id)
     now = time.monotonic()
@@ -306,7 +323,7 @@ async def _bot_avatar(bot: Any, token: str) -> str:
         source = ""
         if bot.platform.startswith("onebot"):
             source = f"https://q1.qlogo.cn/g?b=qq&nk={bot.bot_id}&s=640"
-        elif bot.platform == "qq":
+        elif bot.platform == "qq" and refresh:
             me = getattr(getattr(bot, "actions", None), "me", None)
             if callable(me):
                 try:
@@ -315,18 +332,19 @@ async def _bot_avatar(bot: Any, token: str) -> str:
                     data = None
                 if isinstance(data, dict) and isinstance(data.get("avatar"), str):
                     source = data["avatar"]
-        _AVATAR_CACHE[key] = (now, source)
+        if source or refresh:
+            _AVATAR_CACHE[key] = (now, source)
     if not source:
         return ""
     return f"/fxbot/botops/proxy?src={quote(source, safe='')}&token={token}"
 
 
 @router.get("/bots")
-async def list_bots(request: Request) -> dict[str, list[dict[str, Any]]]:
+async def list_bots(request: Request, refresh: bool = False) -> dict[str, list[dict[str, Any]]]:
     """列出在线 Bot、可用操作能力与 Bot 自己的头像。"""
     token = get_console_token()
     online = runtime_for(request).application.bots
-    avatars = await asyncio.gather(*(_bot_avatar(bot, token) for bot in online))
+    avatars = await asyncio.gather(*(_bot_avatar(bot, token, refresh) for bot in online))
     bots = [
         {
             "platform": bot.platform,
@@ -340,11 +358,15 @@ async def list_bots(request: Request) -> dict[str, list[dict[str, Any]]]:
 
 
 @router.get("/groups")
-async def list_groups(request: Request, platform: str, bot_id: str) -> dict[str, list[dict[str, Any]]]:
+async def list_groups(
+    request: Request, platform: str, bot_id: str, refresh: bool = False,
+) -> dict[str, list[dict[str, Any]]]:
     """合并记录过的群与平台实时群列表。"""
     bot = _find_bot(request, platform, bot_id)
     store = runtime_for(request).bot_ops
     recorded = await asyncio.to_thread(store.groups, platform, bot_id)
+    if not refresh:
+        return {"groups": recorded}
     groups = {item["group_id"]: dict(item) for item in recorded}
 
     if callable(getattr(bot, "get_groups", None)):
@@ -353,6 +375,7 @@ async def list_groups(request: Request, platform: str, bot_id: str) -> dict[str,
         except Exception:
             logger.opt(exception=True).warning("[BotOps] 拉取群列表失败: {}/{}", platform, bot_id)
             live = []
+        await asyncio.to_thread(store.update_groups, platform, bot_id, live)
         for item in live:
             if not isinstance(item, dict):
                 continue
@@ -360,12 +383,9 @@ async def list_groups(request: Request, platform: str, bot_id: str) -> dict[str,
             if not group_id:
                 continue
             name = str(item.get("group_name") or "")
-            if name:
-                await asyncio.to_thread(store.set_group_name, platform, bot_id, group_id, name)
             if group_id in groups:
                 groups[group_id]["name"] = name or groups[group_id].get("name", "")
             else:
-                await asyncio.to_thread(store.touch_group, platform, bot_id, group_id)
                 groups[group_id] = {"group_id": group_id, "name": name, "last_seen": 0, "pinned": False}
     elif callable(getattr(bot, "target_name", None)):
         # QQ 官方没有群列表接口：并发给记录过的群补群名，最多补 20 个。
@@ -379,7 +399,7 @@ async def list_groups(request: Request, platform: str, bot_id: str) -> dict[str,
                 item["name"] = name
                 await asyncio.to_thread(store.set_group_name, platform, bot_id, item["group_id"], name)
 
-        await asyncio.gather(*(fill_name(item) for item in recorded[:10] if not item.get("name")))
+        await asyncio.gather(*(fill_name(item) for item in list(groups.values())[:10] if not item.get("name")))
 
     return {
         "groups": sorted(
@@ -436,11 +456,11 @@ async def set_pinned(request: Request, payload: dict[str, Any]) -> dict[str, Any
 @media_router.get("/proxy")
 async def proxy_media(src: str, thumb: int = 0) -> FileResponse:
     """把 QQ 外链图片转成同源地址，绕开浏览器的 ORB/防盗链拦截。"""
-    _public_url(src)
     try:
-        path = await asyncio.to_thread(_cache_media, src)
-        if thumb:
-            path = await asyncio.to_thread(_thumb_path, path)
+        async with _media_slots:
+            path = await asyncio.to_thread(_cache_media, src)
+            if thumb:
+                path = await asyncio.to_thread(_thumb_path, path)
     except HTTPException:
         raise
     except Exception as error:
@@ -458,7 +478,9 @@ async def get_media(name: str, thumb: int = 0) -> FileResponse:
     if not path.is_file():
         raise HTTPException(status_code=404, detail="图片不存在")
     if thumb:
-        path = await asyncio.to_thread(_thumb_path, path)
+        async with _media_slots:
+            path = await asyncio.to_thread(_thumb_path, path)
+    await asyncio.to_thread(touch, path)
     return FileResponse(path)
 
 
@@ -471,56 +493,6 @@ def _client_message(item: dict[str, Any], bot: Any, token: str) -> dict[str, Any
     return data
 
 
-def _stream_item(item: dict[str, Any], bot: Any, token: str) -> str:
-    return f"data: {json.dumps(_client_message(item, bot, token), ensure_ascii=False)}\n\n"
-
-
-@media_router.get("/stream")
-async def stream_messages(
-    request: Request,
-    platform: str,
-    bot_id: str,
-    target_id: str,
-    kind: str = "group",
-    after_id: int = 0,
-) -> StreamingResponse:
-    """SSE：只推送当前会话新增消息，前端增量追加。"""
-    if kind not in {"group", "private"} or not target_id:
-        raise HTTPException(status_code=400, detail="会话参数无效")
-    store = runtime_for(request).bot_ops
-    bot = next(
-        (
-            candidate
-            for candidate in runtime_for(request).application.bots
-            if (candidate.platform, candidate.bot_id) == (platform, bot_id)
-        ),
-        None,
-    )
-    token = get_console_token()
-    queue = store.subscribe(platform, bot_id, kind, target_id)
-
-    async def generate():
-        try:
-            for item in reversed(store.messages(platform, bot_id, target_id, kind=kind, limit=100)):
-                if item["id"] > after_id:
-                    yield _stream_item(item, bot, token)
-            while True:
-                try:
-                    item = await asyncio.wait_for(queue.get(), timeout=15)
-                except asyncio.TimeoutError:
-                    if await request.is_disconnected():
-                        break
-                    yield ": ping\n\n"
-                    continue
-                yield _stream_item(item, bot, token)
-        finally:
-            store.unsubscribe(platform, bot_id, kind, target_id, queue)
-
-    return StreamingResponse(
-        generate(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
 
 
 @ws_router.websocket("/ws")
@@ -538,19 +510,8 @@ async def botops_ws(websocket: WebSocket, token: str = "") -> None:
     queue_task: asyncio.Task | None = None
     queue: asyncio.Queue | None = None
     subscription: tuple[str, str, str, str] | None = None
+    version = 0
     bot = None
-
-    async def send_message(item: dict[str, Any]) -> None:
-        kind = subscription[2] if subscription is not None else None
-        target_id = subscription[3] if subscription is not None else None
-        await websocket.send_json(
-            {
-                "type": "message",
-                "kind": kind,
-                "target_id": target_id,
-                "data": _client_message(item, bot, token),
-            }
-        )
 
     try:
         while True:
@@ -574,10 +535,13 @@ async def botops_ws(websocket: WebSocket, token: str = "") -> None:
                     kind = str(payload.get("kind") or "group")
                     target_id = str(payload.get("target_id") or "")
                     try:
-                        after_id = int(payload.get("after_id") or 0)
+                        cursor = int(payload.get("cursor") or 0)
+                        next_version = int(payload.get("version") or 0)
                     except (TypeError, ValueError):
-                        after_id = 0
-                    if kind not in {"group", "private"} or not platform or not bot_id or not target_id:
+                        await websocket.send_json({"type": "error", "detail": "同步游标无效"})
+                        continue
+                    if (kind not in {"group", "private"} or not platform or not bot_id or not target_id
+                            or cursor < 0 or next_version < 0):
                         await websocket.send_json({"type": "error", "detail": "订阅参数无效"})
                         continue
                     if queue_task is not None:
@@ -589,16 +553,19 @@ async def botops_ws(websocket: WebSocket, token: str = "") -> None:
                         store.unsubscribe(*subscription, queue)
                     queue = store.subscribe(platform, bot_id, kind, target_id)
                     subscription = (platform, bot_id, kind, target_id)
+                    version = next_version
                     bot = next(
                         (item for item in online if (item.platform, item.bot_id) == (platform, bot_id)),
                         None,
                     )
-                    for item in reversed(
-                        store.messages(platform, bot_id, target_id, kind=kind, limit=100)
-                    ):
-                        if item["id"] > after_id:
-                            await send_message(item)
-                    await websocket.send_json({"type": "subscribed"})
+                    # 先订阅再查询，查询期间产生的事件由队列补齐，客户端按 ID 去重。
+                    recent = await asyncio.to_thread(store.history.changes, subscription, cursor, 101) if cursor else []
+                    identity = {"platform": platform, "bot_id": bot_id, "kind": kind,
+                                "target_id": target_id, "version": version}
+                    await websocket.send_json({"type": "batch", **identity,
+                                               "data": [_client_message(item, bot, token) for item in recent[:100]],
+                                               "reset": len(recent) > 100})
+                    await websocket.send_json({"type": "subscribed", **identity})
                     queue_task = asyncio.create_task(queue.get())
                 elif action == "unsubscribe":
                     if queue_task is not None:
@@ -621,7 +588,16 @@ async def botops_ws(websocket: WebSocket, token: str = "") -> None:
                 except (asyncio.CancelledError, WebSocketDisconnect):
                     queue_task = None
                     continue
-                await send_message(item)
+                identity = {"platform": subscription[0], "bot_id": subscription[1],
+                            "kind": subscription[2], "target_id": subscription[3], "version": version}
+                batch = [item]
+                while queue is not None and not queue.empty() and len(batch) < 64:
+                    batch.append(queue.get_nowait())
+                if any(value.get("resync") for value in batch):
+                    await websocket.send_json({"type": "resync", **identity})
+                else:
+                    await websocket.send_json({"type": "batch", **identity,
+                                               "data": [_client_message(value, bot, token) for value in batch]})
                 queue_task = asyncio.create_task(queue.get()) if queue is not None else None
     except (WebSocketDisconnect, RuntimeError):
         pass
@@ -629,6 +605,7 @@ async def botops_ws(websocket: WebSocket, token: str = "") -> None:
         receive.cancel()
         if queue_task is not None:
             queue_task.cancel()
+        await asyncio.gather(receive, *([queue_task] if queue_task is not None else []), return_exceptions=True)
         if queue is not None and subscription is not None:
             store.unsubscribe(*subscription, queue)
 
@@ -665,15 +642,19 @@ async def list_messages(
     kind: str = "group",
     limit: int = 50,
     before_id: int | None = None,
+    after_id: int | None = None,
 ) -> dict[str, Any]:
     """读取记录到的最新消息，供控制台展示和撤回。"""
     if kind not in {"group", "private"}:
         raise HTTPException(status_code=400, detail="kind 必须是 group 或 private")
     store = runtime_for(request).bot_ops
+    cursor = await asyncio.to_thread(store.history.cursor, (platform, bot_id, kind, group_id))
     count = max(1, min(int(limit), 200))
     items = await asyncio.to_thread(
-        store.messages, platform, bot_id, group_id, kind=kind, limit=count, before_id=before_id
+        store.messages, platform, bot_id, group_id, kind=kind, limit=count + 1, before_id=before_id, after_id=after_id
     )
+    has_more = len(items) > count
+    items = items[:count]
     bot = next(
         (
             candidate
@@ -691,8 +672,22 @@ async def list_messages(
         except ValueError:
             media = []
         item["media"] = [entry for value in media if (entry := _media_entry(value, token))]
-    next_before = items[-1]["id"] if items else None
-    return {"items": items, "next_before": next_before}
+    next_before = items[-1]["id"] if items and has_more else None
+    return {"items": items, "next_before": next_before, "has_more": has_more, "cursor": cursor}
+
+
+@router.get("/changes")
+async def message_changes(request: Request, platform: str, bot_id: str, target_id: str,
+                          kind: str = "group", cursor: int = 0) -> dict[str, Any]:
+    if kind not in {"group", "private"} or not target_id or cursor < 0:
+        raise HTTPException(status_code=400, detail="同步参数无效")
+    store = runtime_for(request).bot_ops
+    items = await asyncio.to_thread(store.history.changes, (platform, bot_id, kind, target_id), cursor, 101)
+    bot = next((bot for bot in runtime_for(request).application.bots
+                if (bot.platform, bot.bot_id) == (platform, bot_id)), None)
+    return {"items": [_client_message(item, bot, get_console_token()) for item in items[:100]],
+            "cursor": items[min(len(items), 100) - 1]["revision"] if items else cursor,
+            "has_more": len(items) > 100}
 
 
 @router.post("/send")

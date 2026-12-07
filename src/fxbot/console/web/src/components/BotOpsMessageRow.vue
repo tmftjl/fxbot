@@ -1,0 +1,110 @@
+<script setup lang="ts">
+import { computed, ref } from 'vue'
+import { Top } from '@element-plus/icons-vue'
+import type { BotOpsBot, BotOpsMessage } from '@/api/botops'
+
+const props = defineProps<{
+  message: BotOpsMessage
+  bot?: BotOpsBot
+  group: boolean
+  quoted?: BotOpsMessage
+  highlight: boolean
+}>()
+const emit = defineEmits<{
+  recall: [message: BotOpsMessage]
+  quote: [message: BotOpsMessage]
+  mention: [message: BotOpsMessage]
+  jump: [message: BotOpsMessage]
+  record: [message: BotOpsMessage]
+}>()
+const failed = ref(new Set<number>())
+const original = ref(new Set<number>())
+const avatar = computed(() => {
+  if (props.message.direction === 'out') return props.bot?.avatar || ''
+  const id = props.message.user_id
+  if (props.bot?.platform === 'qq') return `https://q.qlogo.cn/qqapp/${props.bot.bot_id}/${id}/100`
+  return props.bot?.platform.startsWith('onebot') ? `https://q1.qlogo.cn/g?b=qq&nk=${id}&s=100` : ''
+})
+const time = computed(() => new Date(props.message.created_at * 1000).toLocaleString('zh-CN', {
+  month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
+}))
+const initial = computed(() => ((props.message.user_name || props.message.user_id).trim().replace(/^[^\p{L}\p{N}]+/u, '') || '?').slice(0, 1))
+const recordTitle = computed(() => props.message.chat_record ?
+  ((props.message.text || '').split(/\r?\n/, 1)[0]?.trim() || '[聊天记录]') : '[合并转发]')
+const recordCount = computed(() => (props.message.text.match(/^=== 消息 \d+ ===$/gm) || []).length)
+const quoteName = computed(() => props.quoted?.user_name || props.message.reply?.user_name || '原消息')
+const quotePreview = computed(() => {
+  const source = props.quoted
+  if (!source) return props.message.reply?.text || '引用了一条消息'
+  if (source.text) return source.text.replace(/\s+/g, ' ').slice(0, 60)
+  return source.forward ? '[合并转发]' : '[媒体消息]'
+})
+const labels = { image: '图片', video: '视频', voice: '语音' }
+function imageError(index: number) {
+  if (props.message.media[index]?.thumb && !original.value.has(index)) original.value = new Set([...original.value, index])
+  else failed.value = new Set([...failed.value, index])
+}
+function openImage(src: string) { window.open(src, '_blank', 'noopener') }
+</script>
+
+<template>
+  <div class="chat-row" :class="[message.direction, { recalled: message.recalled, highlight }]" :data-message-id="message.id">
+    <el-avatar :size="38" :src="avatar" class="chat-avatar">{{ initial }}</el-avatar>
+    <div class="chat-main">
+      <div class="bubble-meta">
+        <span v-if="message.direction === 'in'" class="sender">{{ message.user_name || message.user_id }}</span>
+        <span>{{ time }}</span>
+        <el-tag v-if="message.recalled" size="small" type="info">已撤回</el-tag>
+        <el-button v-else-if="message.can_recall" link type="primary" size="small" @click="emit('recall', message)">撤回</el-button>
+        <el-button v-if="!message.recalled" link type="primary" size="small" @click="emit('quote', message)">引用</el-button>
+        <el-button v-if="group && message.direction === 'in' && !message.recalled" link type="primary" size="small" @click="emit('mention', message)">@</el-button>
+      </div>
+      <div v-if="message.reply" class="quote-block" @click="emit('jump', message)">
+        <span class="quote-name">{{ quoteName }}</span>
+        <span class="quote-text">{{ quotePreview }}</span>
+        <el-icon><Top /></el-icon>
+      </div>
+      <div v-if="message.chat_record || message.forward" class="bubble record" @click="emit('record', message)">
+        <strong>{{ recordTitle }}</strong>
+        <div>{{ message.chat_record ? `${recordCount} 条消息 · ` : '' }}点击查看聊天记录</div>
+      </div>
+      <div v-else-if="message.text" class="bubble">{{ message.text }}</div>
+      <template v-for="(item, index) in message.media" :key="`${item.type}-${index}-${item.src}`">
+        <div v-if="item.type === 'image' && item.src && !failed.has(index)" class="image-slot">
+          <img :src="original.has(index) ? item.src : (item.thumb || item.src)" loading="lazy" decoding="async"
+            alt="图片消息" @error="imageError(index)" @click="openImage(item.src)" />
+        </div>
+        <video v-else-if="item.type === 'video' && item.src" :src="item.src" controls preload="none" />
+        <audio v-else-if="item.type === 'voice' && item.src" :src="item.src" controls preload="none" />
+        <div v-else class="bubble expired">[{{ labels[item.type] }}已过期或暂不可用]</div>
+      </template>
+      <div v-if="message.media_expired" class="bubble expired">[媒体已过期]</div>
+      <div v-else-if="!message.text && !message.media.length && !message.forward" class="bubble">{{ message.images ? '[图片]' : '[消息]' }}</div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.chat-row { display: flex; gap: 10px; padding: 8px 10px; align-items: flex-start; }
+.chat-row.out { flex-direction: row-reverse; }
+.chat-row.recalled { opacity: .55; }
+.chat-row.highlight { background: var(--color-primary-soft); border-radius: 8px; }
+.chat-avatar { flex: none; background: var(--color-bg-secondary); }
+.chat-main { display: flex; flex-direction: column; align-items: flex-start; max-width: 76%; min-width: 0; }
+.out .chat-main { align-items: flex-end; }
+.bubble-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-bottom: 4px; color: var(--color-text-tertiary); font-size: 11px; }
+.bubble-meta :deep(.el-button) { height: 18px; margin: 0; padding: 0 2px; }
+.sender { color: var(--color-text-secondary); }
+.bubble { max-width: 100%; padding: 8px 12px; border: 1px solid var(--color-border-light); border-radius: 10px; background: var(--color-bg-tertiary); font-size: 13px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+.out .bubble { background: var(--color-primary); color: white; }
+.record { cursor: pointer; min-width: 170px; }
+.record div { font-size: 11px; opacity: .8; }
+.quote-block { display: flex; align-items: center; gap: 8px; max-width: 100%; padding: 8px 10px; margin-bottom: 6px; border-left: 3px solid var(--color-primary); background: var(--color-bg-secondary); border-radius: 6px; font-size: 12px; cursor: pointer; }
+.quote-name { flex: none; font-weight: 600; }
+.quote-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.image-slot { width: min(240px, 48vw); height: 180px; margin-top: 6px; border-radius: 8px; background: var(--color-bg-secondary); overflow: hidden; }
+.image-slot img { display: block; width: 100%; height: 100%; object-fit: contain; cursor: zoom-in; }
+video { width: min(280px, 48vw); height: 210px; margin-top: 6px; border-radius: 8px; background: black; }
+audio { width: min(260px, 48vw); height: 54px; margin-top: 6px; }
+.expired { color: var(--color-text-tertiary); font-size: 12px; }
+</style>
