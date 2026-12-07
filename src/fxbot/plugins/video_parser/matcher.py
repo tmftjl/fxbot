@@ -13,7 +13,13 @@ from fxbot.core.errors import ActionFailed
 
 from . import state, config
 from ...core import Event, Message, Capability, HandlerContext, MessageSegment
-from .sender import send_media_result
+from .sender import (
+    GROUP_FILE_SOFT_LIMIT,
+    BUTTON_DISABLE,
+    BUTTON_NO_UPLOAD,
+    BUTTON_UPLOAD,
+    send_media_result,
+)
 from .parsers import ParseError, find_url, parse_url, can_parse_url
 from .downloader import (
     DownloadError,
@@ -23,9 +29,41 @@ from .downloader import (
     create_download_dir,
     cleanup_download_dir,
 )
-from ...core.plugin import on_regex, on_message
+from ...core.plugin import on_event, on_regex, on_message
 from ...core.application import Application
 from ...permission.authorization import Authorizer
+
+
+BUTTON_ACTIONS = {BUTTON_DISABLE: "disable", BUTTON_NO_UPLOAD: "no_upload", BUTTON_UPLOAD: "upload"}
+
+
+def button_action(event: Event) -> str | None:
+    """从 QQ 交互事件中取出本插件按钮对应的动作。"""
+    if event.event_type != "interaction" or event.metadata.get("qq_event_type") != "INTERACTION_CREATE":
+        return None
+    raw = event.metadata.get("qq_data")
+    if not isinstance(raw, dict) or not isinstance(raw.get("data"), dict):
+        return None
+    resolved = raw["data"].get("resolved")
+    if not isinstance(resolved, dict):
+        return None
+    value = resolved.get("button_data")
+    return BUTTON_ACTIONS.get(value) if isinstance(value, str) else None
+
+
+async def _ack_interaction(context: HandlerContext) -> None:
+    """回调按钮需在 3 秒内确认，失败只记日志，不影响实际处理。"""
+    interaction_id = context.event.metadata.get("interaction_id")
+    if not isinstance(interaction_id, str) or not interaction_id:
+        return
+    from ...platforms.qq import QQ_API
+
+    if QQ_API not in context.bot.capabilities:
+        return
+    try:
+        await context.bot.capabilities.require(QQ_API).put_interaction(interaction_id=interaction_id, code=0)
+    except (ActionFailed, TimeoutError, OSError, httpx.HTTPError):
+        logger.opt(exception=True).warning("视频解析按钮回调确认失败")
 
 
 def find_event_url(event: Event) -> str | None:
@@ -90,7 +128,17 @@ class VideoParser:
                 )
             if result.image_urls:
                 image_paths = await download_images(result, directory=directory)
-            if video_path is None and audio_path is None and not image_paths and not result.text:
+            large_video = video_path is not None and video_path.stat().st_size > GROUP_FILE_SOFT_LIMIT
+            if large_video and not state.is_upload_enabled(context.event.target):
+                logger.info("本群禁止上传群文件，已跳过超过 30MB 的视频")
+                video_path = None
+            if (
+                video_path is None
+                and audio_path is None
+                and not image_paths
+                and not result.text
+                and not result.video_url
+            ):
                 raise ParseError("解析结果没有可发送媒体")
             if not self.application.is_registered(context.bot) or not await self.authorizer.check(
                 "video_parser:parse", context.event
@@ -102,6 +150,7 @@ class VideoParser:
                 video_path=video_path,
                 image_paths=image_paths,
                 audio_path=audio_path,
+                large_video=large_video,
             )
             message_id = processing.get("message_id")
             if message_id is not None:
@@ -126,6 +175,36 @@ class VideoParser:
         enabled = context.arguments.lstrip("#＃").startswith("开启")
         state.set_group_enabled(context.event.target, enabled)
         await context.finish(f"本群视频解析已{'开启' if enabled else '关闭'}")
+
+    async def can_manage(self, context: HandlerContext) -> bool:
+        """按钮回调没有 sender_role，先查群角色，再认 Bot 管理员。"""
+        if Capability.GROUP_ROLE in context.bot.capabilities:
+            try:
+                role = await context.bot.capabilities.require(Capability.GROUP_ROLE).member_role(
+                    context.event.target.target_id, context.event.user_id
+                )
+            except (ActionFailed, TimeoutError, OSError, ValueError, httpx.HTTPError):
+                logger.opt(exception=True).warning("视频解析按钮权限查询失败")
+            else:
+                if role in {"owner", "admin"}:
+                    return True
+        return await self.authorizer.check("video_parser:group_toggle", context.event)
+
+    async def interaction(self, context: HandlerContext) -> None:
+        action = button_action(context.event)
+        if action is None:
+            return
+        await _ack_interaction(context)
+        if not await self.can_manage(context):
+            await context.finish("仅群管理员或群主可以操作")
+        if action == "disable":
+            state.set_group_enabled(context.event.target, False)
+            await context.finish("本群视频解析已关闭，发送 #开启解析 可以恢复")
+        if action == "upload":
+            state.set_upload_enabled(context.event.target, True)
+            await context.finish("本群已恢复上传群文件")
+        state.set_upload_enabled(context.event.target, False)
+        await context.finish("本群已禁止上传群文件，后续解析只发送摘要")
 
     async def global_toggle(self, context: HandlerContext) -> None:
         enabled = "开启" in context.arguments
@@ -181,6 +260,26 @@ group_toggle_matcher = on_regex(
 @group_toggle_matcher.handle()
 async def group_toggle(context):
     await context.service(parser).group_toggle(context)
+
+
+async def has_button(context):
+    return button_action(context.event) is not None
+
+
+interaction_matcher = on_event(
+    "interaction",
+    name="interaction_buttons",
+    display_name="解析按钮回调",
+    level="all",
+    scene="group",
+    block=True,
+    rule=has_button,
+)
+
+
+@interaction_matcher.handle()
+async def interaction_buttons(context):
+    await context.service(parser).interaction(context)
 
 
 global_toggle_matcher = on_regex(

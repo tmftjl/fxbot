@@ -6,6 +6,7 @@ from pathlib import Path
 
 from loguru import logger
 
+from . import state
 from .types import VideoResult
 from ...core import Message, HandlerContext, MessageSegment
 from ...core.errors import ActionFailed
@@ -20,6 +21,13 @@ QUOTA_HINTS = {
 }
 
 
+BUTTON_DISABLE = "video_parser:disable"
+BUTTON_NO_UPLOAD = "video_parser:no_upload"
+BUTTON_UPLOAD = "video_parser:upload"
+# QQ 官方群视频软上限：超过后会自动降级为群文件上传。
+GROUP_FILE_SOFT_LIMIT = 30 * 1024 * 1024
+
+
 def _summary(result: VideoResult) -> str:
     lines = [f"{result.platform} | {result.display_title}"]
     if result.author_name:
@@ -29,6 +37,44 @@ def _summary(result: VideoResult) -> str:
     if result.duration:
         lines.append(f"时长：{int(result.duration)} 秒")
     return "\n".join(lines)
+
+
+def _button(button_id: str, label: str, visited_label: str, data: str) -> dict[str, object]:
+    return {
+        "id": button_id,
+        "render_data": {"label": label, "visited_label": visited_label, "style": 0},
+        "action": {
+            # type=1 为回调按钮：点击后平台推送 INTERACTION_CREATE，不向群里发消息。
+            "type": 1,
+            # permission.type=1 只允许群主/管理员点击；处理器仍会再次校验。
+            "permission": {"type": 1},
+            "data": data,
+            "unsupport_tips": "当前客户端不支持此按钮",
+        },
+    }
+
+
+def _summary_message(context: HandlerContext, result: VideoResult, *, large_video: bool) -> Message:
+    """QQ 官方群聊用 markdown+键盘承载摘要，平台不支持时由调用方降级。"""
+    text = _summary(result)
+    if context.bot.platform != "qq" or context.event.target.kind != "group":
+        return Message.text(text)
+    buttons = [_button("video_parser.disable", "关闭解析", "已关闭", BUTTON_DISABLE)]
+    if large_video:
+        if state.is_upload_enabled(context.event.target):
+            buttons.append(_button("video_parser.no_upload", "禁止上传群文件", "已禁止", BUTTON_NO_UPLOAD))
+            text = (
+                f"{text}\n\n提示：视频超过 30MB 会以群文件形式上传，"
+                "不想占用群文件可点下方「禁止上传群文件」。"
+            )
+        else:
+            buttons.append(_button("video_parser.upload", "开启上传群文件", "已开启", BUTTON_UPLOAD))
+            text = (
+                f"{text}\n\n提示：本群已禁止上传群文件，超过 30MB 的视频将不再发送，"
+                "点下方「开启上传群文件」可恢复。"
+            )
+    keyboard = {"content": {"rows": [{"buttons": buttons}]}}
+    return Message([MessageSegment("qq:markdown", {"content": text}), MessageSegment("qq:keyboard", keyboard)])
 
 
 def _quota_hint(exc: ActionFailed) -> str | None:
@@ -89,17 +135,30 @@ async def send_media_result(
     video_path: Path | None = None,
     image_paths: list[Path] | None = None,
     audio_path: Path | None = None,
+    large_video: bool | None = None,
 ) -> None:
     """按摘要、封面、视频、图片、音频的顺序发送解析结果。"""
-    messages = [Message.text(_summary(result))]
+    if large_video is None:
+        large_video = video_path is not None and video_path.stat().st_size > GROUP_FILE_SOFT_LIMIT
+    media: list[Message] = []
     if result.cover_url and cfg_general()["send_cover"]:
-        messages.append(Message([MessageSegment.image(result.cover_url)]))
+        media.append(Message([MessageSegment.image(result.cover_url)]))
     if video_path is not None:
-        messages.append(Message([_video_segment(context, video_path)]))
-    messages.extend(Message([MessageSegment.image(path.read_bytes())]) for path in image_paths or [])
+        media.append(Message([_video_segment(context, video_path)]))
+    media.extend(Message([MessageSegment.image(path.read_bytes())]) for path in image_paths or [])
     if audio_path is not None:
-        messages.append(Message([MessageSegment.voice(audio_path.read_bytes())]))
-    await _deliver(context, messages, result=result)
+        media.append(Message([MessageSegment.voice(audio_path.read_bytes())]))
+    summary = _summary_message(context, result, large_video=large_video)
+    if context.bot.platform == "qq" and context.event.target.kind == "group":
+        # 先单独发摘要，携带按钮的 markdown 消息失败时退回纯文本，解析结果照常发送。
+        try:
+            await context.send(summary)
+        except ActionFailed:
+            logger.opt(exception=True).warning("视频解析摘要按钮发送失败，改为纯文本")
+            await context.send(Message.text(_summary(result)))
+        await _deliver(context, media, result=result)
+        return
+    await _deliver(context, [summary, *media], result=result)
 
 
 async def send_video_result(context: HandlerContext, result: VideoResult, video_path: Path) -> None:

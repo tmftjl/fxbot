@@ -14,8 +14,10 @@ from dataclasses import replace
 from unittest.mock import Mock, AsyncMock, patch
 
 from fxbot.core import (
+    Event,
     Router,
     Message,
+    Capability,
     ReplyTarget,
     SessionTarget,
     HandlerContext,
@@ -854,7 +856,12 @@ class NativePluginTests(unittest.IsolatedAsyncioTestCase):
         ):
             await send_video_result(context, result, path)
         self.assertEqual(bot.send.await_count, 3)
-        self.assertEqual(bot.send.await_args_list[0].args[1].plain_text(), "bilibili | 测试")
+        summary = bot.send.await_args_list[0].args[1]
+        self.assertEqual([segment.type for segment in summary.segments], ["qq:markdown", "qq:keyboard"])
+        self.assertEqual(summary.segments[0].data["content"], "bilibili | 测试")
+        buttons = summary.segments[1].data["content"]["rows"][0]["buttons"]
+        self.assertEqual([button["render_data"]["label"] for button in buttons], ["关闭解析"])
+        self.assertEqual([button["action"]["data"] for button in buttons], ["video_parser:disable"])
         self.assertEqual(bot.send.await_args_list[1].args[1].segments[0].type, "image")
         video_data = bot.send.await_args_list[2].args[1].segments[0].data
         self.assertEqual(video_data["file"], path)
@@ -874,6 +881,194 @@ class NativePluginTests(unittest.IsolatedAsyncioTestCase):
         await send_image_result(context, VideoResult("bilibili", "图集"), [path, path])
         self.assertEqual(bot.send.await_count, 3)
         self.assertEqual(bot.send.await_args_list[-1].args[1].segments[0].type, "image")
+
+    async def test_video_buttons_only_on_qq_group(self):
+        from fxbot.core.capabilities import Capabilities
+
+        path = self.root / "video.mp4"
+        path.write_bytes(b"fake-video")
+        bot = SimpleNamespace(platform="qq", capabilities=Capabilities(), send=AsyncMock())
+        private = replace(
+            self.event,
+            target=SessionTarget("onebot11", "100", "private", "200"),
+            original_message=None,
+        )
+        with patch(
+            "fxbot.plugins.video_parser.sender.cfg_general",
+            return_value={"send_cover": False, "use_base64": False},
+        ):
+            await send_video_result(
+                HandlerContext(bot, private, MatchResult("")), VideoResult("bilibili", "测试"), path
+            )
+        summary = bot.send.await_args_list[0].args[1]
+        self.assertEqual([segment.type for segment in summary.segments], ["text"])
+
+    def test_video_state_records_parse_and_upload_flags(self):
+        with patch.object(video.state, "STATE_PATH", self.root / "groups.json"):
+            video.state.set_group_enabled(self.event.target, False)
+            video.state.set_upload_enabled(self.event.target, False)
+            self.assertFalse(video.state.is_group_enabled(self.event.target))
+            self.assertFalse(video.state.is_upload_enabled(self.event.target))
+            self.assertEqual(
+                json.loads((self.root / "groups.json").read_text(encoding="utf-8")),
+                {"groups": {"300": {"parse_enabled": False, "upload_enabled": False}}},
+            )
+            video.state.set_group_enabled(self.event.target, True)
+            self.assertTrue(video.state.is_group_enabled(self.event.target))
+            self.assertFalse(video.state.is_upload_enabled(self.event.target))
+
+    def _qq_interaction(self, button_data: str) -> Event:
+        return Event(
+            None,
+            None,
+            "interaction",
+            "qq",
+            "100",
+            "900",
+            "",
+            SessionTarget("qq", "100", "group", "GROUP"),
+            metadata={
+                "qq_event_type": "INTERACTION_CREATE",
+                "interaction_id": "INT",
+                "qq_data": {"data": {"resolved": {"button_data": button_data}}},
+            },
+        )
+
+    async def test_video_button_callback_checks_group_role(self):
+        from fxbot.core.router import _Finished
+        from fxbot.core.capabilities import Capabilities
+
+        plugin = video.VideoParser(self.app, self.auth)
+        self.auth.check.return_value = False
+        for role, allowed in (("admin", True), ("member", False)):
+            with self.subTest(role=role):
+                roles = SimpleNamespace(member_role=AsyncMock(return_value=role))
+                bot = SimpleNamespace(
+                    platform="qq",
+                    bot_id="100",
+                    capabilities=Capabilities().provide(Capability.GROUP_ROLE, roles),
+                    send=AsyncMock(),
+                )
+                context = HandlerContext(bot, self._qq_interaction("video_parser:no_upload"), MatchResult(""))
+                path = self.root / f"groups-{role}.json"
+                with patch.object(video.state, "STATE_PATH", path), self.assertRaises(_Finished):
+                    await plugin.interaction(context)
+                self.assertEqual(path.exists(), allowed)
+                if allowed:
+                    self.assertEqual(
+                        json.loads(path.read_text(encoding="utf-8")),
+                        {"groups": {"GROUP": {"parse_enabled": True, "upload_enabled": False}}},
+                    )
+                else:
+                    self.assertIn("仅群管理员", bot.send.await_args.args[1].plain_text())
+
+    async def test_video_summary_button_reflects_upload_state(self):
+        from fxbot.core.capabilities import Capabilities
+
+        path = self.root / "video.mp4"
+        with path.open("wb") as output:
+            output.truncate(video.GROUP_FILE_SOFT_LIMIT + 1)
+        bot = SimpleNamespace(platform="qq", capabilities=Capabilities(), send=AsyncMock())
+        context = HandlerContext(bot, self.event, MatchResult(""))
+        group = SessionTarget("onebot11", "100", "group", "300")
+        with (
+            patch.object(video.state, "STATE_PATH", self.root / "groups.json"),
+            patch(
+                "fxbot.plugins.video_parser.sender.cfg_general",
+                return_value={"send_cover": False, "use_base64": False},
+            ),
+        ):
+            video.state.set_upload_enabled(group, False)
+            await send_video_result(context, VideoResult("bilibili", "测试"), path)
+        summary = bot.send.await_args_list[0].args[1]
+        content = summary.segments[0].data["content"]
+        self.assertIn("已禁止上传群文件", content)
+        self.assertIn("超过 30MB", content)
+        buttons = summary.segments[1].data["content"]["rows"][0]["buttons"]
+        self.assertEqual(buttons[1]["render_data"]["label"], "开启上传群文件")
+        self.assertEqual(buttons[1]["action"]["data"], "video_parser:upload")
+
+    async def test_video_large_summary_shows_upload_button(self):
+        from fxbot.core.capabilities import Capabilities
+
+        path = self.root / "video.mp4"
+        with path.open("wb") as output:
+            output.truncate(video.GROUP_FILE_SOFT_LIMIT + 1)
+        bot = SimpleNamespace(platform="qq", capabilities=Capabilities(), send=AsyncMock())
+        context = HandlerContext(bot, self.event, MatchResult(""))
+        with (
+            patch.object(video.state, "STATE_PATH", self.root / "groups.json"),
+            patch(
+                "fxbot.plugins.video_parser.sender.cfg_general",
+                return_value={"send_cover": False, "use_base64": False},
+            ),
+        ):
+            await send_video_result(context, VideoResult("bilibili", "测试"), path)
+        summary = bot.send.await_args_list[0].args[1]
+        self.assertIn("禁止上传群文件", summary.segments[0].data["content"])
+        self.assertIn("30MB", summary.segments[0].data["content"])
+        buttons = summary.segments[1].data["content"]["rows"][0]["buttons"]
+        self.assertEqual([button["render_data"]["label"] for button in buttons], ["关闭解析", "禁止上传群文件"])
+
+    async def test_video_button_reenables_upload(self):
+        from fxbot.core.router import _Finished
+        from fxbot.core.capabilities import Capabilities
+
+        plugin = video.VideoParser(self.app, self.auth)
+        roles = SimpleNamespace(member_role=AsyncMock(return_value="owner"))
+        bot = SimpleNamespace(
+            platform="qq",
+            bot_id="100",
+            capabilities=Capabilities().provide(Capability.GROUP_ROLE, roles),
+            send=AsyncMock(),
+        )
+        group = SessionTarget("qq", "100", "group", "GROUP")
+        with patch.object(video.state, "STATE_PATH", self.root / "groups.json"):
+            video.state.set_upload_enabled(group, False)
+            context = HandlerContext(bot, self._qq_interaction("video_parser:upload"), MatchResult(""))
+            with self.assertRaises(_Finished):
+                await plugin.interaction(context)
+            self.assertTrue(video.state.is_upload_enabled(group))
+        self.assertIn("已恢复", bot.send.await_args.args[1].plain_text())
+
+    async def test_video_upload_disabled_still_sends_small_video(self):
+        plugin = video.VideoParser(self.app, self.auth)
+        path = self.root / "small.mp4"
+        path.write_bytes(b"fake-video")
+        with (
+            patch.object(video.state, "STATE_PATH", self.root / "groups.json"),
+            patch.object(video, "create_download_dir", return_value=self.root / "download"),
+            patch.object(
+                video, "parse_url", return_value=VideoResult("bilibili", "测试", video_url="https://example.com/fake")
+            ),
+            patch.object(video, "cleanup_download_dir"),
+            patch.object(video, "download_video", new_callable=AsyncMock, return_value=path) as download,
+        ):
+            video.state.set_upload_enabled(self.event.target, False)
+            await plugin.parse(self.context("https://b23.tv/test"))
+        download.assert_awaited_once()
+        self.assertTrue(any("video" in str(params) for _, params in self.calls))
+        self.assertTrue(any("bilibili | 测试" in str(params) for _, params in self.calls))
+
+    async def test_video_upload_disabled_skips_video_above_soft_limit(self):
+        plugin = video.VideoParser(self.app, self.auth)
+        path = self.root / "large.mp4"
+        with path.open("wb") as output:
+            output.truncate(video.GROUP_FILE_SOFT_LIMIT + 1)
+        with (
+            patch.object(video.state, "STATE_PATH", self.root / "groups.json"),
+            patch.object(video, "create_download_dir", return_value=self.root / "download"),
+            patch.object(
+                video, "parse_url", return_value=VideoResult("bilibili", "测试", video_url="https://example.com/fake")
+            ),
+            patch.object(video, "cleanup_download_dir"),
+            patch.object(video, "download_video", new_callable=AsyncMock, return_value=path) as download,
+        ):
+            video.state.set_upload_enabled(self.event.target, False)
+            await plugin.parse(self.context("https://b23.tv/test"))
+        download.assert_awaited_once()
+        self.assertFalse(any("video" in str(params) for _, params in self.calls))
+        self.assertTrue(any("bilibili | 测试" in str(params) for _, params in self.calls))
 
     async def test_video_sender_reports_quota_failure_with_source_link(self):
         from fxbot.core.capabilities import Capabilities
@@ -1175,16 +1370,20 @@ class NativeValidationTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "groups.json"
-            write_json(path, {"disabled_groups": ["300"]})
+            write_json(path, {"groups": {"300": {"parse_enabled": False, "upload_enabled": True}}})
             before = path.read_bytes()
             with patch.object(state, "STATE_PATH", path):
-                self.assertEqual(state.load_state(), {"disabled_groups": ["300"]})
+                self.assertEqual(state.load_state(), {"300": {"parse_enabled": False, "upload_enabled": True}})
                 self.assertEqual(path.read_bytes(), before)
                 target = SessionTarget("onebot11", "100", "group", "300")
                 self.assertFalse(state.is_group_enabled(target))
+                self.assertTrue(state.is_upload_enabled(target))
                 state.set_group_enabled(target, True)
                 self.assertTrue(state.is_group_enabled(target))
-                self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"disabled_groups": []})
+                self.assertEqual(
+                    json.loads(path.read_text(encoding="utf-8")),
+                    {"groups": {"300": {"parse_enabled": True, "upload_enabled": True}}},
+                )
 
     def test_video_url_host_not_substring(self):
         for url in (
