@@ -174,6 +174,50 @@ def _media_value(source: Any, kind: str, size: dict[str, int] | None = None) -> 
     return entry
 
 
+_FILE_EXTENSIONS = {
+    "image": {".png", ".jpg", ".jpeg", ".gif", ".webp"},
+    "video": {".mp4", ".webm", ".mov", ".mkv"},
+    "voice": {".ogg", ".mp3", ".wav", ".m4a", ".amr", ".silk"},
+}
+
+
+def _file_name(data: dict[str, Any]) -> str:
+    """取文件段的展示名；没有 name 时退回 file 字段的文件名部分。"""
+    name = data.get("name")
+    if isinstance(name, str) and name.strip():
+        return name.strip()
+    source = data.get("file")
+    if isinstance(source, str) and source.strip():
+        return source.strip().replace("\\", "/").rsplit("/", 1)[-1]
+    return ""
+
+
+def _file_kind(name: str) -> str:
+    """按扩展名判定文件段应展示成图片、视频、语音还是文件卡片。"""
+    suffix = Path(name).suffix.lower()
+    for kind, extensions in _FILE_EXTENSIONS.items():
+        if suffix in extensions:
+            return kind
+    return "file"
+
+
+def _file_media(segment: Any) -> tuple[str, dict[str, Any]]:
+    """把 file/onlinefile 消息段转成媒体引用；图片类同时可显示缩略图。"""
+    name = _file_name(segment.data)
+    kind = _file_kind(name)
+    source = segment.data.get("url") or segment.data.get("file")
+    value = _media_value(source, kind)
+    entry = value if value is not None else {"type": "file", "src": ""}
+    if entry["type"] == "file":
+        entry["name"] = name
+        size = segment.data.get("file_size")
+        if isinstance(size, str) and size.isdecimal():
+            size = int(size)
+        if type(size) is int and size >= 0:
+            entry["size"] = size
+    return kind, entry
+
+
 def _format_segments(segments: list[Any]) -> tuple[str, list[dict[str, str]], dict[str, str] | None, bool]:
     """把消息段格式化成可显示文本，并提取提及、引用和合并转发标记。"""
     parts: list[str] = []
@@ -533,6 +577,9 @@ class BotOpsStore:
             return "[合并转发]"
         for value in item.get("media") or ():
             kind = str(value.get("type") or "image") if isinstance(value, dict) else "image"
+            if kind == "file":
+                name = str(value.get("name") or "") if isinstance(value, dict) else ""
+                return f"[文件] {name}".strip()
             if kind == "video":
                 return "[视频]"
             if kind == "voice":
@@ -623,6 +670,13 @@ class BotOpsStore:
                 source = segment.data.get("url") or segment.data.get("file")
                 value = _media_value(source, media_kind)
                 media.append(value if value is not None else {"type": media_kind, "src": ""})
+                continue
+            # 群文件/文件消息：QQ 官方是 file，OneBot 是 onebot11:file 或 onlinefile。
+            if segment.type == "file" or segment.type.rsplit(":", 1)[-1] in {"file", "onlinefile"}:
+                media_kind, entry = _file_media(segment)
+                if media_kind == "image":
+                    images += 1
+                media.append(entry)
         chat_record = str(event.metadata.get("qq_message_type") or "") == "102"
         forward_id = next(
             (

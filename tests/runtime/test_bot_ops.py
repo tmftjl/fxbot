@@ -92,6 +92,37 @@ class BotOpsStoreTests(unittest.TestCase):
             ],
         )
 
+    def test_file_segments_are_recorded(self) -> None:
+        event = group_event("m9f", text="")
+        event.message.segments = [
+            MessageSegment(
+                "onebot11:file",
+                {
+                    "file": "52284ac756e43b86bb904adab532e96c.jpg",
+                    "file_size": "67655",
+                    "url": "https://example.com/52284ac756e43b86bb904adab532e96c.jpg",
+                },
+            ),
+            MessageSegment(
+                "file",
+                {
+                    "file": "https://example.com/doc.zip",
+                    "url": "https://example.com/doc.zip",
+                    "name": "资料.zip",
+                },
+            ),
+        ]
+        self.store._record(event)
+        item = self.store.messages("onebot11", "100", "300")[0]
+        self.assertEqual(item["images"], 1)
+        self.assertEqual(
+            item["media"],
+            [
+                {"type": "image", "src": "https://example.com/52284ac756e43b86bb904adab532e96c.jpg"},
+                {"type": "file", "src": "https://example.com/doc.zip", "name": "资料.zip"},
+            ],
+        )
+
     def test_outbound_send_is_recorded(self) -> None:
         from fxbot.runtime.bot_ops import Outbound
 

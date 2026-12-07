@@ -43,8 +43,10 @@ export interface BotOpsMember {
 }
 
 export interface BotOpsMedia {
-  type: 'image' | 'video' | 'voice'
+  type: 'image' | 'video' | 'voice' | 'file'
   src: string
+  name?: string
+  size?: number
   thumb?: string
   width?: number
   height?: number

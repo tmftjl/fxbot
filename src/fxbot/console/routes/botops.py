@@ -285,25 +285,37 @@ def _decode_files(
 def _media_entry(value: Any, token: str) -> dict[str, Any] | None:
     """统一成 {type, src}；兼容旧数据里的纯图片 URL。"""
     if isinstance(value, str):
-        kind, src = "image", value
+        kind, src, data = "image", value, {}
     elif isinstance(value, dict):
         kind = str(value.get("type") or "image")
         src = str(value.get("src") or "")
+        data = value
     else:
         return None
-    if kind not in {"image", "video", "voice"}:
+    if kind not in {"image", "video", "voice", "file"}:
         kind = "image"
+    entry = {"type": kind, "src": ""}
+    if kind == "file":
+        name = str(data.get("name") or "")
+        if name:
+            entry["name"] = name
+        size = data.get("size")
+        if type(size) is int and 0 <= size:
+            entry["size"] = size
     if not src:
-        return {"type": kind, "src": ""}
+        return entry
     if src.startswith("local:"):
         src = f"/fxbot/botops/media/{src[len('local:'):]}?token={token}"
     elif src.startswith(("http://", "https://")):
         src = f"/fxbot/botops/proxy?src={quote(src, safe='')}&token={token}"
-    else:
+    elif kind != "file":
         return None
-    entry = {"type": kind, "src": src}
-    if isinstance(value, dict):
-        entry.update(dimensions(value))
+    else:
+        return entry
+    entry["src"] = src
+    if kind == "file":
+        return entry
+    entry.update(dimensions(data))
     if kind == "image":
         entry["thumb"] = f"{src}&thumb=1"
     return entry

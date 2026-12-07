@@ -115,7 +115,7 @@ const CAP_ENTRIES = [
   { key: 'recall', label: '撤回' },
 ] as const
 const ROLE_LABELS: Record<string, string> = { owner: '群主', admin: '管理员', member: '成员' }
-const MEDIA_LABELS: Record<MediaKind, string> = { image: '图片', video: '视频', voice: '语音' }
+const MEDIA_LABELS: Record<MediaKind | 'file', string> = { image: '图片', video: '视频', voice: '语音', file: '文件' }
 const MUTE_OPTIONS = [
   { label: '解除', value: 0 },
   { label: '10 分钟', value: 600 },

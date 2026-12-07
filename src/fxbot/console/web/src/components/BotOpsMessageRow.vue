@@ -41,9 +41,11 @@ const quotePreview = computed(() => {
   const source = props.quoted
   if (!source) return props.message.reply?.text || '引用了一条消息'
   if (source.text) return source.text.replace(/\s+/g, ' ').slice(0, 60)
-  return source.forward ? '[合并转发]' : '[媒体消息]'
+  if (source.forward) return '[合并转发]'
+  const first = source.media?.[0]
+  return first?.type === 'file' ? `[文件] ${first.name || ''}`.trim() : '[媒体消息]'
 })
-const labels = { image: '图片', video: '视频', voice: '语音' }
+const labels = { image: '图片', video: '视频', voice: '语音', file: '文件' }
 async function imageError(index: number) {
   emit('beforeLayout')
   if (props.message.media[index]?.thumb && !original.value.has(index)) original.value = new Set([...original.value, index])
@@ -52,6 +54,14 @@ async function imageError(index: number) {
   emit('afterLayout')
 }
 function openImage(src: string) { window.open(src, '_blank', 'noopener') }
+
+function sizeText(size?: number) {
+  if (!size || size < 0) return ''
+  if (size < 1024) return `${size} B`
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`
+  if (size < 1024 * 1024 * 1024) return `${(size / 1024 / 1024).toFixed(1)} MB`
+  return `${(size / 1024 / 1024 / 1024).toFixed(1)} GB`
+}
 
 function sizeOf(item: BotOpsMedia) {
   return validImageSize(item.width, item.height) || measured.value[item.src] || cachedImageSize(item.src)
@@ -106,6 +116,11 @@ async function imageLoaded(item: BotOpsMedia, event: Event) {
         </div>
         <video v-else-if="item.type === 'video' && item.src" :src="item.src" controls preload="none" />
         <audio v-else-if="item.type === 'voice' && item.src" :src="item.src" controls preload="none" />
+        <a v-else-if="item.type === 'file'" :href="item.src || undefined" :download="item.name || undefined"
+          class="bubble file-card" :class="{ disabled: !item.src }" @click="!item.src && $event.preventDefault()">
+          <span class="file-name">{{ item.name || '文件' }}</span>
+          <span class="file-size">{{ item.src ? sizeText(item.size) || '点击下载' : '暂不可用' }}</span>
+        </a>
         <div v-else class="bubble expired">[{{ labels[item.type] }}已过期或暂不可用]</div>
       </template>
       <div v-if="message.media_expired" class="bubble expired">[媒体已过期]</div>
@@ -137,5 +152,10 @@ async function imageLoaded(item: BotOpsMedia, event: Event) {
 .out .image-slot img { object-position: right top; }
 video { width: min(280px, 48vw); height: 210px; margin-top: 6px; border-radius: 8px; background: black; }
 audio { width: min(260px, 48vw); height: 54px; margin-top: 6px; }
+.file-card { display: flex; flex-direction: column; gap: 2px; min-width: 120px; max-width: 100%; margin-top: 6px; text-decoration: none; color: inherit; }
+.file-card.disabled { opacity: .6; cursor: default; }
+.file-name { overflow-wrap: anywhere; }
+.file-size { color: var(--color-text-tertiary); font-size: 11px; }
+.out .file-card .file-size { color: rgba(255, 255, 255, .75); }
 .expired { color: var(--color-text-tertiary); font-size: 12px; }
 </style>
