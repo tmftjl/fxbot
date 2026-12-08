@@ -292,7 +292,7 @@ class HistoryStoreTests(unittest.TestCase):
                     "message_scene": {"ext": ["msg_idx=MSG_SELF"]},
                     "msg_idx": "MSG_SELF",
                 },
-                "qq_reply": {"msg_idx": "MSG_QUOTED"},
+                "qq_reply": {"msg_idx": "MSG_QUOTED", "content": "被引用原文", "author": {"username": "作者"}},
             },
         )
         self.store._record(event)
@@ -300,6 +300,7 @@ class HistoryStoreTests(unittest.TestCase):
         self.assertEqual(item["msg_idx"], "MSG_SELF")
         self.assertEqual(item["reply"]["index"], "MSG_QUOTED")
         self.assertEqual(item["reply"]["message_id"], "REFIDX_QUOTED")
+        self.assertEqual(item["reply"]["text"], "被引用原文")
         self.assertEqual(item["reply"]["user_name"], "作者")
 
     def test_prune_media_cache_keeps_only_referenced_files(self) -> None:

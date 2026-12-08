@@ -124,7 +124,7 @@ async function imageLoaded(item: BotOpsMedia, event: Event) {
         <div v-else class="bubble expired">[{{ labels[item.type] }}已过期或暂不可用]</div>
       </template>
       <div v-if="message.media_expired" class="bubble expired">[媒体已过期]</div>
-      <div v-else-if="!message.text && !message.media.length && !message.forward" class="bubble">{{ message.images ? '[图片]' : '[消息]' }}</div>
+      <div v-else-if="!message.text && !message.media.length && !message.forward && !message.reply" class="bubble">{{ message.images ? '[图片]' : '[消息]' }}</div>
     </div>
   </div>
 </template>

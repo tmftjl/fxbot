@@ -655,6 +655,16 @@ class HistoryStore:
             reply.setdefault("message_id", event.reply.message_id if event.reply is not None else "")
             if quoted.get("msg_idx") is not None:
                 reply["index"] = str(quoted["msg_idx"])
+            if not reply.get("text"):
+                content = quoted.get("content")
+                if isinstance(content, str) and content.strip():
+                    reply["text"] = content.strip()[:200]
+            if not reply.get("user_name"):
+                author = quoted.get("author")
+                if isinstance(author, dict):
+                    name = author.get("username")
+                    if isinstance(name, str) and name:
+                        reply["user_name"] = name
         reply = self._reply_from_cache(
             (event.platform, event.bot_id, kind, target_id), reply
         )

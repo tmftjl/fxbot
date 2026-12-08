@@ -160,6 +160,15 @@ class BotOpsRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(item["mentions"], [{"user_id": "42", "name": "小明"}])
         self.assertEqual(item["reply"], {"message_id": "m0"})
 
+    async def test_changes_reads_core_history(self) -> None:
+        bot = FakeBot()
+        self.history.record_outbound("onebot11", "100", "300", message_id="c1", text="hi")
+        data = await botops.message_changes(
+            request_for(bot, self.store, self.history), "onebot11", "100", "300", cursor=0,
+        )
+        self.assertEqual([item["message_id"] for item in data["items"]], ["c1"])
+        self.assertEqual(data["cursor"], data["items"][0]["revision"])
+
     async def test_pin_route_persists_and_returns_state(self) -> None:
         bot = FakeBot()
         result = await botops.set_pinned(

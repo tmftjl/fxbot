@@ -298,9 +298,11 @@ def _media_entry(value: Any, token: str) -> dict[str, Any] | None:
     entry.update(dimensions(data))
     if kind == "image":
         local_thumb = str(data.get("thumb") or "")
-        if local_thumb.startswith("local:"):
-            entry["thumb"] = f"/fxbot/botops/media/{local_thumb[len('local:'):]}?token={token}"
+        thumb_name = local_thumb[len("local:"):] if local_thumb.startswith("local:") else ""
+        if thumb_name and (cache_dir("botops") / "thumbs" / thumb_name).is_file():
+            entry["thumb"] = f"/fxbot/botops/media/{thumb_name}?token={token}"
         else:
+            # 预生成还没完成时回退到按需代理，避免前端把图片当成加载失败隐藏。
             entry["thumb"] = f"{src}&thumb=1"
     return entry
 
@@ -750,7 +752,7 @@ async def message_changes(request: Request, platform: str, bot_id: str, target_i
                           kind: str = "group", cursor: int = 0) -> dict[str, Any]:
     if kind not in {"group", "private"} or not target_id or cursor < 0:
         raise HTTPException(status_code=400, detail="同步参数无效")
-    store = runtime_for(request).bot_ops
+    store = runtime_for(request).history
     items = await asyncio.to_thread(store.changes, (platform, bot_id, kind, target_id), cursor, 101)
     bot = next((bot for bot in runtime_for(request).application.bots
                 if (bot.platform, bot.bot_id) == (platform, bot_id)), None)

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass
 
 from fxbot.utils.paths import data_dir, plugins_dir
@@ -95,7 +95,8 @@ def create_runtime(settings: Settings) -> Runtime:
         await init_database()
         # 旧版操作台历史库不再读取；按迁移约定直接丢弃。
         for suffix in ("", "-wal", "-shm"):
-            (data_dir("db") / f"bot_ops_history.db{suffix}").unlink(missing_ok=True)
+            with suppress(OSError):
+                (data_dir("db") / f"bot_ops_history.db{suffix}").unlink(missing_ok=True)
         maintenance.configure()
         resources.callback(config.subscribe(maintenance.configure))
         application.spawn(scheduler.run(), name="scheduler")
