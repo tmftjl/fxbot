@@ -87,6 +87,25 @@ class QQNoticeTests(unittest.IsolatedAsyncioTestCase):
         event = parse_event(notice("INTERACTION_CREATE", application_id="other"), bot_id=APP_ID)
         self.assertEqual(event.metadata["qq_data"]["application_id"], "other")
 
+    async def test_group_add_and_del_notices_maintain_adapter_directory(self):
+        app = Application()
+        await app.start()
+        self.addAsyncCleanup(app.stop)
+        api = SimpleNamespace(
+            request=AsyncMock(return_value={"group_name": "适配器群", "group_member_num": 3})
+        )
+        bot = QQClient(APP_ID, api)
+        events = QQEventStream(app, bot, bot_user_id="")
+        events.start(events.close)
+        self.addAsyncCleanup(events.close)
+        group_id = "GROUP-DIRECTORY-TEST"
+        events.receive(notice("GROUP_ADD_ROBOT", group_openid=group_id))
+        await _drain(events)
+        self.assertEqual(bot.groups.get(group_id)["group_id"], group_id)
+        events.receive(notice("GROUP_DEL_ROBOT", event_id="event-2", group_openid=group_id))
+        await _drain(events)
+        self.assertIsNone(bot.groups.get(group_id))
+
     async def test_notices_are_dispatched_without_extra_deduplication(self):
         app = Application()
         await app.start()

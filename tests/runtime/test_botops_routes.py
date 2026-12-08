@@ -66,6 +66,11 @@ class FakeQQBot(FakeBot):
         raise AssertionError("QQ 官方没有群列表接口")
 
 
+class FakeQQGroupsBot(FakeQQBot):
+    async def get_groups(self):
+        return [{"group_id": "G1", "group_name": "适配器群名"}]
+
+
 def request_for(bot: FakeBot, store: BotOpsStore) -> SimpleNamespace:
     services = SimpleNamespace(
         application=SimpleNamespace(bots=(bot,)),
@@ -161,6 +166,19 @@ class BotOpsRouteTests(unittest.IsolatedAsyncioTestCase):
         groups = self.store.groups("onebot11", "100")
         self.assertEqual(groups[0]["group_id"], "300")
         self.assertTrue(groups[0]["pinned"])
+
+    async def test_qq_group_list_reads_adapter_without_writing(self) -> None:
+        bot = FakeQQGroupsBot()
+        self.store.touch_group("qq", "102445077", "G1")
+        self.store.set_pinned("qq", "102445077", "group", "G1", True)
+        self.store.touch_group("qq", "102445077", "G2")
+        result = await botops.list_groups(request_for(bot, self.store), "qq", "102445077")
+        self.assertEqual([item["group_id"] for item in result["groups"]], ["G1"])
+        self.assertEqual(result["groups"][0]["name"], "适配器群名")
+        self.assertTrue(result["groups"][0]["pinned"])
+        recorded = {item["group_id"]: item for item in self.store.groups("qq", "102445077")}
+        self.assertEqual(set(recorded), {"G1", "G2"})
+        self.assertEqual(recorded["G1"]["name"], "")
 
     async def test_group_list_merges_live_list(self) -> None:
         bot = FakeBot()

@@ -291,6 +291,7 @@ class BotOpsStore:
         self._subscribers: dict[tuple[str, str, str, str], set[asyncio.Queue]] = {}
         self._activity_subscribers: set[asyncio.Queue] = set()
         self._target_writes: dict[tuple[str, str, str, str], float] = {}
+        self._target_ensures: dict[tuple[str, str, str, str], float] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
         # 用时间戳做起点，进程重启后新消息 ID 仍大于旧 ID。
         self._sequence = int(time.time() * 1000)
@@ -538,6 +539,24 @@ class BotOpsStore:
             self._target_writes[key] = now
         self.touch_target(platform, bot_id, kind, target_id, name=name)
 
+    def _ensure_if_due(
+        self,
+        platform: str,
+        bot_id: str,
+        kind: str,
+        target_id: str,
+        name: str = "",
+    ) -> None:
+        """非消息事件只登记目标，不刷新排序时间；同样按分钟节流。"""
+        key = (platform, bot_id, kind, target_id)
+        now = time.monotonic()
+        with self._lock:
+            last = self._target_ensures.get(key)
+            if last is not None and now - last < TARGET_WRITE_INTERVAL:
+                return
+            self._target_ensures[key] = now
+        self.ensure_target(platform, bot_id, kind, target_id, name=name)
+
     def _record_send_sync(self, item: Outbound) -> None:
         media: list[Any] = []
         for index, (kind, source) in enumerate(item.sources):
@@ -638,6 +657,8 @@ class BotOpsStore:
         if not kind:
             return
         target_id = event.target.target_id
+        if not target_id:
+            return
         name = event.user_name if kind == "private" else ""
         created = int(event.occurred_at.timestamp())
         if event.is_message:
@@ -687,7 +708,11 @@ class BotOpsStore:
             "",
         )
         direction = "out" if str(event.user_id) == str(event.bot_id) else "in"
-        self._touch_if_due(event.platform, event.bot_id, kind, target_id, name=name)
+        # 只有消息能改变会话排序；按钮点击、审核、群通知只登记目标。
+        if event.is_message:
+            self._touch_if_due(event.platform, event.bot_id, kind, target_id, name=name)
+        else:
+            self._ensure_if_due(event.platform, event.bot_id, kind, target_id, name=name)
         if event.is_message and event.message_id:
             self._append(
                 event.platform,
@@ -976,6 +1001,23 @@ class BotOpsStore:
     def touch_group(self, platform: str, bot_id: str, group_id: str) -> None:
         self.touch_target(platform, bot_id, "group", group_id)
 
+    def ensure_target(self, platform: str, bot_id: str, kind: str, target_id: str, name: str = "") -> None:
+        """登记非消息事件涉及的目标；已存在时只补名字，不改 last_seen。"""
+        self._initialize_storage()
+        with self.database.write() as connection:
+            connection.execute(
+                """
+                INSERT INTO botops_targets(platform,bot_id,kind,target_id,name,last_seen)
+                VALUES (?,?,?,?,?,0)
+                ON CONFLICT(platform,bot_id,kind,target_id)
+                DO UPDATE SET name = CASE
+                    WHEN excluded.name != '' THEN excluded.name
+                    ELSE botops_targets.name
+                END
+                """,
+                (platform, bot_id, kind, target_id, name),
+            )
+
     def remove_target(self, platform: str, bot_id: str, kind: str, target_id: str) -> None:
         self._initialize_storage()
         with self.database.write() as connection:
@@ -987,6 +1029,7 @@ class BotOpsStore:
         with self._lock:
             self._messages.pop(key, None)
             self._target_writes.pop(key, None)
+            self._target_ensures.pop(key, None)
         self.history.remove(key)
 
     def remove_group(self, platform: str, bot_id: str, group_id: str) -> None:

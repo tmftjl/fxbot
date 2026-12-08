@@ -388,10 +388,39 @@ async def list_bots(request: Request, refresh: bool = False) -> dict[str, list[d
 async def list_groups(
     request: Request, platform: str, bot_id: str, refresh: bool = False,
 ) -> dict[str, list[dict[str, Any]]]:
-    """合并记录过的群与平台实时群列表。"""
+    """合并记录过的群与平台实时群列表；QQ 官方以适配器群目录为准。"""
     bot = _find_bot(request, platform, bot_id)
     store = runtime_for(request).bot_ops
     recorded = await asyncio.to_thread(store.groups, platform, bot_id)
+    if platform == "qq" and callable(getattr(bot, "get_groups", None)):
+        # 群列表由 QQ 适配器维护；控制台只读，不向 bot_ops 增删或改名。
+        try:
+            live = await asyncio.wait_for(bot.get_groups(), timeout=5)
+        except Exception:
+            logger.opt(exception=True).warning("[BotOps] 读取 QQ 群目录失败: {}", bot_id)
+            return {"groups": recorded}
+        metadata = {item["group_id"]: item for item in recorded}
+        groups = []
+        for item in live:
+            group_id = str(item.get("group_id") or "")
+            if not group_id:
+                continue
+            meta = metadata.get(group_id, {})
+            groups.append(
+                {
+                    "group_id": group_id,
+                    "name": str(item.get("group_name") or meta.get("name") or ""),
+                    "last_seen": int(meta.get("last_seen") or 0),
+                    "pinned": bool(meta.get("pinned")),
+                }
+            )
+        return {
+            "groups": sorted(
+                groups,
+                key=lambda item: (item["pinned"], item["last_seen"], item["group_id"]),
+                reverse=True,
+            )
+        }
     if not refresh:
         return {"groups": recorded}
     groups = {item["group_id"]: dict(item) for item in recorded}
@@ -414,19 +443,6 @@ async def list_groups(
                 groups[group_id]["name"] = name or groups[group_id].get("name", "")
             else:
                 groups[group_id] = {"group_id": group_id, "name": name, "last_seen": 0, "pinned": False}
-    elif callable(getattr(bot, "target_name", None)):
-        # QQ 官方没有群列表接口：并发给记录过的群补群名，最多补 20 个。
-        async def fill_name(item: dict[str, Any]) -> None:
-            target = SessionTarget(platform, bot_id, "group", item["group_id"])
-            try:
-                name = await asyncio.wait_for(bot.target_name(target), timeout=3)
-            except Exception:
-                return
-            if isinstance(name, str) and name:
-                item["name"] = name
-                await asyncio.to_thread(store.set_group_name, platform, bot_id, item["group_id"], name)
-
-        await asyncio.gather(*(fill_name(item) for item in list(groups.values())[:10] if not item.get("name")))
 
     return {
         "groups": sorted(

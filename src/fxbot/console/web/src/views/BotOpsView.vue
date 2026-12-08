@@ -4,7 +4,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef } from 'vue
 import BotOpsMessageRow from '@/components/BotOpsMessageRow.vue'
 import { useChatScroll } from '@/composables/useChatScroll'
 import { botOpsSelection, botOpsSessions, rememberSession, targetLists, type Attachment } from '@/composables/botOpsSessions'
-import { Microphone, Picture, Top, User, VideoCamera } from '@element-plus/icons-vue'
+import { Microphone, Picture, Refresh, Top, User, VideoCamera } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox, type UploadFile } from 'element-plus'
 import {
   botOpsApi,
@@ -537,6 +537,13 @@ async function loadTargets() {
   } finally {
     if (version === targetVersion) targetsLoading.value = false
   }
+}
+
+async function refreshTargets() {
+  const version = targetVersion
+  await loadTargets()
+  if (disposed || targetVersion !== version + 1) return
+  ElMessage.success(`已刷新，共 ${targets.value.length} 个${isGroup.value ? '群' : '私聊'}`)
 }
 
 async function loadMessages(silent = false) {
@@ -1197,8 +1204,8 @@ onUnmounted(() => {
 
           <div class="card-header target-header">
             <span>{{ isGroup ? '群' : '私聊' }}</span>
-            <el-button link type="primary" size="small" :loading="targetsLoading" @click="loadTargets">
-              刷新
+            <el-button size="small" :icon="Refresh" :loading="targetsLoading" @click="refreshTargets">
+              刷新列表
             </el-button>
           </div>
           <el-input

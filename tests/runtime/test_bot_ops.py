@@ -252,6 +252,23 @@ class BotOpsStoreTests(unittest.TestCase):
         reopened.set_pinned("onebot11", "100", "group", "300", False)
         self.assertFalse(reopened.groups("onebot11", "100")[0]["pinned"])
 
+    def test_notice_does_not_bump_target_order(self) -> None:
+        self.store._record(group_event("m30", text="消息", group_id="300"))
+        last_seen = self.store.groups("onebot11", "100")[0]["last_seen"]
+        notice = replace(group_event("m31", text="", group_id="300"), event_type="notice", message_id=None)
+        self.store._record(notice)
+        groups = self.store.groups("onebot11", "100")
+        self.assertEqual([item["group_id"] for item in groups], ["300"])
+        self.assertEqual(groups[0]["last_seen"], last_seen)
+
+    def test_notice_registers_target_after_message_targets(self) -> None:
+        self.store._record(group_event("m32", text="消息", group_id="300"))
+        notice = replace(group_event("m33", text="", group_id="400"), event_type="notice", message_id=None)
+        self.store._record(notice)
+        groups = self.store.groups("onebot11", "100")
+        self.assertEqual([item["group_id"] for item in groups], ["300", "400"])
+        self.assertEqual(groups[1]["last_seen"], 0)
+
     def test_qq_reply_index_and_message_index_are_recorded(self) -> None:
         event = replace(
             group_event("m12", text="回复"),

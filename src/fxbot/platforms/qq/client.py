@@ -26,6 +26,7 @@ from ...core import (
     MessageSegment,
     UnsupportedCapability,
 )
+from .groups import QQGroupDirectory
 from .models import Message as GuildMessage
 from .recent import recent_reply, remember_sent, cached_message as cached_item_message
 from .actions import QQ_API, QQActions
@@ -72,6 +73,7 @@ class QQClient:
         self.bot_id = app_id
         self.api = api
         self.actions = QQActions(self._request, self._put_upload)
+        self.groups = QQGroupDirectory(app_id)
         self.message_transform = lambda target, message: message
         self.capabilities = (
             Capabilities()
@@ -462,6 +464,15 @@ class QQClient:
         if target.kind != "group":
             raise UnsupportedCapability("QQ 只提供群名称查询")
         return (await self.actions.get_group_info(group_id=target.target_id))["group_name"]
+
+    async def get_groups(self) -> list[dict]:
+        """返回适配器群目录；控制台只读取，不再自行增删群列表。"""
+        rows = await asyncio.to_thread(self.groups.rows)
+        return [
+            {"group_id": row["group_id"], "group_name": row["name"]}
+            for row in rows
+            if row["group_id"]
+        ]
 
     async def ban(self, group_id: str, user_id: str, duration: int):
         if type(duration) is not int or not 0 <= duration <= 2592000:
