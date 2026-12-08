@@ -79,6 +79,8 @@ let messageFrame = 0
 const activityByList = new Map<string, Map<string, BotOpsActivity>>()
 const pendingActivity = new Map<string, BotOpsActivity>()
 let activityFrame = 0
+const unknownGroupActivity = new Map<string, number>()
+let targetReloadTimer: ReturnType<typeof setTimeout> | null = null
 
 const draft = ref('')
 const attachments = ref<Attachment[]>([])
@@ -231,9 +233,15 @@ function clearPending() {
 function withActivity(listKey: string, items: Target[]): Target[] {
   const activity = activityByList.get(listKey)
   if (!activity) return items
+  // QQ 群成员关系由适配器目录维护；未知群先重拉列表，是否显示交给适配器判断。
+  const authoritative = listKey.startsWith('qq:') && listKey.endsWith(':group')
   const byId = new Map(items.map(item => [item.id, item]))
   for (const item of activity.values()) {
     const old = byId.get(item.target_id)
+    if (!old && authoritative) {
+      scheduleUnknownGroupReload(listKey, item)
+      continue
+    }
     if (old?.activityId && old.activityId > item.activity_id) continue
     byId.set(item.target_id, {
       id: item.target_id, name: old?.name || item.name, pinned: old?.pinned ?? false,
@@ -241,6 +249,18 @@ function withActivity(listKey: string, items: Target[]): Target[] {
     })
   }
   return [...byId.values()]
+}
+
+function scheduleUnknownGroupReload(listKey: string, item: BotOpsActivity) {
+  const key = `${listKey}:${item.target_id}`
+  // 同一个会话的同一条消息只触发一次重拉，避免和活动推送互相循环。
+  if ((unknownGroupActivity.get(key) ?? 0) >= item.activity_id) return
+  unknownGroupActivity.set(key, item.activity_id)
+  if (targetReloadTimer) return
+  targetReloadTimer = setTimeout(() => {
+    targetReloadTimer = null
+    if (!disposed) void loadTargets()
+  }, 1500)
 }
 
 function flushActivity() {
@@ -640,6 +660,11 @@ async function selectTarget(target: Target) {
 async function resetConversation() {
   cancelConversation()
   unsubscribeConversation()
+  if (targetReloadTimer) {
+    clearTimeout(targetReloadTimer)
+    targetReloadTimer = null
+  }
+  unknownGroupActivity.clear()
   selectedTargetId.value = ''
   activeConversationKey = ''
   Object.assign(botOpsSelection, { botKey: selectedKey.value, mode: mode.value, targetId: '' })
@@ -1157,6 +1182,11 @@ onUnmounted(() => {
   clearPending()
   cancelAnimationFrame(activityFrame)
   pendingActivity.clear()
+  if (targetReloadTimer) {
+    clearTimeout(targetReloadTimer)
+    targetReloadTimer = null
+  }
+  unknownGroupActivity.clear()
   closeSocket()
 })
 </script>
