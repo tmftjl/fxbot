@@ -495,3 +495,14 @@ NapCat 使用 `reverseOrder=True` 与 `message_seq`，不通过动作失败切�
 通用 BotOffline / ActionFailed 位于 core.errors，平台层不依赖 runtime.actions 的异常定义。
 `uvx --from "mypy>=1.10,<2" mypy` 检查核心接口；这是限定范围的类型检查，
 不表示整个业务仓库已严格类型化，协议 JSON 数据边界仍保留 `Any`。
+
+## 消息历史
+
+`fxbot.core.history.HistoryStore` 是核心消息历史服务，独立于控制台：
+
+- 自行注册事件前置钩子和发送记录器，把入站、出站消息写入 `data/db/history.db`；
+- 所有平台共用一张表，按 `(platform, bot_id, kind, target_id)` 分区；
+- 消息保留 7 天、整库 300MB；入站缩略图 200MB，出站原媒体 300MB；
+- 插件和后台任务通过 `context.app_services.history` 只读调用
+  `page`、`changes`、`activities`、`find_reply`；
+- 写入方法不对外暴露，由核心服务自己调用。

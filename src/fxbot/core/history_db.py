@@ -29,6 +29,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS history_identity
     ON history(platform,bot_id,kind,target_id,message_id) WHERE message_id!='';
 CREATE INDEX IF NOT EXISTS history_age ON history(created_at);
 CREATE INDEX IF NOT EXISTS history_changes ON history(platform,bot_id,kind,target_id,revision);
+CREATE INDEX IF NOT EXISTS history_msg_idx
+    ON history(platform,bot_id,kind,target_id, json_extract(payload,'$.msg_idx'));
 CREATE TABLE IF NOT EXISTS history_activity (
     platform TEXT NOT NULL, bot_id TEXT NOT NULL, kind TEXT NOT NULL, target_id TEXT NOT NULL,
     activity_id INTEGER NOT NULL, last_seen INTEGER NOT NULL, name TEXT NOT NULL,
@@ -53,7 +55,7 @@ class _PendingPage:
     valid: bool = True
 
 
-class BotOpsHistory:
+class HistoryDatabase:
     def __init__(self, path: Path) -> None:
         self.database = SQLiteDatabase(path)
         self.database.initialize(SCHEMA, incremental_vacuum=True)
@@ -185,6 +187,13 @@ class BotOpsHistory:
     def close(self) -> None:
         self._invalidate()
 
+    def drop_platform(self, platform: str) -> None:
+        """丢弃某个平台的旧历史，供适配器接管时清理默认库。"""
+        with self.database.write() as connection:
+            connection.execute("DELETE FROM history WHERE platform=?", (platform,))
+            connection.execute("DELETE FROM history_activity WHERE platform=?", (platform,))
+        self._invalidate()
+
     def remove(self, key: Key) -> None:
         with self.database.write() as connection:
             connection.execute("DELETE FROM history WHERE platform=? AND bot_id=? AND kind=? AND target_id=?", key)
@@ -279,16 +288,26 @@ class BotOpsHistory:
             ).fetchone()
         return str(json.loads(row[0])["direction"]) if row else ""
 
-    def find_reply(self, key: Key, message_id: str) -> dict[str, Any] | None:
-        if not message_id:
+    def find_reply(self, key: Key, message_id: str = "", index: str = "") -> dict[str, Any] | None:
+        """按消息 ID 优先、QQ 引用索引兜底查找被引用消息。"""
+        conditions = []
+        if message_id:
+            conditions.append(("message_id=?", message_id))
+        if index:
+            conditions.append(("json_extract(payload,'$.msg_idx')=?", index))
+        if not conditions:
             return None
+        cutoff = int(time.time()) - HISTORY_DAYS * 86400
         with self.database.read() as connection:
-            row = connection.execute(
-                "SELECT payload FROM history WHERE platform=? AND bot_id=? AND kind=? AND target_id=? "
-                "AND message_id!='' AND message_id=? AND created_at>=?",
-                (*key, message_id, int(time.time()) - HISTORY_DAYS * 86400),
-            ).fetchone()
-        return json.loads(row[0]) if row else None
+            for condition, value in conditions:
+                row = connection.execute(
+                    "SELECT payload FROM history WHERE platform=? AND bot_id=? AND kind=? AND target_id=? "
+                    f"AND created_at>=? AND {condition} ORDER BY id DESC LIMIT 1",
+                    (*key, cutoff, value),
+                ).fetchone()
+                if row is not None:
+                    return json.loads(row[0])
+        return None
 
     def recall(self, platform: str, bot_id: str, message_id: str, revision: int) -> list[tuple[Key, dict[str, Any]]]:
         changed = []
@@ -355,11 +374,17 @@ class BotOpsHistory:
                 """,
                 (int(time.time()) - HISTORY_DAYS * 86400,),
             ).fetchall()
-        return {
-            value if isinstance(value, str) else str(value.get("src") or "")
-            for row in rows
-            for value in json.loads(row["media"])
-        }
+        sources: set[str] = set()
+        for row in rows:
+            for value in json.loads(row["media"]):
+                if isinstance(value, str):
+                    sources.add(value)
+                elif isinstance(value, dict):
+                    for field in ("src", "thumb"):
+                        reference = value.get(field)
+                        if isinstance(reference, str) and reference:
+                            sources.add(reference)
+        return sources
 
     def prune(self) -> None:
         cutoff = int(time.time()) - HISTORY_DAYS * 86400

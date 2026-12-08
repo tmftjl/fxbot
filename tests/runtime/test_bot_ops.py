@@ -1,4 +1,4 @@
-"""Bot 操作台：群/消息记录、撤回标记与退群清理。"""
+"""核心历史与会话元数据：消息记录、引用、撤回、活动与目标排序。"""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from dataclasses import replace
 
 from fxbot.core import Event, Message, ReplyTarget, SessionTarget, MessageSegment
+from fxbot.core.history import Outbound, HistoryStore
 from fxbot.runtime.bot_ops import BotOpsStore
 
 
@@ -38,15 +39,18 @@ def group_event(
     )
 
 
-class BotOpsStoreTests(unittest.TestCase):
+class HistoryStoreTests(unittest.TestCase):
     def setUp(self) -> None:
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.store = BotOpsStore(Path(directory.name) / "bot_ops.db")
+        self.store = HistoryStore(Path(directory.name) / "history.db")
+        self.targets = BotOpsStore(Path(directory.name) / "bot_ops.db")
 
     def test_records_group_and_message(self) -> None:
-        self.store._record(group_event())
-        groups = self.store.groups("onebot11", "100")
+        event = group_event()
+        self.store._record(event)
+        self.targets._observe(event)
+        groups = self.targets.groups("onebot11", "100")
         self.assertEqual([item["group_id"] for item in groups], ["300"])
         messages = self.store.messages("onebot11", "100", "300")
         self.assertEqual(len(messages), 1)
@@ -54,26 +58,42 @@ class BotOpsStoreTests(unittest.TestCase):
         self.assertEqual(messages[0]["user_name"], "友利奈绪")
         self.assertEqual(messages[0]["recalled"], 0)
 
+    def test_history_page_changes_and_activities(self) -> None:
+        self.store._record(group_event("a1", text="第一条"))
+        self.store._record(group_event("a2", text="第二条"))
+        items, _, _ = self.store.page(("onebot11", "100", "group", "300"), 10)
+        self.assertEqual([item["message_id"] for item in items], ["a2", "a1"])
+        changes = self.store.changes(("onebot11", "100", "group", "300"), 0)
+        self.assertEqual([item["message_id"] for item in changes], ["a1", "a2"])
+        activities = self.store.activities()
+        self.assertEqual(activities[0]["target_id"], "300")
+        self.assertEqual(activities[0]["kind"], "group")
+
     def test_same_message_id_is_not_duplicated(self) -> None:
         self.store._record(group_event())
         self.store._record(group_event())
         self.assertEqual(len(self.store.messages("onebot11", "100", "300")), 1)
 
     def test_group_name_and_recall_marks(self) -> None:
-        self.store._record(group_event())
-        self.store.set_group_name("onebot11", "100", "300", "测试群")
-        self.assertEqual(self.store.groups("onebot11", "100")[0]["name"], "测试群")
+        event = group_event()
+        self.store._record(event)
+        self.targets._observe(event)
+        self.targets.set_group_name("onebot11", "100", "300", "测试群")
+        self.assertEqual(self.targets.groups("onebot11", "100")[0]["name"], "测试群")
         self.store.mark_recalled("onebot11", "100", "m1")
         self.assertEqual(self.store.messages("onebot11", "100", "300")[0]["recalled"], 1)
 
     def test_outbound_message_and_group_cleanup(self) -> None:
-        self.store._record(group_event())
+        event = group_event()
+        self.store._record(event)
+        self.targets._observe(event)
         self.store.record_outbound("onebot11", "100", "300", message_id="out-1", text="控制台消息")
         messages = self.store.messages("onebot11", "100", "300")
         self.assertEqual(len(messages), 2)
         self.assertEqual(messages[0]["user_name"], "控制台")
-        self.store.remove_group("onebot11", "100", "300")
-        self.assertEqual(self.store.groups("onebot11", "100"), [])
+        self.targets.remove_group("onebot11", "100", "300")
+        self.store.remove(("onebot11", "100", "group", "300"))
+        self.assertEqual(self.targets.groups("onebot11", "100"), [])
         self.assertEqual(self.store.messages("onebot11", "100", "300"), [])
 
     def test_video_and_voice_are_recorded(self) -> None:
@@ -115,17 +135,13 @@ class BotOpsStoreTests(unittest.TestCase):
         self.store._record(event)
         item = self.store.messages("onebot11", "100", "300")[0]
         self.assertEqual(item["images"], 1)
-        self.assertEqual(
-            item["media"],
-            [
-                {"type": "image", "src": "https://example.com/52284ac756e43b86bb904adab532e96c.jpg"},
-                {"type": "file", "src": "https://example.com/doc.zip", "name": "资料.zip"},
-            ],
-        )
+        image, file = item["media"]
+        self.assertEqual(image["type"], "image")
+        self.assertEqual(image["src"], "https://example.com/52284ac756e43b86bb904adab532e96c.jpg")
+        self.assertTrue(image["thumb"].startswith("local:"))
+        self.assertEqual(file, {"type": "file", "src": "https://example.com/doc.zip", "name": "资料.zip"})
 
     def test_outbound_send_is_recorded(self) -> None:
-        from fxbot.runtime.bot_ops import Outbound
-
         self.store._record_send_sync(
             Outbound(
                 platform="qq",
@@ -146,7 +162,7 @@ class BotOpsStoreTests(unittest.TestCase):
     def test_outbound_local_video_is_linked_for_playback(self) -> None:
         from unittest.mock import patch
 
-        from fxbot.runtime import bot_ops
+        from fxbot.core import history as history_module
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -154,9 +170,9 @@ class BotOpsStoreTests(unittest.TestCase):
             source.write_bytes(b"\x00\x00\x00\x18ftypmp42")
             media_dir = root / "botops"
             media_dir.mkdir()
-            with patch.object(bot_ops, "cache_dir", return_value=media_dir):
+            with patch.object(history_module, "cache_dir", return_value=media_dir):
                 self.store._record_send_sync(
-                    bot_ops.Outbound(
+                    Outbound(
                         platform="qq",
                         bot_id="102445077",
                         kind="group",
@@ -176,7 +192,7 @@ class BotOpsStoreTests(unittest.TestCase):
     def test_file_uri_media_is_linked_for_playback(self) -> None:
         from unittest.mock import patch
 
-        from fxbot.runtime import bot_ops
+        from fxbot.core import history as history_module
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -184,9 +200,9 @@ class BotOpsStoreTests(unittest.TestCase):
             source.write_bytes(b"\x00\x00\x00\x18ftypmp42")
             media_dir = root / "botops"
             media_dir.mkdir()
-            with patch.object(bot_ops, "cache_dir", return_value=media_dir):
+            with patch.object(history_module, "cache_dir", return_value=media_dir):
                 self.store._record_send_sync(
-                    bot_ops.Outbound(
+                    Outbound(
                         platform="onebot11",
                         bot_id="100",
                         kind="group",
@@ -218,8 +234,6 @@ class BotOpsStoreTests(unittest.TestCase):
         self.assertEqual(item["forward_id"], "fwd-1")
 
     def test_outbound_mention_and_reply_are_recorded(self) -> None:
-        from fxbot.runtime.bot_ops import Outbound
-
         self.store._record_send_sync(
             Outbound(
                 platform="qq",
@@ -239,13 +253,13 @@ class BotOpsStoreTests(unittest.TestCase):
         self.assertEqual(item["reply"], {"message_id": "m1"})
 
     def test_pinned_target_sorts_first_and_survives_reopen(self) -> None:
-        self.store.touch_group("onebot11", "100", "300")
-        self.store.touch_group("onebot11", "100", "400")
-        self.store.set_pinned("onebot11", "100", "group", "300", True)
-        groups = self.store.groups("onebot11", "100")
+        self.targets.touch_group("onebot11", "100", "300")
+        self.targets.touch_group("onebot11", "100", "400")
+        self.targets.set_pinned("onebot11", "100", "group", "300", True)
+        groups = self.targets.groups("onebot11", "100")
         self.assertEqual([item["group_id"] for item in groups], ["300", "400"])
         self.assertTrue(groups[0]["pinned"])
-        reopened = BotOpsStore(self.store.path)
+        reopened = BotOpsStore(self.targets.path)
         groups = reopened.groups("onebot11", "100")
         self.assertEqual([item["group_id"] for item in groups], ["300", "400"])
         self.assertTrue(groups[0]["pinned"])
@@ -253,19 +267,19 @@ class BotOpsStoreTests(unittest.TestCase):
         self.assertFalse(reopened.groups("onebot11", "100")[0]["pinned"])
 
     def test_notice_does_not_bump_target_order(self) -> None:
-        self.store._record(group_event("m30", text="消息", group_id="300"))
-        last_seen = self.store.groups("onebot11", "100")[0]["last_seen"]
+        self.targets._observe(group_event("m30", text="消息", group_id="300"))
+        last_seen = self.targets.groups("onebot11", "100")[0]["last_seen"]
         notice = replace(group_event("m31", text="", group_id="300"), event_type="notice", message_id=None)
-        self.store._record(notice)
-        groups = self.store.groups("onebot11", "100")
+        self.targets._observe(notice)
+        groups = self.targets.groups("onebot11", "100")
         self.assertEqual([item["group_id"] for item in groups], ["300"])
         self.assertEqual(groups[0]["last_seen"], last_seen)
 
     def test_notice_registers_target_after_message_targets(self) -> None:
-        self.store._record(group_event("m32", text="消息", group_id="300"))
+        self.targets._observe(group_event("m32", text="消息", group_id="300"))
         notice = replace(group_event("m33", text="", group_id="400"), event_type="notice", message_id=None)
-        self.store._record(notice)
-        groups = self.store.groups("onebot11", "100")
+        self.targets._observe(notice)
+        groups = self.targets.groups("onebot11", "100")
         self.assertEqual([item["group_id"] for item in groups], ["300", "400"])
         self.assertEqual(groups[1]["last_seen"], 0)
 
@@ -291,7 +305,7 @@ class BotOpsStoreTests(unittest.TestCase):
     def test_prune_media_cache_keeps_only_referenced_files(self) -> None:
         from unittest.mock import patch
 
-        from fxbot.runtime import bot_ops
+        from fxbot.core import history as history_module
 
         with tempfile.TemporaryDirectory() as directory:
             cache = Path(directory) / "botops"
@@ -307,7 +321,7 @@ class BotOpsStoreTests(unittest.TestCase):
                 path.write_bytes(b"x")
             for path in (orphan, orphan_thumb):
                 os.utime(path, (0, 0))
-            with patch.object(bot_ops, "cache_dir", return_value=cache):
+            with patch.object(history_module, "cache_dir", return_value=cache):
                 self.store.record_outbound(
                     "qq", "1", "G", message_id="m", media=["local:ref.jpg", url]
                 )
@@ -367,8 +381,9 @@ class BotOpsStoreTests(unittest.TestCase):
             occurred_at=datetime.now(timezone.utc),
         )
         self.store._record(private)
-        self.assertEqual(self.store.groups("onebot11", "100"), [])
-        self.assertEqual(self.store.privates("onebot11", "100")[0]["user_id"], "1")
-        self.assertEqual(self.store.privates("onebot11", "100")[0]["name"], "用户")
+        self.targets._observe(private)
+        self.assertEqual(self.targets.groups("onebot11", "100"), [])
+        self.assertEqual(self.targets.privates("onebot11", "100")[0]["user_id"], "1")
+        self.assertEqual(self.targets.privates("onebot11", "100")[0]["name"], "用户")
         self.assertEqual(len(self.store.messages("onebot11", "100", "1", kind="private")), 1)
         self.assertEqual(self.store.messages("onebot11", "100", "1"), [])

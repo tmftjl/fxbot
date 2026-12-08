@@ -26,19 +26,18 @@ from fastapi.responses import FileResponse
 
 from ..auth import sse_auth, bearer_auth, get_console_token
 from ...core import Message, Capability, SessionTarget, MessageSegment
-from ...core.types import UnsupportedCapability
-from ...core.errors import BotOffline, ActionFailed
-from ...utils.paths import cache_dir
-from ..dependencies import runtime_for
-from ...runtime.bot_ops_media import (
+from ...core.media import (
     CACHE_LOCK,
     DOWNLOAD_LOCKS,
     touch,
     make_room,
     dimensions,
     save_bytes,
-    image_dimensions,
 )
+from ...core.types import UnsupportedCapability
+from ...core.errors import BotOffline, ActionFailed
+from ...utils.paths import cache_dir
+from ..dependencies import runtime_for
 
 router = APIRouter(prefix="/botops", tags=["fxbot-botops"], dependencies=[Depends(bearer_auth)])
 # 图片由 img 标签直接加载，不能带 Authorization 头，单独用查询参数令牌鉴权。
@@ -55,7 +54,9 @@ MAX_VOICES = 1
 MAX_VOICE_BYTES = 10 * 1024 * 1024
 MAX_MUTE_SECONDS = 30 * 24 * 3600
 _media_slots = asyncio.Semaphore(4)
-MEDIA_NAME = re.compile(r"^(?:[0-9a-f]{32}|[0-9a-f]{64})\.(png|jpg|gif|webp|mp4|webm|ogg|mp3|wav|m4a|bin)$")
+MEDIA_NAME = re.compile(
+    r"^(?:[0-9a-f]{32}|[0-9a-f]{64})(?:-exif2)?\.(png|jpg|gif|webp|mp4|webm|ogg|mp3|wav|m4a|bin)$"
+)
 
 
 def _media_ext(data: bytes) -> str:
@@ -148,33 +149,12 @@ def _thumb_path(path: Path) -> Path:
                 image = image.convert("RGB")
                 buffer = BytesIO()
                 image.save(buffer, "JPEG", quality=80)
-                if not make_room(buffer.tell()):
+                if not make_room(buffer.tell(), thumb=True):
                     return path
                 target.write_bytes(buffer.getvalue())
         except (OSError, ValueError, Image.DecompressionBombError):
             return path
     return target
-
-
-def _save_bytes(data: bytes) -> str:
-    path = save_bytes(data, _media_ext(data))
-    return path.name if path else ""
-
-
-def _save_media(
-    images: list[bytes],
-    videos: list[tuple[bytes, str]],
-    voices: list[tuple[bytes, str]],
-) -> list[Any]:
-    """把控制台发出的媒体落到缓存目录，消息里只存相对文件名。"""
-    media: list[Any] = [
-        {"type": "image", "src": f"local:{name}", **image_dimensions(cache_dir("botops") / name)}
-        for data in images if (name := _save_bytes(data))
-    ]
-    media.extend({"type": kind, "src": f"local:{name}" if name else ""}
-                 for kind, files in (("video", videos), ("voice", voices))
-                 for data, _ in files for name in [_save_bytes(data)])
-    return media
 
 
 def _find_bot(request: Request, platform: str, bot_id: str):
@@ -317,7 +297,11 @@ def _media_entry(value: Any, token: str) -> dict[str, Any] | None:
         return entry
     entry.update(dimensions(data))
     if kind == "image":
-        entry["thumb"] = f"{src}&thumb=1"
+        local_thumb = str(data.get("thumb") or "")
+        if local_thumb.startswith("local:"):
+            entry["thumb"] = f"/fxbot/botops/media/{local_thumb[len('local:'):]}?token={token}"
+        else:
+            entry["thumb"] = f"{src}&thumb=1"
     return entry
 
 
@@ -519,6 +503,8 @@ async def get_media(name: str, thumb: int = 0) -> FileResponse:
         raise HTTPException(status_code=404, detail="图片不存在")
     path = cache_dir("botops") / name
     if not path.is_file():
+        path = cache_dir("botops") / "thumbs" / name
+    if not path.is_file():
         raise HTTPException(status_code=404, detail="图片不存在")
     if thumb:
         async with _media_slots:
@@ -547,7 +533,7 @@ async def botops_ws(websocket: WebSocket, token: str = "") -> None:
         return
     await websocket.accept()
     services = websocket.app.state.services
-    store = services.bot_ops
+    store = services.history
     online = services.application.bots
     receive = asyncio.create_task(websocket.receive_json())
     queue_task: asyncio.Task | None = None
@@ -557,7 +543,7 @@ async def botops_ws(websocket: WebSocket, token: str = "") -> None:
     bot = None
     activity_queue = store.subscribe_activity()
     activity_task = asyncio.create_task(activity_queue.get())
-    snapshot = asyncio.create_task(asyncio.to_thread(store.history.activities))
+    snapshot = asyncio.create_task(asyncio.to_thread(store.activities))
     pending_resync = False
 
     try:
@@ -608,7 +594,7 @@ async def botops_ws(websocket: WebSocket, token: str = "") -> None:
                         None,
                     )
                     # 先订阅再查询，查询期间产生的事件由队列补齐，客户端按 ID 去重。
-                    recent = await asyncio.to_thread(store.history.changes, subscription, cursor, 101) if cursor else []
+                    recent = await asyncio.to_thread(store.changes, subscription, cursor, 101) if cursor else []
                     identity = {"platform": platform, "bot_id": bot_id, "kind": kind,
                                 "target_id": target_id, "version": version}
                     await websocket.send_json({"type": "batch", **identity,
@@ -636,14 +622,14 @@ async def botops_ws(websocket: WebSocket, token: str = "") -> None:
                 snapshot = None
                 if pending_resync:
                     pending_resync = False
-                    snapshot = asyncio.create_task(asyncio.to_thread(store.history.activities))
+                    snapshot = asyncio.create_task(asyncio.to_thread(store.activities))
             if activity_task in done:
                 activity = [activity_task.result()]
                 while not activity_queue.empty() and len(activity) < 64:
                     activity.append(activity_queue.get_nowait())
                 if any(item.get("resync") for item in activity):
                     if snapshot is None:
-                        snapshot = asyncio.create_task(asyncio.to_thread(store.history.activities))
+                        snapshot = asyncio.create_task(asyncio.to_thread(store.activities))
                     else:
                         pending_resync = True
                     activity = [item for item in activity if not item.get("resync")]
@@ -723,11 +709,11 @@ async def list_messages(
     """读取记录到的最新消息，供控制台展示和撤回。"""
     if kind not in {"group", "private"}:
         raise HTTPException(status_code=400, detail="kind 必须是 group 或 private")
-    store = runtime_for(request).bot_ops
+    history = runtime_for(request).history
     count = max(1, min(int(limit), 200))
     started = time.perf_counter()
     items, cursor, cached = await asyncio.to_thread(
-        store.history.page, (platform, bot_id, kind, group_id), count + 1, before_id, after_id,
+        history.page, (platform, bot_id, kind, group_id), count + 1, before_id, after_id,
     )
     read_ms = (time.perf_counter() - started) * 1000
     has_more = len(items) > count
@@ -765,7 +751,7 @@ async def message_changes(request: Request, platform: str, bot_id: str, target_i
     if kind not in {"group", "private"} or not target_id or cursor < 0:
         raise HTTPException(status_code=400, detail="同步参数无效")
     store = runtime_for(request).bot_ops
-    items = await asyncio.to_thread(store.history.changes, (platform, bot_id, kind, target_id), cursor, 101)
+    items = await asyncio.to_thread(store.changes, (platform, bot_id, kind, target_id), cursor, 101)
     bot = next((bot for bot in runtime_for(request).application.bots
                 if (bot.platform, bot.bot_id) == (platform, bot_id)), None)
     return {"items": [_client_message(item, bot, get_console_token()) for item in items[:100]],
@@ -817,25 +803,6 @@ async def send_message(request: Request, payload: dict[str, Any]) -> dict[str, A
     except Exception as error:
         raise _translate(error, "发送消息") from error
     message_id = _message_id(result)
-    stored = (
-        await asyncio.to_thread(_save_media, images, videos, voices)
-        if images or videos or voices
-        else []
-    )
-    display = "".join(f"@{item['name'] or item['user_id']} " for item in mentions) + text
-    await asyncio.to_thread(
-        runtime_for(request).bot_ops.record_outbound,
-        platform,
-        bot_id,
-        target_id,
-        kind=target_type,
-        message_id=message_id,
-        text=display.strip(),
-        images=len(images),
-        media=stored,
-        mentions=mentions,
-        reply={"message_id": reply_to} if reply_to else None,
-    )
     logger.info("[BotOps] {}:{} 发送消息到 {}:{}", platform, bot_id, target_type, target_id)
     return {"ok": True, "message_id": message_id}
 
@@ -864,6 +831,7 @@ async def run_action(request: Request, payload: dict[str, Any]) -> dict[str, Any
         raise HTTPException(status_code=400, detail="target_type 必须是 group 或 private")
     bot = _find_bot(request, platform, bot_id)
     store = runtime_for(request).bot_ops
+    history = runtime_for(request).history
 
     try:
         if action == "leave":
@@ -873,6 +841,7 @@ async def run_action(request: Request, payload: dict[str, Any]) -> dict[str, Any
                 raise HTTPException(status_code=400, detail="缺少群号")
             await bot.leave_group(target_id)
             await asyncio.to_thread(store.remove_group, platform, bot_id, target_id)
+            await asyncio.to_thread(history.remove, (platform, bot_id, "group", target_id))
         elif action == "ban":
             if not callable(getattr(bot, "ban", None)):
                 raise UnsupportedCapability("当前 Bot 不支持禁言")
@@ -898,11 +867,11 @@ async def run_action(request: Request, payload: dict[str, Any]) -> dict[str, Any
             message_id = str(payload.get("message_id") or "").strip()
             if not target_id or not message_id:
                 raise HTTPException(status_code=400, detail="缺少会话 ID 或消息 ID")
-            direction = await asyncio.to_thread(store.message_direction, platform, bot_id, message_id)
+            direction = await asyncio.to_thread(history.message_direction, platform, bot_id, message_id)
             if platform == "qq" and direction != "out":
                 raise HTTPException(status_code=409, detail="QQ 官方 Bot 只能撤回自己发送的消息")
             await _recall(bot, message_id)
-            await asyncio.to_thread(store.mark_recalled, platform, bot_id, message_id)
+            await asyncio.to_thread(history.mark_recalled, platform, bot_id, message_id)
         else:
             raise HTTPException(status_code=400, detail=f"未知操作: {action}")
     except HTTPException:

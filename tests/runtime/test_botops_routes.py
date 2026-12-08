@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from pathlib import Path
 
 from fxbot.core.types import UnsupportedCapability
+from fxbot.core.history import HistoryStore
 from fxbot.console.routes import botops
 from fxbot.runtime.bot_ops import BotOpsStore
 
@@ -71,10 +72,11 @@ class FakeQQGroupsBot(FakeQQBot):
         return [{"group_id": "G1", "group_name": "适配器群名"}]
 
 
-def request_for(bot: FakeBot, store: BotOpsStore) -> SimpleNamespace:
+def request_for(bot: FakeBot, store: BotOpsStore, history: HistoryStore) -> SimpleNamespace:
     services = SimpleNamespace(
         application=SimpleNamespace(bots=(bot,)),
         bot_ops=store,
+        history=history,
     )
     return SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(services=services)))
 
@@ -84,10 +86,15 @@ class BotOpsRouteTests(unittest.IsolatedAsyncioTestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.store = BotOpsStore(Path(directory.name) / "bot_ops.db")
+        self.history = HistoryStore(Path(directory.name) / "history.db")
+
+    async def _record_sent(self, bot: FakeBot) -> None:
+        call = next(item for item in reversed(bot.calls) if item[0] == "send")
+        await self.history.record_send(bot, call[1], call[2], {"message_id": "out-1"})
 
     async def test_send_records_outbound_message(self) -> None:
         bot = FakeBot()
-        request = request_for(bot, self.store)
+        request = request_for(bot, self.store, self.history)
         result = await botops.send_message(
             request,
             {
@@ -101,7 +108,8 @@ class BotOpsRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(result["message_id"], "out-1")
         self.assertEqual(bot.calls[0][0], "send")
-        messages = self.store.messages("onebot11", "100", "300")
+        await self._record_sent(bot)
+        messages = self.history.messages("onebot11", "100", "300")
         self.assertEqual(messages[0]["text"], "hello")
         self.assertEqual(messages[0]["user_name"], "控制台")
 
@@ -110,7 +118,7 @@ class BotOpsRouteTests(unittest.IsolatedAsyncioTestCase):
         video = base64.b64encode(b"\x00\x00\x00\x18ftypmp42").decode()
         voice = base64.b64encode(b"OggS\x00\x02").decode()
         result = await botops.send_message(
-            request_for(bot, self.store),
+            request_for(bot, self.store, self.history),
             {
                 "platform": "onebot11",
                 "bot_id": "100",
@@ -123,13 +131,14 @@ class BotOpsRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["ok"])
         segments = bot.calls[0][2].segments
         self.assertEqual([segment.type for segment in segments], ["video", "voice"])
-        media = self.store.messages("onebot11", "100", "300")[0]["media"]
+        await self._record_sent(bot)
+        media = self.history.messages("onebot11", "100", "300")[0]["media"]
         self.assertEqual([item["type"] for item in media], ["video", "voice"])
 
     async def test_send_supports_mentions_and_reply(self) -> None:
         bot = FakeBot()
         result = await botops.send_message(
-            request_for(bot, self.store),
+            request_for(bot, self.store, self.history),
             {
                 "platform": "onebot11",
                 "bot_id": "100",
@@ -145,7 +154,8 @@ class BotOpsRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([segment.type for segment in segments], ["reply", "mention", "text"])
         self.assertEqual(segments[0].data["message_id"], "m0")
         self.assertEqual(segments[1].data["user_id"], "42")
-        item = self.store.messages("onebot11", "100", "300")[0]
+        await self._record_sent(bot)
+        item = self.history.messages("onebot11", "100", "300")[0]
         self.assertEqual(item["text"], "@小明 看这个")
         self.assertEqual(item["mentions"], [{"user_id": "42", "name": "小明"}])
         self.assertEqual(item["reply"], {"message_id": "m0"})
@@ -153,7 +163,7 @@ class BotOpsRouteTests(unittest.IsolatedAsyncioTestCase):
     async def test_pin_route_persists_and_returns_state(self) -> None:
         bot = FakeBot()
         result = await botops.set_pinned(
-            request_for(bot, self.store),
+            request_for(bot, self.store, self.history),
             {
                 "platform": "onebot11",
                 "bot_id": "100",
@@ -172,7 +182,7 @@ class BotOpsRouteTests(unittest.IsolatedAsyncioTestCase):
         self.store.touch_group("qq", "102445077", "G1")
         self.store.set_pinned("qq", "102445077", "group", "G1", True)
         self.store.touch_group("qq", "102445077", "G2")
-        result = await botops.list_groups(request_for(bot, self.store), "qq", "102445077")
+        result = await botops.list_groups(request_for(bot, self.store, self.history), "qq", "102445077")
         self.assertEqual([item["group_id"] for item in result["groups"]], ["G1"])
         self.assertEqual(result["groups"][0]["name"], "适配器群名")
         self.assertTrue(result["groups"][0]["pinned"])
@@ -182,7 +192,7 @@ class BotOpsRouteTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_group_list_merges_live_list(self) -> None:
         bot = FakeBot()
-        groups = await botops.list_groups(request_for(bot, self.store), "onebot11", "100")
+        groups = await botops.list_groups(request_for(bot, self.store, self.history), "onebot11", "100")
         self.assertEqual(groups["groups"][0]["group_id"], "300")
         self.assertEqual(groups["groups"][0]["name"], "测试群")
         self.assertEqual(self.store.groups("onebot11", "100")[0]["name"], "测试群")
@@ -191,7 +201,7 @@ class BotOpsRouteTests(unittest.IsolatedAsyncioTestCase):
         bot = FakeBot()
         self.store.touch_group("onebot11", "100", "300")
         await botops.run_action(
-            request_for(bot, self.store),
+            request_for(bot, self.store, self.history),
             {"platform": "onebot11", "bot_id": "100", "action": "leave", "group_id": "300"},
         )
         self.assertIn(("leave", "300"), bot.calls)
@@ -199,7 +209,7 @@ class BotOpsRouteTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_group_actions_are_forwarded(self) -> None:
         bot = FakeBot()
-        request = request_for(bot, self.store)
+        request = request_for(bot, self.store, self.history)
         base = {"platform": "onebot11", "bot_id": "100", "group_id": "300"}
         await botops.run_action(request, {**base, "action": "ban", "user_id": "1", "duration": 600})
         await botops.run_action(request, {**base, "action": "kick", "user_id": "1", "reject": True})
@@ -212,10 +222,10 @@ class BotOpsRouteTests(unittest.IsolatedAsyncioTestCase):
         from fastapi import HTTPException
 
         bot = FakeQQBot()
-        self.store.record_outbound("qq", "102445077", "OPENID", message_id="m1", text="测试")
+        self.history.record_outbound("qq", "102445077", "OPENID", message_id="m1", text="测试")
         with self.assertRaises(HTTPException) as raised:
             await botops.run_action(
-                request_for(bot, self.store),
+                request_for(bot, self.store, self.history),
                 {
                     "platform": "qq",
                     "bot_id": "102445077",
@@ -225,7 +235,7 @@ class BotOpsRouteTests(unittest.IsolatedAsyncioTestCase):
                 },
             )
         self.assertEqual(raised.exception.status_code, 409)
-        self.assertEqual(self.store.messages("qq", "102445077", "OPENID")[0]["recalled"], 0)
+        self.assertEqual(self.history.messages("qq", "102445077", "OPENID")[0]["recalled"], 0)
 
     async def test_qq_incoming_message_cannot_be_recalled(self) -> None:
         from datetime import datetime, timezone
@@ -235,7 +245,7 @@ class BotOpsRouteTests(unittest.IsolatedAsyncioTestCase):
         from fxbot.core import Event, Message, SessionTarget
 
         bot = FakeQQBot()
-        self.store._record(
+        self.history._record(
             Event(
                 None,
                 "in-1",
@@ -251,7 +261,7 @@ class BotOpsRouteTests(unittest.IsolatedAsyncioTestCase):
         )
         with self.assertRaises(HTTPException) as raised:
             await botops.run_action(
-                request_for(bot, self.store),
+                request_for(bot, self.store, self.history),
                 {
                     "platform": "qq",
                     "bot_id": "102445077",
@@ -262,11 +272,11 @@ class BotOpsRouteTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(raised.exception.status_code, 409)
         self.assertNotIn(("recall", "in-1"), bot.calls)
-        self.assertEqual(self.store.messages("qq", "102445077", "OPENID")[0]["recalled"], 0)
+        self.assertEqual(self.history.messages("qq", "102445077", "OPENID")[0]["recalled"], 0)
 
     async def test_private_send_and_recall_use_private_route(self) -> None:
         bot = FakeQQBot()
-        request = request_for(bot, self.store)
+        request = request_for(bot, self.store, self.history)
         result = await botops.send_message(
             request,
             {
@@ -278,7 +288,8 @@ class BotOpsRouteTests(unittest.IsolatedAsyncioTestCase):
             },
         )
         self.assertTrue(result["ok"])
-        messages = self.store.messages("qq", "102445077", "OPENID-1", kind="private")
+        await self._record_sent(bot)
+        messages = self.history.messages("qq", "102445077", "OPENID-1", kind="private")
         self.assertEqual(messages[0]["text"], "hello")
         bot.sent.add(result["message_id"])
         await botops.run_action(
@@ -294,7 +305,7 @@ class BotOpsRouteTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn(("recall", result["message_id"]), bot.calls)
         self.assertEqual(messages[0]["recalled"], 0)
-        self.assertEqual(self.store.messages("qq", "102445077", "OPENID-1", kind="private")[0]["recalled"], 1)
+        self.assertEqual(self.history.messages("qq", "102445077", "OPENID-1", kind="private")[0]["recalled"], 1)
 
     def test_recall_capability_uses_delete_message(self) -> None:
         self.assertTrue(botops._capabilities(FakeBot())["recall"])
@@ -321,7 +332,7 @@ class BotOpsRouteTests(unittest.IsolatedAsyncioTestCase):
 
         with self.assertRaises(HTTPException) as raised:
             await botops.run_action(
-                request_for(FakeBot(), self.store),
+                request_for(FakeBot(), self.store, self.history),
                 {"platform": "onebot11", "bot_id": "100", "action": "nope", "group_id": "300"},
             )
         self.assertEqual(raised.exception.status_code, 400)

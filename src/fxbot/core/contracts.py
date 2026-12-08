@@ -8,6 +8,7 @@ from collections.abc import Callable, Awaitable
 from .types import Event, Message, SessionTarget
 
 if TYPE_CHECKING:
+    from .history import HistoryStore
     from .commands import Command
     from .scheduler import Scheduler
     from .application import Application
@@ -45,3 +46,5 @@ class ApplicationServices(Protocol):
     def authorizer(self) -> Authorization: ...
     @property
     def notifications(self) -> Notifications: ...
+    @property
+    def history(self) -> HistoryStore: ...

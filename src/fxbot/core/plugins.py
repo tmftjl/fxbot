@@ -15,6 +15,7 @@ from loguru import logger
 
 from .tasks import Scheduled, ScheduledTask, ScheduledHandler, collect_schedules
 from .types import Message, BotClient, SessionTarget
+from .history import HistoryStore
 from .matcher import Matcher, MatcherDefinition, bind_matchers
 from .commands import Command
 from .services import ServiceScope
@@ -30,6 +31,7 @@ class PluginContext:
     authorizer: Authorization
     notifications: Notifications
     configuration: Configuration
+    history: HistoryStore | None = None
 
 
 @dataclass(frozen=True, slots=True)

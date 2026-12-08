@@ -5,13 +5,14 @@ from __future__ import annotations
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
 
-from fxbot.utils.paths import plugins_dir
+from fxbot.utils.paths import data_dir, plugins_dir
 from fxbot.core.plugins import PluginContext, load_plugins, discover_plugins
 from fxbot.core.application import Application
 
 from .db import init_database, close_database
 from .config import ConfigManager, get_manager
 from .console import account, log_store, log_stream
+from .core.history import HistoryStore
 from .chat.lifecycle import ChatLifecycle
 from .core.scheduler import Scheduler
 from .membership.gate import MembershipGate
@@ -48,6 +49,7 @@ class Runtime:
     qq: QQService
     message_stats: MessageStats
     bot_ops: BotOpsStore
+    history: HistoryStore
     settings_state: SettingsState
 
 
@@ -65,9 +67,10 @@ def create_runtime(settings: Settings) -> Runtime:
     application = Application()
     settings_state = SettingsState(settings)
     bot_ops = BotOpsStore()
+    history = HistoryStore()
     message_stats = MessageStats()
     application.add_send_observer(message_stats.record_send)
-    application.add_send_recorder(bot_ops.record_send)
+    application.add_send_recorder(history.record_send)
     config = get_manager()
     scheduler = Scheduler(application)
     authorizer = Authorizer(config, get_storage())
@@ -90,23 +93,28 @@ def create_runtime(settings: Settings) -> Runtime:
         account.ensure_account()
         resources.push_async_callback(close_database)
         await init_database()
+        # 旧版操作台历史库不再读取；按迁移约定直接丢弃。
+        for suffix in ("", "-wal", "-shm"):
+            (data_dir("db") / f"bot_ops_history.db{suffix}").unlink(missing_ok=True)
         maintenance.configure()
         resources.callback(config.subscribe(maintenance.configure))
         application.spawn(scheduler.run(), name="scheduler")
 
     application.resource(start_services, resources.aclose)
+    application.resource(lambda: history.start(application), history.stop)
     application.resource(lambda: bot_ops.start(application), bot_ops.stop)
     application.resource(lambda: message_stats.start(application), message_stats.stop)
     # 停用账号的事件在记录和业务准入之前丢弃，避免产生任何处理副作用。
     application.router.add_preprocessor(BotSwitchGate(settings_state))
-    application.router.add_preprocessor(bot_ops.capture)
+    application.router.add_preprocessor(history.capture)
+    application.router.add_preprocessor(bot_ops.observe)
     application.router.add_preprocessor(MembershipGate(config, membership_guard))
     application.router.add_preprocessor(MessagePolicy(config))
     MembershipCommands(application, config, membership_service, membership_guard, settings, maintenance).install()
     install_browser_renderer(application)
     install_system_commands(application, config)
     install(application, authorizer)
-    load_plugins(PluginContext(application, scheduler, authorizer, notifications, config), plugins)
+    load_plugins(PluginContext(application, scheduler, authorizer, notifications, config, history), plugins)
     chat.install(authorizer)
 
     async def start_console() -> None:
@@ -125,5 +133,6 @@ def create_runtime(settings: Settings) -> Runtime:
         qq,
         message_stats,
         bot_ops,
+        history,
         settings_state,
     )
