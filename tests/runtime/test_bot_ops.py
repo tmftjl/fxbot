@@ -322,7 +322,7 @@ class HistoryStoreTests(unittest.TestCase):
         self.assertEqual(reply["text"], "被引用的原文")
         self.assertEqual(reply["user_name"], "甲")
 
-    def test_chat_record_quote_uses_first_inner_text(self) -> None:
+    def test_chat_record_quote_is_labeled(self) -> None:
         content = (
             "=== 消息 1 ===\n[消息内容] [群聊的聊天记录]\n[消息类型] 引用消息\n[关联消息]\n"
             "--- 第1条 ---\n    [消息内容] 本人吗\n    [发送者] 某人"
@@ -334,7 +334,21 @@ class HistoryStoreTests(unittest.TestCase):
         )
         self.store._record(event)
         reply = self.store.messages("onebot11", "100", "300")[0]["reply"]
-        self.assertEqual(reply["text"], "本人吗")
+        self.assertEqual(reply["text"], "[群聊的聊天记录]")
+
+    def test_nested_quote_uses_outer_text(self) -> None:
+        content = (
+            "=== 消息 1 ===\n[消息内容] 桂霞\n[消息类型] 引用消息\n[关联消息]\n"
+            "--- 第1条 ---\n    [消息内容] 本人吗"
+        )
+        event = replace(
+            group_event("m31", text="回复"),
+            reply=ReplyTarget("TMP_1N"),
+            metadata={"qq_reply": {"content": content}, "qq_reply_index": "TMP_1N"},
+        )
+        self.store._record(event)
+        reply = self.store.messages("onebot11", "100", "300")[0]["reply"]
+        self.assertEqual(reply["text"], "桂霞")
 
     def test_quote_media_attachments_use_type_labels(self) -> None:
         cases = (
@@ -358,6 +372,14 @@ class HistoryStoreTests(unittest.TestCase):
             self.store._record(event)
             reply = self.store.messages("onebot11", "100", "300")[0]["reply"]
             self.assertEqual(reply["text"], label)
+
+    def test_old_serialized_quotes_are_classified(self) -> None:
+        chat_record = "=== 消息 1 ===\n[消息内容] [群聊的聊天记录]\n[消息类型] 引用消息"
+        nested = "=== 消息 1 ===\n[消息内容] 桂霞\n[消息类型] 引用消息"
+        items = [{"reply": {"text": chat_record}}, {"reply": {"text": nested}}]
+        self.store._enrich_replies(("onebot11", "100", "group", "300"), items)
+        self.assertEqual(items[0]["reply"]["text"], "[群聊的聊天记录]")
+        self.assertEqual(items[1]["reply"]["text"], "桂霞")
 
     def test_old_quote_attachment_markup_is_labeled(self) -> None:
         items = [

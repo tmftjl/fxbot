@@ -239,25 +239,41 @@ def _format_segments(segments: list[Any]) -> tuple[str, list[dict[str, str]], di
 _CHAT_RECORD_MARKERS = ("[群聊的聊天记录]", "[QQ用户的聊天记录]")
 
 
+def _record_first_value(text: str) -> str:
+    """取序列化消息里第一个 [消息内容] 的原值。"""
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("[消息内容]"):
+            return line[len("[消息内容]"):].strip()
+        if line.startswith(("[消息类型]", "[关联消息]", "[发送者]", "[附件", "===", "---")):
+            continue
+    return ""
+
+
+def _chat_record_marker(value: str) -> bool:
+    return value.strip() in _CHAT_RECORD_MARKERS
+
+
 def _chat_record_dump(text: str) -> bool:
-    """识别 QQ 引用里内联的聊天记录序列化文本。"""
-    text = text.strip()
-    return text.startswith("=== 消息 ") or any(marker in text for marker in _CHAT_RECORD_MARKERS)
+    """真正的聊天记录/合并转发：第一个 [消息内容] 是聊天记录标记。"""
+    if not text.strip().startswith("=== 消息"):
+        return False
+    return _chat_record_marker(_record_first_value(text))
 
 
 def _record_first_text(text: str) -> str:
-    """从聊天记录序列化文本里取第一条真实消息的正文。"""
+    """从序列化引用里取第一条真实正文；聊天记录跳过标记取第一条内文。"""
     for line in text.splitlines():
         line = line.strip()
         if line.startswith("[消息内容]"):
             value = line[len("[消息内容]"):].strip()
-        elif line.startswith(
-            ("[消息类型]", "[关联消息]", "[发送者]", "[附件", "[群聊的聊天记录]", "[QQ用户的聊天记录]", "===", "---")
-        ):
+        elif line.startswith(("[消息类型]", "[关联消息]", "[发送者]", "[附件", "===", "---")):
             continue
         else:
             value = line
-        if value and not _chat_record_dump(value):
+        if value and not _chat_record_marker(value) and not value.startswith(
+            ("[群聊的聊天记录]", "[QQ用户的聊天记录]")
+        ):
             return value[:200]
     return ""
 
@@ -267,7 +283,7 @@ def _quote_needle(text: str) -> str:
     text = text.strip()
     if not text:
         return ""
-    if _chat_record_dump(text):
+    if text.startswith("=== 消息"):
         text = _record_first_text(text)
     return text[:200] if len(text) >= 4 else ""
 
@@ -291,7 +307,9 @@ def _quote_text(quoted: dict[str, Any]) -> str:
     """引用块的一行展示文本；聊天记录取第一条正文，媒体取类型标签。"""
     content = str(quoted.get("content") or "").strip()
     if _chat_record_dump(content):
-        return _record_first_text(content) or "[群聊的聊天记录]"
+        return "[群聊的聊天记录]"
+    if content.startswith("=== 消息"):
+        return _record_first_value(content)[:200] or "[聊天记录]"
     if content:
         if content.startswith("<faceType="):
             return "[表情]"
@@ -313,8 +331,11 @@ def _media_key(url: str) -> str:
 
 def _quoted_label(quoted: dict[str, Any]) -> str:
     """引用没有可展示文本时，用附件类型生成兜底文案。"""
-    if _chat_record_dump(str(quoted.get("content") or "")):
-        return _record_first_text(str(quoted.get("content") or "")) or "[群聊的聊天记录]"
+    content = str(quoted.get("content") or "").strip()
+    if _chat_record_dump(content):
+        return "[群聊的聊天记录]"
+    if content.startswith("=== 消息"):
+        return _record_first_value(content)[:200] or "[聊天记录]"
     for attachment in quoted.get("attachments") or ():
         if not isinstance(attachment, dict):
             continue
@@ -395,9 +416,12 @@ class HistoryStore:
             if not isinstance(reply, dict):
                 continue
             text = str(reply.get("text") or "")
-            if _chat_record_dump(text):
-                # 旧记录里存的是聊天记录序列化文本，展示时取第一条正文。
-                reply["text"] = _record_first_text(text) or "[群聊的聊天记录]"
+            if text.startswith("=== 消息"):
+                # 旧记录里存的是序列化引用；聊天记录显示标签，嵌套引用显示外层正文。
+                reply["text"] = (
+                    "[群聊的聊天记录]" if _chat_record_dump(text)
+                    else (_record_first_value(text)[:200] or "[聊天记录]")
+                )
             elif text.startswith("<attachmentType="):
                 reply["text"] = _attachment_label(text) or "[附件]"
             elif text.startswith("<faceType="):
