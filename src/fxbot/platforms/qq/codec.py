@@ -347,40 +347,58 @@ def _log_reply_shape(
     )
     if not quoteish and not (mentions and commandish):
         return
-    element_shapes = []
-    if isinstance(elements, list):
-        for element in elements[:3]:
-            if not isinstance(element, dict):
-                continue
-            attachments = element.get("attachments")
-            element_shapes.append(
-                {
-                    "keys": sorted(element),
-                    "msg_idx": element.get("msg_idx"),
-                    "attachments": len(attachments) if isinstance(attachments, list) else attachments,
-                    "content": str(element.get("content") or "")[:80],
-                }
-            )
+    def sanitize(value, depth: int = 0):
+        """诊断只保留字段形态；凭证打码，长字符串截断。"""
+        if depth > 8:
+            return "..."
+        if isinstance(value, str):
+            if value.startswith("auth_token="):
+                return "auth_token=***"
+            return value if len(value) <= 300 else f"{value[:300]}...({len(value)})"
+        if isinstance(value, dict):
+            return {
+                key: "***" if "token" in str(key).lower() else sanitize(item, depth + 1)
+                for key, item in value.items()
+            }
+        if isinstance(value, list):
+            return [sanitize(item, depth + 1) for item in value]
+        return value
+
     mention_shapes = [
         {"id": item.get("id"), "scope": item.get("scope"), "is_you": item.get("is_you")}
         for item in mentions
         if isinstance(item, dict)
     ]
-    logger.debug(
-        "[QQ] 引用诊断 bot={} event={} message_id={} type={} keys={} reference={} scene={} "
-        "elements={} mentions={} segments={} reply={}",
+
+    def ext_value(name: str) -> str | None:
+        prefix = f"{name}="
+        for item in ext if isinstance(ext, list) else ():
+            if isinstance(item, str) and item.startswith(prefix):
+                return item[len(prefix):]
+        return None
+
+    logger.info(
+        "[QQ] 引用诊断 bot={} event={} message_id={} type={} keys={} reference={} msg_idx={} "
+        "ref_msg_idx={} scene={} elements={} mentions={} segments={} reply={}",
         bot_id,
         event_type,
         data.get("id"),
         data.get("message_type"),
         sorted(data),
         data.get("message_reference"),
+        ext_value("msg_idx"),
+        ext_value("ref_msg_idx"),
         scene_log,
-        element_shapes,
+        sanitize(elements),
         mention_shapes,
         [(segment.type, segment.text_value()[:40]) for segment in message.segments],
-        reply.message_id if reply is not None else None,
+        None if reply is None else {
+            "message_id": reply.message_id,
+            "user_id": reply.user_id,
+            "user_name": reply.user_name,
+        },
     )
+    logger.info("[QQ] 引用诊断原始数据 bot={} event={} data={}", bot_id, event_type, sanitize(data))
 
 
 def parse_event(payload: dict, *, bot_id: str, bot_user_id: str = "", bot_username: str | None = None) -> Event:
