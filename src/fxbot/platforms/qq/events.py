@@ -23,7 +23,7 @@ GROUP_INFO_INTERVAL = 2.2
 class QQEventStream:
     """每条事件独立启动任务；不做队列等待和并发上限。"""
 
-    def __init__(self, application, client, *, bot_user_id: str):
+    def __init__(self, application, client, *, bot_user_id: str, manage_group_info: bool = False):
         self.application, self.client = application, client
         self.bot_user_id = bot_user_id
         self.bot_username = None
@@ -31,6 +31,7 @@ class QQEventStream:
         self._started = False
         self._tasks: set[asyncio.Task] = set()
         self._known_groups: set[str] = set()
+        self._manage_group_info = manage_group_info
         self._info_queue: asyncio.Queue[str] = asyncio.Queue()
         self._queued_groups: set[str] = set()
         self._info_task: asyncio.Task | None = None
@@ -113,8 +114,10 @@ class QQEventStream:
         if row is None:
             await asyncio.to_thread(self.client.groups.ensure, group_id)
         self._known_groups.add(group_id)
-        # 只有加群事件才主动查群信息；其它事件只登记，避免消息高峰触发接口限流。
+        # 加群事件始终补名；WebSocket 模式还覆盖“通过其它事件首次见到的无名群”。
         if event.metadata.get("qq_event_type") == "GROUP_ADD_ROBOT":
+            self._queue_group_info(group_id)
+        elif self._manage_group_info and (row is None or not row.get("name")):
             self._queue_group_info(group_id)
 
     def _queue_group_info(self, group_id: str) -> None:
@@ -125,6 +128,15 @@ class QQEventStream:
 
     async def _query_group_info(self) -> None:
         """按限速补全新见到群的名称和人数；失败只保留空名，不阻塞事件分发。"""
+        # 启动时先把已有记录里缺名字的群补一遍，不依赖它们之后是否还有事件。
+        if self._manage_group_info:
+            try:
+                rows = await asyncio.to_thread(self.client.groups.rows)
+                for row in rows:
+                    if not row.get("name"):
+                        self._queue_group_info(row["group_id"])
+            except Exception:
+                logger.opt(exception=True).warning("[QQ] 读取群目录失败，跳过启动补名")
         while not self.closed:
             group_id = await self._info_queue.get()
             self._queued_groups.discard(group_id)

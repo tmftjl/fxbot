@@ -120,7 +120,9 @@ class QQGateway:
             client = QQClient(
                 self.app_id, self.api, sequences=self._reply_sequences, available=lambda: not self._stopped
             )
-            self._event_stream = QQEventStream(self.application, client, bot_user_id=self._bot_user_id)
+            self._event_stream = QQEventStream(
+                self.application, client, bot_user_id=self._bot_user_id, manage_group_info=True
+            )
         self._event_stream.bot_user_id = self._bot_user_id
         self._event_stream.bot_username = self._bot_username
         self._event_stream.start(self.close)
