@@ -322,6 +322,91 @@ class HistoryStoreTests(unittest.TestCase):
         self.assertEqual(reply["text"], "被引用的原文")
         self.assertEqual(reply["user_name"], "甲")
 
+    def test_chat_record_quote_uses_first_inner_text(self) -> None:
+        content = (
+            "=== 消息 1 ===\n[消息内容] [群聊的聊天记录]\n[消息类型] 引用消息\n[关联消息]\n"
+            "--- 第1条 ---\n    [消息内容] 本人吗\n    [发送者] 某人"
+        )
+        event = replace(
+            group_event("m30", text="回复"),
+            reply=ReplyTarget("TMP_1"),
+            metadata={"qq_reply": {"content": content}, "qq_reply_index": "TMP_1"},
+        )
+        self.store._record(event)
+        reply = self.store.messages("onebot11", "100", "300")[0]["reply"]
+        self.assertEqual(reply["text"], "本人吗")
+
+    def test_quote_media_attachments_use_type_labels(self) -> None:
+        cases = (
+            ("image/png", "[图片]"),
+            ("video/mp4", "[视频]"),
+            ("audio/mpeg", "[语音]"),
+            ("application/octet-stream", "[文件] a.bin"),
+        )
+        for index, (content_type, label) in enumerate(cases):
+            event = replace(
+                group_event(f"m4{index}", text="回复"),
+                reply=ReplyTarget(f"TMP_4{index}"),
+                metadata={
+                    "qq_reply": {
+                        "content": "",
+                        "attachments": [{"content_type": content_type, "url": "https://x/y", "filename": "a.bin"}],
+                    },
+                    "qq_reply_index": f"TMP_4{index}",
+                },
+            )
+            self.store._record(event)
+            reply = self.store.messages("onebot11", "100", "300")[0]["reply"]
+            self.assertEqual(reply["text"], label)
+
+    def test_old_quote_attachment_markup_is_labeled(self) -> None:
+        items = [
+            {"reply": {"text": '<attachmentType="image/jpeg",attachmentIndex=0,description="x">'}},
+            {"reply": {"text": '<faceType=6,faceId="0",ext="x">'}},
+        ]
+        self.store._enrich_replies(("onebot11", "100", "group", "300"), items)
+        self.assertEqual(items[0]["reply"]["text"], "[图片]")
+        self.assertEqual(items[1]["reply"]["text"], "[表情]")
+
+    def test_duplicate_quote_text_is_not_bound(self) -> None:
+        for index, message_id in enumerate(("d1", "d2")):
+            self.store._record(
+                replace(
+                    group_event(message_id, text="重复文本", user_name="甲"),
+                    metadata={"qq_data": {"message_scene": {"ext": [f"msg_idx=IDX_D{index}"]}}},
+                )
+            )
+        self.store._record(
+            replace(
+                group_event("d3", text="回复"),
+                reply=ReplyTarget("TMP_D"),
+                metadata={"qq_reply": {"content": "重复文本"}, "qq_reply_index": "TMP_D"},
+            )
+        )
+        reply = self.store.messages("onebot11", "100", "300")[0]["reply"]
+        self.assertEqual(reply["text"], "重复文本")
+        self.assertEqual(reply["index"], "TMP_D")
+
+    def test_unique_quote_text_is_bound_to_original(self) -> None:
+        self.store._record(
+            replace(
+                group_event("u1", text="唯一文本", user_name="甲"),
+                metadata={"qq_data": {"message_scene": {"ext": ["msg_idx=IDX_U1"]}}},
+            )
+        )
+        self.store._record(
+            replace(
+                group_event("u2", text="回复"),
+                reply=ReplyTarget("TMP_U"),
+                metadata={"qq_reply": {"content": "唯一文本"}, "qq_reply_index": "TMP_U"},
+            )
+        )
+        reply = self.store.messages("onebot11", "100", "300")[0]["reply"]
+        self.assertEqual(reply["text"], "唯一文本")
+        self.assertEqual(reply["index"], "IDX_U1")
+        self.assertEqual(reply["message_id"], "u1")
+        self.assertEqual(reply["user_name"], "甲")
+
     def test_prune_media_cache_keeps_only_referenced_files(self) -> None:
         from unittest.mock import patch
 

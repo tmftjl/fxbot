@@ -288,6 +288,32 @@ class HistoryDatabase:
             ).fetchone()
         return str(json.loads(row[0])["direction"]) if row else ""
 
+    def find_by_media(self, key: Key, fileid: str, before: int, limit: int = 2) -> list[dict[str, Any]]:
+        """按图片 fileid 找引用原文；QQ 的 ref_msg_idx 可能和原消息 msg_idx 不一致。"""
+        cutoff = before - 86400
+        with self.database.read() as connection:
+            rows = connection.execute(
+                "SELECT payload FROM history WHERE platform=? AND bot_id=? AND kind=? AND target_id=? "
+                "AND created_at BETWEEN ? AND ? AND EXISTS ("
+                "SELECT 1 FROM json_each(json_extract(payload,'$.media')) "
+                "WHERE instr(json_extract(value,'$.src'), ?) > 0) "
+                "ORDER BY created_at DESC, id DESC LIMIT ?",
+                (*key, cutoff, before, fileid, limit),
+            ).fetchall()
+        return [json.loads(row[0]) for row in rows]
+
+    def find_by_text(self, key: Key, text: str, before: int, limit: int = 2) -> list[dict[str, Any]]:
+        """按引用里的一段原文找历史消息，作为索引不一致时的兜底。"""
+        cutoff = before - 86400
+        with self.database.read() as connection:
+            rows = connection.execute(
+                "SELECT payload FROM history WHERE platform=? AND bot_id=? AND kind=? AND target_id=? "
+                "AND created_at BETWEEN ? AND ? AND instr(json_extract(payload,'$.text'), ?) > 0 "
+                "ORDER BY created_at DESC, id DESC LIMIT ?",
+                (*key, cutoff, before, text, limit),
+            ).fetchall()
+        return [json.loads(row[0]) for row in rows]
+
     def find_reply(self, key: Key, message_id: str = "", index: str = "") -> dict[str, Any] | None:
         """按消息 ID 优先、QQ 引用索引兜底查找被引用消息。"""
         conditions = []

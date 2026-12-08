@@ -37,15 +37,20 @@ const recordTitle = computed(() => props.message.chat_record ?
   ((props.message.text || '').split(/\r?\n/, 1)[0]?.trim() || '[聊天记录]') : '[合并转发]')
 const recordCount = computed(() => (props.message.text.match(/^=== 消息 \d+ ===$/gm) || []).length)
 const quoteName = computed(() => props.quoted?.user_name || props.message.reply?.user_name || '原消息')
+const labels = { image: '图片', video: '视频', voice: '语音', file: '文件' }
 const quotePreview = computed(() => {
+  const text = props.message.reply?.text?.trim()
+  if (text) return text
   const source = props.quoted
-  if (!source) return props.message.reply?.text || '引用了一条消息'
+  if (!source) return '引用了一条消息'
+  if (source.chat_record || source.text?.startsWith('[群聊的聊天记录]')) return '[群聊的聊天记录]'
   if (source.text) return source.text.replace(/\s+/g, ' ').slice(0, 60)
   if (source.forward) return '[合并转发]'
   const first = source.media?.[0]
-  return first?.type === 'file' ? `[文件] ${first.name || ''}`.trim() : '[媒体消息]'
+  if (!first) return '引用了一条消息'
+  return first.type === 'file' ? `[文件] ${first.name || ''}`.trim() : `[${labels[first.type] || '媒体'}]`
 })
-const labels = { image: '图片', video: '视频', voice: '语音', file: '文件' }
+
 async function imageError(index: number) {
   emit('beforeLayout')
   if (props.message.media[index]?.thumb && !original.value.has(index)) original.value = new Set([...original.value, index])

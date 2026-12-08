@@ -13,7 +13,7 @@ from hashlib import sha256
 from pathlib import Path
 from collections import deque
 from dataclasses import field, dataclass
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 from urllib.request import url2pathname
 
 from loguru import logger
@@ -236,6 +236,100 @@ def _format_segments(segments: list[Any]) -> tuple[str, list[dict[str, str]], di
     return "".join(parts).strip(), mentions, reply, forward
 
 
+_CHAT_RECORD_MARKERS = ("[群聊的聊天记录]", "[QQ用户的聊天记录]")
+
+
+def _chat_record_dump(text: str) -> bool:
+    """识别 QQ 引用里内联的聊天记录序列化文本。"""
+    text = text.strip()
+    return text.startswith("=== 消息 ") or any(marker in text for marker in _CHAT_RECORD_MARKERS)
+
+
+def _record_first_text(text: str) -> str:
+    """从聊天记录序列化文本里取第一条真实消息的正文。"""
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("[消息内容]"):
+            value = line[len("[消息内容]"):].strip()
+        elif line.startswith(
+            ("[消息类型]", "[关联消息]", "[发送者]", "[附件", "[群聊的聊天记录]", "[QQ用户的聊天记录]", "===", "---")
+        ):
+            continue
+        else:
+            value = line
+        if value and not _chat_record_dump(value):
+            return value[:200]
+    return ""
+
+
+def _quote_needle(text: str) -> str:
+    """从引用内容里取一段可用于反查原文的文本。"""
+    text = text.strip()
+    if not text:
+        return ""
+    if _chat_record_dump(text):
+        text = _record_first_text(text)
+    return text[:200] if len(text) >= 4 else ""
+
+
+def _attachment_label(text: str) -> str:
+    """从旧引用里的 <attachmentType="image/..."> 标记取媒体类型。"""
+    if not text.startswith('<attachmentType="'):
+        return ""
+    parts = text.split('"', 2)
+    kind = parts[1] if len(parts) >= 2 else ""
+    if kind.startswith("image/"):
+        return "[图片]"
+    if kind.startswith("video/"):
+        return "[视频]"
+    if kind.startswith(("audio/", "voice/")):
+        return "[语音]"
+    return "[文件]"
+
+
+def _quote_text(quoted: dict[str, Any]) -> str:
+    """引用块的一行展示文本；聊天记录取第一条正文，媒体取类型标签。"""
+    content = str(quoted.get("content") or "").strip()
+    if _chat_record_dump(content):
+        return _record_first_text(content) or "[群聊的聊天记录]"
+    if content:
+        if content.startswith("<faceType="):
+            return "[表情]"
+        if content.startswith("<attachmentType="):
+            return _attachment_label(content) or _quoted_label(quoted) or "[附件]"
+        return content[:200]
+    return _quoted_label(quoted)
+
+
+def _media_key(url: str) -> str:
+    """取 QQ 媒体 URL 里稳定的 fileid；rkey 会过期，不能用来匹配。"""
+    try:
+        query = parse_qs(urlparse(url).query)
+    except ValueError:
+        return ""
+    values = query.get("fileid") or ()
+    return values[0] if values else ""
+
+
+def _quoted_label(quoted: dict[str, Any]) -> str:
+    """引用没有可展示文本时，用附件类型生成兜底文案。"""
+    if _chat_record_dump(str(quoted.get("content") or "")):
+        return _record_first_text(str(quoted.get("content") or "")) or "[群聊的聊天记录]"
+    for attachment in quoted.get("attachments") or ():
+        if not isinstance(attachment, dict):
+            continue
+        kind = str(attachment.get("content_type") or "")
+        if kind.startswith("image/"):
+            return "[图片]"
+        if kind.startswith("video/"):
+            return "[视频]"
+        if kind.startswith(("audio/", "voice/")):
+            return "[语音]"
+        name = str(attachment.get("filename") or "").strip()
+        return f"[文件] {name}" if name else "[文件]"
+    return ""
+
+
 def _message_index(event: Event) -> str:
     """取 QQ 官方消息自身的 msg_idx，用来匹配引用索引。"""
     data = event.metadata.get("qq_data")
@@ -298,7 +392,17 @@ class HistoryStore:
         history = self._db
         for item in items:
             reply = item.get("reply")
-            if not isinstance(reply, dict) or reply.get("text"):
+            if not isinstance(reply, dict):
+                continue
+            text = str(reply.get("text") or "")
+            if _chat_record_dump(text):
+                # 旧记录里存的是聊天记录序列化文本，展示时取第一条正文。
+                reply["text"] = _record_first_text(text) or "[群聊的聊天记录]"
+            elif text.startswith("<attachmentType="):
+                reply["text"] = _attachment_label(text) or "[附件]"
+            elif text.startswith("<faceType="):
+                reply["text"] = "[表情]"
+            if reply.get("text"):
                 continue
             index = str(reply.get("index") or "")
             message_id = str(reply.get("message_id") or "")
@@ -591,14 +695,65 @@ class HistoryStore:
             return "[图片]"
         return ""
 
-    def _reply_from_cache(self, key: tuple[str, str, str, str], reply: Any) -> Any:
-        """从同会话的近期缓存或持久历史补全引用摘要。"""
+    def _recent_items(self, key: tuple[str, str, str, str]) -> list[dict[str, Any]]:
+        """按新到旧返回当前会话最近写入的内存消息快照。"""
+        with self._lock:
+            pending = [item for item_key, item in getattr(self._batch, "records", []) if item_key == key]
+            buckets = [pending, self._messages.get(key)]
+            return [item for bucket in buckets if bucket for item in reversed(bucket)]
+
+    def _resolve_quoted(
+        self, key: tuple[str, str, str, str], quoted: dict[str, Any], before: int
+    ) -> dict[str, Any] | None:
+        """索引对不上时，用引用附件的 fileid 或引用正文反查原消息；只接受唯一命中。"""
+        matches: dict[tuple[str, str, int], dict[str, Any]] = {}
+
+        def remember(item: dict[str, Any]) -> None:
+            matches[(str(item.get("message_id") or ""), str(item.get("msg_idx") or ""),
+                     int(item.get("created_at") or 0))] = item
+
+        attachments = quoted.get("attachments")
+        for attachment in attachments if isinstance(attachments, list) else ():
+            if not isinstance(attachment, dict):
+                continue
+            fileid = _media_key(str(attachment.get("url") or ""))
+            if not fileid:
+                continue
+            for item in self._recent_items(key):
+                if int(item.get("created_at") or 0) > before:
+                    continue
+                media = item.get("media") or ()
+                if any(
+                    isinstance(value, dict) and _media_key(str(value.get("src") or "")) == fileid
+                    for value in media
+                ):
+                    remember(item)
+            for item in self._db.find_by_media(key, fileid, before):
+                remember(item)
+        if len(matches) == 1:
+            return next(iter(matches.values()))
+        if matches:
+            return None
+
+        needle = _quote_needle(str(quoted.get("content") or ""))
+        if needle:
+            for item in self._recent_items(key):
+                if int(item.get("created_at") or 0) > before:
+                    continue
+                if needle in str(item.get("text") or ""):
+                    remember(item)
+            for item in self._db.find_by_text(key, needle, before):
+                remember(item)
+        return next(iter(matches.values())) if len(matches) == 1 else None
+
+    def _match_reply(self, key: tuple[str, str, str, str], reply: Any) -> dict[str, Any] | None:
+        """按消息 ID 或引用索引精确匹配原消息。"""
         if not isinstance(reply, dict):
-            return reply
+            return None
         index = str(reply.get("index") or "")
         message_id = str(reply.get("message_id") or "")
         if not index and not message_id:
-            return reply
+            return None
         with self._lock:
             pending = [item for item_key, item in getattr(self._batch, "records", []) if item_key == key]
             buckets = [pending, self._messages.get(key)]
@@ -609,20 +764,24 @@ class HistoryStore:
                     matched = (index and item.get("msg_idx") == index) or (
                         message_id and item.get("message_id") == message_id
                     )
-                    if not matched:
-                        continue
-                    updated = dict(reply)
-                    preview = self._message_preview(item)
-                    if preview:
-                        updated["text"] = preview
-                    if item.get("user_name") and not updated.get("user_name"):
-                        updated["user_name"] = item["user_name"]
-                    return updated
-        item = self._db.find_reply(key, message_id, index)
-        if item is not None:
-            return {**reply, "text": self._message_preview(item),
-                    "user_name": reply.get("user_name") or item.get("user_name", "")}
-        return reply
+                    if matched:
+                        return item
+        return self._db.find_reply(key, message_id, index)
+
+    def _reply_from_cache(self, key: tuple[str, str, str, str], reply: Any) -> Any:
+        """从同会话的近期缓存或持久历史补全引用摘要。"""
+        if not isinstance(reply, dict):
+            return reply
+        item = self._match_reply(key, reply)
+        if item is None:
+            return reply
+        updated = dict(reply)
+        preview = self._message_preview(item)
+        if preview and not updated.get("text"):
+            updated["text"] = preview
+        if item.get("user_name") and not updated.get("user_name"):
+            updated["user_name"] = item["user_name"]
+        return updated
 
     def _record(self, event: Event) -> None:
         if event.event_type == "message_deleted" and event.message_id:
@@ -655,10 +814,9 @@ class HistoryStore:
             reply.setdefault("message_id", event.reply.message_id if event.reply is not None else "")
             if quoted.get("msg_idx") is not None:
                 reply["index"] = str(quoted["msg_idx"])
-            if not reply.get("text"):
-                content = quoted.get("content")
-                if isinstance(content, str) and content.strip():
-                    reply["text"] = content.strip()[:200]
+            text = _quote_text(quoted)
+            if text:
+                reply["text"] = text
             if not reply.get("user_name"):
                 author = quoted.get("author")
                 if isinstance(author, dict):
@@ -669,9 +827,21 @@ class HistoryStore:
         if isinstance(reply_index, str) and reply_index and isinstance(reply, dict):
             # 非 103 的 QQ 引用只有索引，没有内联原文；读取时按 msg_idx 查历史。
             reply.setdefault("index", reply_index)
-        reply = self._reply_from_cache(
-            (event.platform, event.bot_id, kind, target_id), reply
-        )
+        key = (event.platform, event.bot_id, kind, target_id)
+        exact = self._match_reply(key, reply)
+        reply = self._reply_from_cache(key, reply)
+        if isinstance(quoted, dict) and isinstance(reply, dict) and exact is None:
+            # QQ 的引用索引可能和原消息 msg_idx 不一致；按附件 fileid 或原文兜底。
+            resolved = self._resolve_quoted(key, quoted, created)
+            if resolved is not None:
+                reply["index"] = str(resolved.get("msg_idx") or reply.get("index") or "")
+                reply["message_id"] = str(resolved.get("message_id") or reply.get("message_id") or "")
+                if not reply.get("user_name"):
+                    reply["user_name"] = str(resolved.get("user_name") or "")
+                if not reply.get("text"):
+                    preview = self._message_preview(resolved)
+                    if preview:
+                        reply["text"] = preview
         images = 0
         media: list[Any] = []
         for segment in event.message.segments:
