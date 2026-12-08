@@ -497,13 +497,18 @@ def parse_event(payload: dict, *, bot_id: str, bot_user_id: str = "", bot_userna
         if not isinstance(reference, dict):
             raise ValueError("QQ 引用信息无效")
         reply = ReplyTarget((reference.get("message_id")))
+    scene = data.get("message_scene") or {}
+    ext = scene.get("ext") if isinstance(scene, dict) else None
+    if ext is not None and not isinstance(ext, list):
+        raise ValueError("QQ 引用消息结构无效")
+    ext = ext or []
+    reference_index = _ext_index(ext, "ref_msg_idx")
+    if reference_index is not None:
+        metadata["qq_reply_index"] = reference_index
     if data.get("message_type") == 103:
-        scene = data.get("message_scene") or {}
         elements = data.get("msg_elements") or []
-        ext = scene.get("ext") or []
-        if not isinstance(ext, list) or not isinstance(elements, list):
+        if not isinstance(elements, list):
             raise ValueError("QQ 引用消息结构无效")
-        reference_index = _ext_index(ext, "ref_msg_idx")
         current_index = _ext_index(ext, "msg_idx")
         if current_index is None and data.get("msg_idx") is not None:
             current_index = str(data["msg_idx"])
@@ -543,6 +548,10 @@ def parse_event(payload: dict, *, bot_id: str, bot_user_id: str = "", bot_userna
         elif reference_index is not None and reply is None:
             # QQ 可能只给引用索引，不回传 msg_elements；缓存仍能补出原文。
             reply = ReplyTarget(reference_index)
+    elif reference_index is not None and reply is None:
+        # 非 103 事件（如全量群消息）也可能带 ref_msg_idx，但没有内联原文；
+        # 先记下索引，由历史库按 msg_idx 补全。
+        reply = ReplyTarget(reference_index)
     if target.kind == "group":
         _log_reply_shape(bot_id, event_type, data, message, reply)
     if target.kind == "group" and event_type != "GROUP_AT_MESSAGE_CREATE":

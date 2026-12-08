@@ -303,6 +303,25 @@ class HistoryStoreTests(unittest.TestCase):
         self.assertEqual(item["reply"]["text"], "被引用原文")
         self.assertEqual(item["reply"]["user_name"], "作者")
 
+    def test_reply_index_without_inline_element_uses_history(self) -> None:
+        self.store._record(
+            replace(
+                group_event("m24", text="被引用的原文", user_name="甲"),
+                metadata={"qq_data": {"message_scene": {"ext": ["msg_idx=IDX_A"]}}},
+            )
+        )
+        self.store._record(
+            replace(
+                group_event("m25", text="回复"),
+                reply=ReplyTarget("IDX_A"),
+                metadata={"qq_reply_index": "IDX_A"},
+            )
+        )
+        reply = self.store.messages("onebot11", "100", "300")[0]["reply"]
+        self.assertEqual(reply["index"], "IDX_A")
+        self.assertEqual(reply["text"], "被引用的原文")
+        self.assertEqual(reply["user_name"], "甲")
+
     def test_prune_media_cache_keeps_only_referenced_files(self) -> None:
         from unittest.mock import patch
 

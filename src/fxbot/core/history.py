@@ -665,6 +665,10 @@ class HistoryStore:
                     name = author.get("username")
                     if isinstance(name, str) and name:
                         reply["user_name"] = name
+        reply_index = event.metadata.get("qq_reply_index")
+        if isinstance(reply_index, str) and reply_index and isinstance(reply, dict):
+            # 非 103 的 QQ 引用只有索引，没有内联原文；读取时按 msg_idx 查历史。
+            reply.setdefault("index", reply_index)
         reply = self._reply_from_cache(
             (event.platform, event.bot_id, kind, target_id), reply
         )

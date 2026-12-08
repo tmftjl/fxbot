@@ -187,6 +187,17 @@ class QQCodecTests(unittest.TestCase):
         event = parse_event(source, bot_id=APP_ID)
         self.assertEqual(event.metadata["qq_message_type"], 102)
 
+    def test_group_quote_without_elements_exposes_reference_index(self):
+        source = payload("GROUP_MESSAGE_CREATE", content="回复")
+        source["d"].update(
+            message_type=0,
+            message_scene={"source": "test", "ext": ["msg_idx=IDX_SELF", "ref_msg_idx=IDX_QUOTED"]},
+        )
+        event = parse_event(source, bot_id=APP_ID)
+        self.assertEqual(event.reply.message_id, "IDX_QUOTED")
+        self.assertEqual(event.metadata["qq_reply_index"], "IDX_QUOTED")
+        self.assertIsNone(event.metadata.get("qq_reply"))
+
     def test_duplicated_chat_record_content_is_collapsed(self):
         content = (
             "[群聊的聊天记录]\n"
