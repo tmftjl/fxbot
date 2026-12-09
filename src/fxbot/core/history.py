@@ -838,9 +838,9 @@ class HistoryStore:
             reply.setdefault("message_id", event.reply.message_id if event.reply is not None else "")
             if quoted.get("msg_idx") is not None:
                 reply["index"] = str(quoted["msg_idx"])
-            text = _quote_text(quoted)
-            if text:
-                reply["text"] = text
+            quote_text = _quote_text(quoted)
+            if quote_text:
+                reply["text"] = quote_text
             if not reply.get("user_name"):
                 author = quoted.get("author")
                 if isinstance(author, dict):

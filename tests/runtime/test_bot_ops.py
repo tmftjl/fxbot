@@ -322,6 +322,23 @@ class HistoryStoreTests(unittest.TestCase):
         self.assertEqual(reply["text"], "被引用的原文")
         self.assertEqual(reply["user_name"], "甲")
 
+    def test_quote_preview_does_not_replace_message_text(self) -> None:
+        event = replace(
+            group_event("m30", text="这么好玩吗"),
+            reply=ReplyTarget("REFIDX_IMG", "1", "神上园凛"),
+            metadata={
+                "qq_reply": {
+                    "content": "",
+                    "attachments": [{"content_type": "image/jpeg", "url": "https://x/y"}],
+                },
+                "qq_reply_index": "REFIDX_IMG",
+            },
+        )
+        self.store._record(event)
+        item = self.store.messages("onebot11", "100", "300")[0]
+        self.assertEqual(item["text"], "这么好玩吗")
+        self.assertEqual(item["reply"]["text"], "[图片]")
+
     def test_chat_record_quote_is_labeled(self) -> None:
         content = (
             "=== 消息 1 ===\n[消息内容] [群聊的聊天记录]\n[消息类型] 引用消息\n[关联消息]\n"
