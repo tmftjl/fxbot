@@ -43,6 +43,8 @@ class QQEventStream:
     def start(self, close):
         if self.closed or self._started:
             raise RuntimeError("QQ 事件流不能重复启动")
+        if self.bot_username:
+            self.client.bot_name = self.bot_username
         self.application.register(self.client, close=close)
         self._started = True
         if self._info_task is None or self._info_task.done():
@@ -75,6 +77,8 @@ class QQEventStream:
                     profile = await self.client.api.request("GET", "/users/@me")
                     self.bot_user_id = User.model_validate(profile).id
                     self.bot_username = profile.get("username")
+                    if self.bot_username:
+                        self.client.bot_name = self.bot_username
                     event = parse_event(
                         payload, bot_id=self.client.bot_id, bot_user_id=self.bot_user_id, bot_username=self.bot_username
                     )

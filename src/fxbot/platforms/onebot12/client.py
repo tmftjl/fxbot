@@ -30,6 +30,7 @@ class OneBot12Client:
         self.bot_id = _text(bot_id)
         self.upstream_platform = _text(platform)
         self.platform = f"onebot12.{platform}"
+        self.bot_name = ""
         self._sender = sender
         self.message_transform = lambda target, message: message
         self.capabilities = (

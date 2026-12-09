@@ -34,6 +34,7 @@ class OneBot11Client:
     def __init__(self, bot_id: str, sender: ActionSender, *, file_uploader: FileUploader | None = None) -> None:
         """绑定连接身份和动作传输函数。"""
         self.bot_id = _id(bot_id)
+        self.bot_name = ""
         self._sender = sender
         self.message_transform = lambda target, message: message
         self._file_uploader = file_uploader

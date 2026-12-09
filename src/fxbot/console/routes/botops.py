@@ -352,20 +352,45 @@ async def _bot_avatar(bot: Any, token: str, refresh: bool = False) -> str:
     return f"/fxbot/botops/proxy?src={quote(source, safe='')}&token={token}"
 
 
+async def _bot_name(bot: Any) -> str:
+    """取 Bot 自己的昵称；优先使用连接时缓存的名称。"""
+    name = str(getattr(bot, "bot_name", "") or "")
+    if name:
+        return name
+    try:
+        if bot.platform == "qq":
+            me = getattr(getattr(bot, "actions", None), "me", None)
+            data = await asyncio.wait_for(me(), timeout=5) if callable(me) else None
+            name = str(data.get("username") or "") if isinstance(data, dict) else ""
+        elif bot.platform.startswith("onebot11"):
+            data = await asyncio.wait_for(bot.call("get_login_info"), timeout=5)
+            name = str(data.get("nickname") or "") if isinstance(data, dict) else ""
+        elif bot.platform.startswith("onebot12"):
+            data = await asyncio.wait_for(bot.call("get_self_info"), timeout=5)
+            name = str(data.get("user_name") or data.get("nickname") or "") if isinstance(data, dict) else ""
+    except Exception:
+        name = ""
+    if name:
+        bot.bot_name = name
+    return name
+
+
 @router.get("/bots")
 async def list_bots(request: Request, refresh: bool = False) -> dict[str, list[dict[str, Any]]]:
-    """列出在线 Bot、可用操作能力与 Bot 自己的头像。"""
+    """列出在线 Bot、可用操作能力、昵称与 Bot 自己的头像。"""
     token = get_console_token()
     online = runtime_for(request).application.bots
     avatars = await asyncio.gather(*(_bot_avatar(bot, token, refresh) for bot in online))
+    names = await asyncio.gather(*(_bot_name(bot) for bot in online))
     bots = [
         {
             "platform": bot.platform,
             "bot_id": bot.bot_id,
+            "name": name,
             "avatar": avatar,
             "capabilities": _capabilities(bot),
         }
-        for bot, avatar in zip(online, avatars, strict=True)
+        for bot, avatar, name in zip(online, avatars, names, strict=True)
     ]
     return {"bots": bots}
 

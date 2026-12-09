@@ -125,6 +125,8 @@ class QQGateway:
             )
         self._event_stream.bot_user_id = self._bot_user_id
         self._event_stream.bot_username = self._bot_username
+        if self._bot_username:
+            self._event_stream.client.bot_name = self._bot_username
         self._event_stream.start(self.close)
         self._stream = self._event_stream
 

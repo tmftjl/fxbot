@@ -72,6 +72,13 @@ class FakeQQGroupsBot(FakeQQBot):
         return [{"group_id": "G1", "group_name": "适配器群名"}]
 
 
+class FakeNamedBot(FakeBot):
+    async def call(self, action, **params):
+        if action == "get_login_info":
+            return {"user_id": "100", "nickname": "测试机器人"}
+        raise AssertionError(action)
+
+
 def request_for(bot: FakeBot, store: BotOpsStore, history: HistoryStore) -> SimpleNamespace:
     services = SimpleNamespace(
         application=SimpleNamespace(bots=(bot,)),
@@ -91,6 +98,11 @@ class BotOpsRouteTests(unittest.IsolatedAsyncioTestCase):
     async def _record_sent(self, bot: FakeBot) -> None:
         call = next(item for item in reversed(bot.calls) if item[0] == "send")
         await self.history.record_send(bot, call[1], call[2], {"message_id": "out-1"})
+
+    async def test_bot_list_includes_own_nickname(self) -> None:
+        request = request_for(FakeNamedBot(), self.store, self.history)
+        data = await botops.list_bots(request)
+        self.assertEqual(data["bots"][0]["name"], "测试机器人")
 
     async def test_send_records_outbound_message(self) -> None:
         bot = FakeBot()

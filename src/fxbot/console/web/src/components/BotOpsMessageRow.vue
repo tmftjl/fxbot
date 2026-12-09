@@ -36,7 +36,13 @@ const initial = computed(() => ((props.message.user_name || props.message.user_i
 const recordTitle = computed(() => props.message.chat_record ?
   ((props.message.text || '').split(/\r?\n/, 1)[0]?.trim() || '[聊天记录]') : '[合并转发]')
 const recordCount = computed(() => (props.message.text.match(/^=== 消息 \d+ ===$/gm) || []).length)
-const quoteName = computed(() => props.quoted?.user_name || props.message.reply?.user_name || '原消息')
+const quoteName = computed(() => {
+  const quoted = props.quoted
+  if (quoted?.direction === 'out') return props.bot?.name || quoted.user_name || '机器人'
+  const replyName = props.message.reply?.user_name
+  if (replyName === '控制台' || replyName === 'Bot') return props.bot?.name || replyName
+  return quoted?.user_name || replyName || '原消息'
+})
 const labels = { image: '图片', video: '视频', voice: '语音', file: '文件' }
 const quotePreview = computed(() => {
   const text = props.message.reply?.text?.trim()

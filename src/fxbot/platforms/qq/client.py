@@ -71,6 +71,7 @@ class QQClient:
 
     def __init__(self, app_id: str, api: QQHTTP, *, available=None, sequences=None) -> None:
         self.bot_id = app_id
+        self.bot_name = ""
         self.api = api
         self.actions = QQActions(self._request, self._put_upload)
         self.groups = QQGroupDirectory(app_id)

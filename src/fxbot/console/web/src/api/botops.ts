@@ -14,6 +14,7 @@ export interface BotOpsCapabilities {
 export interface BotOpsBot {
   platform: string
   bot_id: string
+  name?: string
   avatar: string
   capabilities: BotOpsCapabilities
 }
