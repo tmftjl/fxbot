@@ -1469,7 +1469,8 @@ class NativePluginWebSocketTests(unittest.TestCase):
                                 {"type": "text", "data": {"text": " 60秒"}},
                             ],
                             [
-                                *(["get_group_member_info"] * 3),
+                                # 操作者角色取事件里的 sender.role，只查 Bot 和目标成员。
+                                *(["get_group_member_info"] * 2),
                                 "set_group_ban",
                                 "send_group_msg",
                             ],

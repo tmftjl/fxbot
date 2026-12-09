@@ -47,15 +47,24 @@ class GroupAdminService:
         own = await bot.capabilities.require(Capability.GROUP_ROLE).member_role(event.target.target_id, bot.bot_id)
         if own not in {"owner", "admin"}:
             raise Rejected("Bot 没有群管理权限")
-        operator = await bot.capabilities.require(Capability.GROUP_ROLE).member_role(
-            event.target.target_id, event.user_id
-        )
+        # 操作者角色优先用平台随事件下发的身份，避免额外调用成员信息接口。
+        operator = event.metadata.get("sender_role")
         if operator not in {"owner", "admin", "member"}:
-            raise Rejected("无法确认操作者身份")
+            if event.platform == "qq":
+                operator = "member"
+            else:
+                operator = await bot.capabilities.require(Capability.GROUP_ROLE).member_role(
+                    event.target.target_id, event.user_id
+                )
+                if operator not in {"owner", "admin", "member"}:
+                    raise Rejected("无法确认操作者身份")
         privileged = self.protected(event.target, event.user_id)
         if not self_action and not privileged and operator not in {"owner", "admin"}:
             raise Rejected("操作者没有群管理权限")
-        if user_id:
+        if user_id and not self_action and self.protected(event.target, user_id):
+            raise Rejected("该用户受保护，不能执行该操作")
+        if user_id and event.platform != "qq":
+            # QQ 官方成员信息接口可能未开通；目标能否操作交给平台接口判定。
             target_role = await bot.capabilities.require(Capability.GROUP_ROLE).member_role(
                 event.target.target_id, user_id
             )
@@ -63,8 +72,6 @@ class GroupAdminService:
                 raise Rejected("无法确认目标成员身份，未执行操作")
             if target_role == "owner":
                 raise Rejected("不能对群主执行该操作")
-            if not self_action and self.protected(event.target, user_id):
-                raise Rejected("该用户受保护，不能执行该操作")
             if target_role == "admin" and (
                 own != "owner" or (operator != "owner" and not privileged and not self_action)
             ):
