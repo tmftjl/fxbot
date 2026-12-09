@@ -219,7 +219,7 @@ class NativePluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("group_admin:mute_member", result.handled)
         self.assertEqual(self.mutations()[0][1]["duration"], 600)
         sent = [params for action, params in self.calls if action == "send_group_msg"]
-        self.assertEqual(sent[-1]["message"][0]["data"]["text"], "禁言 400成功")
+        self.assertEqual(sent[-1]["message"][0]["data"]["text"], "禁言成功")
 
     async def test_recall_success_deletes_command_without_reply(self):
         self.auth.guard = lambda feature: AsyncMock(return_value=True)
@@ -1455,7 +1455,6 @@ class NativePluginWebSocketTests(unittest.TestCase):
                             [
                                 *(["get_group_member_info"] * 3),
                                 "set_group_ban",
-                                "get_group_member_info",
                                 "send_group_msg",
                             ],
                         ),

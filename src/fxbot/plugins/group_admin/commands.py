@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-import asyncio
 
 from loguru import logger
 
@@ -39,52 +38,12 @@ def targets(context: HandlerContext, argument: str) -> list[str]:
     return list(dict.fromkeys(mentions or re.findall(r"(?<!\d)\d{5,}(?!\d)", argument)))
 
 
-def _result_line(action: str, user: str, name: str, result) -> str:
-    """把群管结果写成“操作 昵称(账号)成功/失败：原因”。"""
+def _result_line(action: str, result) -> str:
+    """把群管结果写成“操作成功/失败：原因”，不回显目标昵称和账号。"""
     verb = _ACTION_VERBS.get(action, "操作")
-    if user:
-        label = user if not name or name == user else f"{name}({user})"
-        who = f" {label}"
-    else:
-        who = ""
     if result.success:
-        return f"{verb}{who}成功"
-    return f"{verb}{who}失败：{result.message}"
-
-
-async def _display_names(bot, event, users: list[str]) -> dict[str, str]:
-    """优先使用消息或引用里的昵称，缺失时查询成员信息。"""
-    names: dict[str, str] = {}
-    for segment in (event.original_message or event.message).segments:
-        if segment.type != "mention":
-            continue
-        user = segment.data.get("user_id")
-        name = segment.data.get("name")
-        if user is not None and isinstance(name, str) and name:
-            names.setdefault(str(user), name)
-    if event.reply is not None and event.reply.user_id:
-        names.setdefault(str(event.reply.user_id), event.reply.user_name or "")
-    if event.user_id and event.user_name:
-        names.setdefault(str(event.user_id), event.user_name)
-    unique = [user for user in dict.fromkeys(users) if user]
-    if not unique:
-        return names
-    if Capability.MEMBER_LOOKUP not in bot.capabilities:
-        return names
-    lookup = bot.capabilities.require(Capability.MEMBER_LOOKUP)
-
-    async def resolve(user: str) -> tuple[str, str]:
-        if names.get(user):
-            return user, names[user]
-        try:
-            return user, await lookup.member_name(event.target.target_id, user)
-        except (ActionFailed, UnsupportedCapability, TimeoutError, OSError, ValueError):
-            return user, ""
-
-    for user, name in await asyncio.gather(*(resolve(user) for user in unique)):
-        if name:
-            names[user] = name
-    return names
+        return f"{verb}成功"
+    return f"{verb}失败：{result.message}"
 
 
 _ACTION_VERBS = {
@@ -215,13 +174,7 @@ class GroupCommands:
                 except (ActionFailed, UnsupportedCapability, TimeoutError, OSError, ValueError):
                     logger.opt(exception=True).warning("[group_admin] 撤回 #撤回 命令消息失败")
             await context.finish()
-        names = await _display_names(bot, event, users)
-        await context.finish(
-            "\n".join(
-                _result_line(action, user, names.get(user, ""), result)
-                for user, result in zip(users, results, strict=True)
-            )
-        )
+        await context.finish("\n".join(_result_line(action, result) for result in results))
 
 
 mute_member_matcher = on_regex(
