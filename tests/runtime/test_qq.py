@@ -697,6 +697,11 @@ class QQClientTests(unittest.IsolatedAsyncioTestCase):
             reset_event(token)
         self.assertEqual(self.api.request.await_args.args, ("DELETE", "/v2/groups/GROUP_OPENID/messages/MEMBER_MSG"))
 
+    async def test_recall_with_explicit_target_does_not_need_event(self):
+        target = SessionTarget("qq", APP_ID, "group", "OTHER_GROUP")
+        await self.bot.delete_message("MEMBER_MSG", target=target)
+        self.assertEqual(self.api.request.await_args.args, ("DELETE", "/v2/groups/OTHER_GROUP/messages/MEMBER_MSG"))
+
     async def test_recall_without_conversation_context_is_unsupported(self):
         with self.assertRaises(UnsupportedCapability):
             await self.bot.delete_message("MEMBER_MSG")

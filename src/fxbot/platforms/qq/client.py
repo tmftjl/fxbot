@@ -429,12 +429,12 @@ class QQClient:
         return QuotedMessage(message_id, sender, name, message)
 
     def can_recall(self, message_id: str) -> bool:
-        """只有当前连接发送缓存里的消息才能撤回。"""
-        return message_id in self._sent
+        """QQ 官方由平台判定撤回权限，控制台不再提前隐藏按钮。"""
+        return bool(message_id)
 
-    async def delete_message(self, message_id: str):
-        """撤回消息：发送缓存能定位会话时直接用，否则用当前事件所在会话。"""
-        location = self._sent.get(message_id)
+    async def delete_message(self, message_id: str, target: SessionTarget | None = None):
+        """撤回消息：显式目标优先，其次发送缓存，最后当前事件所在会话。"""
+        location = self._target(target) if target is not None else self._sent.get(message_id)
         if location is None:
             try:
                 runtime = current_event_context()

@@ -8,7 +8,7 @@ import unittest
 from types import SimpleNamespace
 from pathlib import Path
 
-from fxbot.core.types import UnsupportedCapability
+from fxbot.core import SessionTarget
 from fxbot.core.history import HistoryStore
 from fxbot.console.routes import botops
 from fxbot.runtime.bot_ops import BotOpsStore
@@ -43,8 +43,8 @@ class FakeBot:
     async def set_whole_ban(self, group_id, *, enabled):
         self.calls.append(("whole_ban", group_id, enabled))
 
-    async def delete_message(self, message_id):
-        self.calls.append(("recall", message_id))
+    async def delete_message(self, message_id, target=None):
+        self.calls.append(("recall", message_id, target))
 
 
 class FakeQQBot(FakeBot):
@@ -56,12 +56,10 @@ class FakeQQBot(FakeBot):
         self.sent: set[str] = set()
 
     def can_recall(self, message_id):
-        return message_id in self.sent
+        return bool(message_id)
 
-    async def delete_message(self, message_id):
-        if message_id not in self.sent:
-            raise UnsupportedCapability("只有本客户端发送的消息")
-        self.calls.append(("recall", message_id))
+    async def delete_message(self, message_id, target=None):
+        self.calls.append(("recall", message_id, target))
 
     async def get_groups(self):
         raise AssertionError("QQ 官方没有群列表接口")
@@ -239,31 +237,27 @@ class BotOpsRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(("kick", "300", "1", True), bot.calls)
         self.assertIn(("whole_ban", "300", True), bot.calls)
 
-    async def test_qq_recall_without_client_cache_is_rejected(self) -> None:
-        from fastapi import HTTPException
-
+    async def test_qq_recall_without_client_cache_uses_explicit_target(self) -> None:
         bot = FakeQQBot()
         self.history.record_outbound("qq", "102445077", "OPENID", message_id="m1", text="测试")
-        with self.assertRaises(HTTPException) as raised:
-            await botops.run_action(
-                request_for(bot, self.store, self.history),
-                {
-                    "platform": "qq",
-                    "bot_id": "102445077",
-                    "action": "recall",
-                    "group_id": "OPENID",
-                    "message_id": "m1",
-                },
-            )
-        self.assertEqual(raised.exception.status_code, 409)
-        self.assertEqual(self.history.messages("qq", "102445077", "OPENID")[0]["recalled"], 0)
+        await botops.run_action(
+            request_for(bot, self.store, self.history),
+            {
+                "platform": "qq",
+                "bot_id": "102445077",
+                "action": "recall",
+                "group_id": "OPENID",
+                "message_id": "m1",
+            },
+        )
+        target = SessionTarget("qq", "102445077", "group", "OPENID")
+        self.assertIn(("recall", "m1", target), bot.calls)
+        self.assertEqual(self.history.messages("qq", "102445077", "OPENID")[0]["recalled"], 1)
 
-    async def test_qq_incoming_message_cannot_be_recalled(self) -> None:
+    async def test_qq_incoming_message_can_be_recalled_with_explicit_target(self) -> None:
         from datetime import datetime, timezone
 
-        from fastapi import HTTPException
-
-        from fxbot.core import Event, Message, SessionTarget
+        from fxbot.core import Event, Message
 
         bot = FakeQQBot()
         self.history._record(
@@ -280,20 +274,19 @@ class BotOpsRouteTests(unittest.IsolatedAsyncioTestCase):
                 occurred_at=datetime.now(timezone.utc),
             )
         )
-        with self.assertRaises(HTTPException) as raised:
-            await botops.run_action(
-                request_for(bot, self.store, self.history),
-                {
-                    "platform": "qq",
-                    "bot_id": "102445077",
-                    "action": "recall",
-                    "group_id": "OPENID",
-                    "message_id": "in-1",
-                },
-            )
-        self.assertEqual(raised.exception.status_code, 409)
-        self.assertNotIn(("recall", "in-1"), bot.calls)
-        self.assertEqual(self.history.messages("qq", "102445077", "OPENID")[0]["recalled"], 0)
+        await botops.run_action(
+            request_for(bot, self.store, self.history),
+            {
+                "platform": "qq",
+                "bot_id": "102445077",
+                "action": "recall",
+                "group_id": "OPENID",
+                "message_id": "in-1",
+            },
+        )
+        target = SessionTarget("qq", "102445077", "group", "OPENID")
+        self.assertIn(("recall", "in-1", target), bot.calls)
+        self.assertEqual(self.history.messages("qq", "102445077", "OPENID")[0]["recalled"], 1)
 
     async def test_private_send_and_recall_use_private_route(self) -> None:
         bot = FakeQQBot()
@@ -324,7 +317,9 @@ class BotOpsRouteTests(unittest.IsolatedAsyncioTestCase):
                 "message_id": result["message_id"],
             },
         )
-        self.assertIn(("recall", result["message_id"]), bot.calls)
+        self.assertIn(
+            ("recall", result["message_id"], SessionTarget("qq", "102445077", "private", "OPENID-1")), bot.calls
+        )
         self.assertEqual(messages[0]["recalled"], 0)
         self.assertEqual(self.history.messages("qq", "102445077", "OPENID-1", kind="private")[0]["recalled"], 1)
 
@@ -332,11 +327,10 @@ class BotOpsRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(botops._capabilities(FakeBot())["recall"])
         self.assertTrue(botops._capabilities(FakeQQBot())["recall"])
 
-    def test_can_recall_uses_client_cache(self) -> None:
+    def test_can_recall_uses_client_capability(self) -> None:
         qq = FakeQQBot()
-        qq.sent.add("m1")
         self.assertTrue(botops._can_recall(qq, {"message_id": "m1", "recalled": 0}))
-        self.assertFalse(botops._can_recall(qq, {"message_id": "m2", "recalled": 0}))
+        self.assertFalse(botops._can_recall(qq, {"message_id": "", "recalled": 0}))
         self.assertFalse(botops._can_recall(qq, {"message_id": "m1", "recalled": 1}))
         self.assertTrue(botops._can_recall(FakeBot(), {"message_id": "m9", "recalled": 0}))
 

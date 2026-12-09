@@ -222,8 +222,8 @@ class OneBot11Client:
         """OneBot 的撤回权限由协议端判定，这里只要求有消息 ID。"""
         return bool(message_id)
 
-    async def delete_message(self, message_id: str) -> Any:
-        """撤回指定消息。"""
+    async def delete_message(self, message_id: str, target: SessionTarget | None = None) -> Any:
+        """撤回指定消息；会话由协议端按消息 ID 识别，target 仅保持接口一致。"""
         return await self.call("delete_msg", message_id=int(_id(message_id, positive=False)))
 
     async def get_user(self, user_id: str) -> dict[str, Any]:

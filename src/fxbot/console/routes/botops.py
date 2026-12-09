@@ -172,7 +172,7 @@ def _capabilities(bot: Any) -> dict[str, bool]:
         "leave": callable(getattr(bot, "leave_group", None)),
         "manage": callable(getattr(bot, "ban", None)) and callable(getattr(bot, "kick", None)),
         "whole_ban": callable(getattr(bot, "set_whole_ban", None)),
-        # 撤回依赖客户端的发送缓存；QQ 官方只能撤回本连接刚发出的消息。
+        # 撤回能力由平台接口和当前身份判定，控制台只负责带上会话目标。
         "recall": callable(getattr(bot, "delete_message", None)),
     }
 
@@ -835,15 +835,12 @@ async def send_message(request: Request, payload: dict[str, Any]) -> dict[str, A
     return {"ok": True, "message_id": message_id}
 
 
-async def _recall(bot: Any, message_id: str) -> None:
-    """撤回本连接发送的消息；QQ 官方没有发送缓存时走不了群消息接口。"""
+async def _recall(bot: Any, message_id: str, target: SessionTarget) -> None:
+    """把消息所在会话显式交给平台客户端；能否撤回由平台判定。"""
     try:
-        await bot.delete_message(message_id)
+        await bot.delete_message(message_id, target=target)
     except UnsupportedCapability:
-        raise HTTPException(
-            status_code=409,
-            detail="QQ 官方只能撤回当前连接刚发送的消息；重启或超时后无法撤回",
-        ) from None
+        raise HTTPException(status_code=409, detail="当前 Bot 不支持撤回该消息") from None
 
 
 @router.post("/action")
@@ -895,10 +892,8 @@ async def run_action(request: Request, payload: dict[str, Any]) -> dict[str, Any
             message_id = str(payload.get("message_id") or "").strip()
             if not target_id or not message_id:
                 raise HTTPException(status_code=400, detail="缺少会话 ID 或消息 ID")
-            direction = await asyncio.to_thread(history.message_direction, platform, bot_id, message_id)
-            if platform == "qq" and direction != "out":
-                raise HTTPException(status_code=409, detail="QQ 官方 Bot 只能撤回自己发送的消息")
-            await _recall(bot, message_id)
+            target = SessionTarget(platform, bot_id, kind, target_id)
+            await _recall(bot, message_id, target)
             await asyncio.to_thread(history.mark_recalled, platform, bot_id, message_id)
         else:
             raise HTTPException(status_code=400, detail=f"未知操作: {action}")

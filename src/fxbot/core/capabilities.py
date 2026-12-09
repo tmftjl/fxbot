@@ -71,7 +71,7 @@ class Moderation(MemberModeration, Protocol):
 
 
 class Recall(Protocol):
-    async def delete_message(self, message_id: str) -> Any: ...
+    async def delete_message(self, message_id: str, target: SessionTarget | None = None) -> Any: ...
 
 
 class Essence(Protocol):
