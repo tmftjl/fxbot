@@ -7,3 +7,6 @@ class BotOffline(ConnectionError):
 
 class ActionFailed(RuntimeError):
     """平台明确拒绝动作；结果不确定时不得自动重放。"""
+
+    # 可安全展示给用户的原因；为空时调用方使用通用兜底文案。
+    user_message: str = ""

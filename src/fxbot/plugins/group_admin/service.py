@@ -94,7 +94,17 @@ class GroupAdminService:
                 raise Rejected("禁言秒数必须在 0 到 2592000 之间")
             if not isinstance(title, str) or sum(1 if ord(char) <= 127 else 2 for char in title) > 12:
                 raise Rejected("头衔不能超过 6 个中文字或 12 个英文字母")
-            own, operator = await self._roles(bot, event, user_id, self_action)
+            if action == "recall_msg":
+                # 撤回只校验 Bot 有群管身份；目标能否撤回由平台决定，不再查目标成员身份。
+                self._online(bot, event.target)
+                own = await bot.capabilities.require(Capability.GROUP_ROLE).member_role(
+                    event.target.target_id, bot.bot_id
+                )
+                operator = ""
+                if own not in {"owner", "admin"}:
+                    raise Rejected("Bot 没有群管理权限")
+            else:
+                own, operator = await self._roles(bot, event, user_id, self_action)
             if action in {"set_admin", "unset_admin"}:
                 if own != "owner" or (operator != "owner" and not self.protected(event.target, event.user_id)):
                     raise Rejected("仅群主及具有群主身份的 Bot 可调整管理员")
@@ -142,7 +152,10 @@ class GroupAdminService:
             return ServiceResult(False, str(exc))
         except UnsupportedCapability:
             return ServiceResult(False, "当前平台不支持此操作")
-        except (ActionFailed, TimeoutError, OSError, ValueError):
+        except ActionFailed as exc:
+            logger.opt(exception=True).warning("群管理身份校验或动作未完成: {}", action)
+            return ServiceResult(False, exc.user_message or "无法确认身份或平台拒绝操作，未重试")
+        except (TimeoutError, OSError, ValueError):
             logger.opt(exception=True).warning("群管理身份校验或动作未完成: {}", action)
             return ServiceResult(False, "无法确认身份或平台拒绝操作，未重试")
         return ServiceResult(True, "操作成功")

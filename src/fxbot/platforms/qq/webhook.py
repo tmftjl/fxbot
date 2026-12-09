@@ -18,7 +18,7 @@ from ...core.application import ApplicationState, DuplicateBotError
 
 
 class QQWebhookConnection:
-    def __init__(self, application, app_id, config, settings):
+    def __init__(self, application, app_id, config, settings, history=None):
         self.application = application
         self._closed = False
         self.app_id, self.config = app_id, config
@@ -31,7 +31,10 @@ class QQWebhookConnection:
             auth_url=config.auth_url,
         )
         self.client: QQClient = QQClient(
-            app_id, self.api, available=lambda: not self._closed and application.is_registered(self.client)
+            app_id,
+            self.api,
+            available=lambda: not self._closed and application.is_registered(self.client),
+            history=history,
         )
         self.events = QQEventStream(application, self.client, bot_user_id=config.bot_user_id)
         self._close_task = None

@@ -12,6 +12,8 @@ from datetime import datetime, timezone, timedelta
 from collections import OrderedDict
 from urllib.parse import unquote
 
+from loguru import logger
+
 from fxbot.core.errors import BotOffline, ActionFailed
 
 from .api import QQHTTP
@@ -69,10 +71,11 @@ def _member_record(data: object) -> dict:
 class QQClient:
     platform = "qq"
 
-    def __init__(self, app_id: str, api: QQHTTP, *, available=None, sequences=None) -> None:
+    def __init__(self, app_id: str, api: QQHTTP, *, available=None, sequences=None, history=None) -> None:
         self.bot_id = app_id
         self.bot_name = ""
         self.api = api
+        self._history = history
         self.actions = QQActions(self._request, self._put_upload)
         self.groups = QQGroupDirectory(app_id)
         self.message_transform = lambda target, message: message
@@ -355,6 +358,23 @@ class QQClient:
         source = segment.data.get("file")
         return source
 
+    async def _history_reply(self, event: Event) -> dict | None:
+        """按引用索引查七天历史，补出真实消息 ID 和发送者。"""
+        if self._history is None or event.reply is None:
+            return None
+        if event.target.kind not in {"group", "private"}:
+            return None
+        message_id = str(event.reply.message_id or "")
+        index = str(event.metadata.get("qq_reply_index") or "")
+        if not message_id and not index:
+            return None
+        key = (self.platform, self.bot_id, event.target.kind, event.target.target_id)
+        try:
+            return await asyncio.to_thread(self._history.find_reply, key, message_id, index or message_id)
+        except Exception:
+            logger.opt(exception=True).debug("[QQ] 引用历史查询失败")
+            return None
+
     async def get_reply(self, event: Event) -> QuotedMessage | None:
         if (event.platform, event.bot_id) != (self.platform, self.bot_id):
             raise ValueError("引用事件不属于当前 QQ Bot")
@@ -396,16 +416,40 @@ class QQClient:
                 message.segments.extend(part for part in cached_message.segments if part.type == "image")
             sender = sender or cached.get("sender_id") or None
             name = name or str(cached.get("sender_name") or "")
-        return QuotedMessage(event.reply.message_id, sender, name, message)
+        message_id = event.reply.message_id
+        item = await self._history_reply(event)
+        if item is not None:
+            message_id = str(item.get("message_id") or message_id or "")
+            sender = sender or (str(item.get("user_id") or "") or None)
+            name = name or str(item.get("user_name") or "")
+            if not any(part.type == "text" and part.text_value().strip() for part in message.segments):
+                text = str(item.get("text") or "").strip()
+                if text:
+                    message.segments[:0] = [MessageSegment.text(text)]
+        return QuotedMessage(message_id, sender, name, message)
 
     def can_recall(self, message_id: str) -> bool:
         """只有当前连接发送缓存里的消息才能撤回。"""
         return message_id in self._sent
 
     async def delete_message(self, message_id: str):
+        """撤回消息：发送缓存能定位会话时直接用，否则用当前事件所在会话。"""
         location = self._sent.get(message_id)
         if location is None:
-            raise UnsupportedCapability("撤回需要本客户端已发送消息的会话记录；指定会话的撤回请使用 QQ_API")
+            try:
+                runtime = current_event_context()
+            except RuntimeError:
+                runtime = None
+            if runtime is None or runtime.bot is not self:
+                raise UnsupportedCapability("撤回需要当前会话上下文或本客户端的发送记录")
+            event = runtime.event
+            if (event.platform, event.bot_id) != (self.platform, self.bot_id) or event.target.kind not in {
+                "group",
+                "private",
+                "channel",
+            }:
+                raise UnsupportedCapability("当前会话不支持撤回")
+            location = self._target(event.target)
         route, target_id = location
         return await self._request("DELETE", api_path(*route.split("/"), target_id, "messages", message_id))
 

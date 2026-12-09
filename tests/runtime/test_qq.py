@@ -333,6 +333,21 @@ class QQSigningTests(unittest.TestCase):
 
 
 class QQHTTPTests(unittest.IsolatedAsyncioTestCase):
+    def test_known_error_codes_map_to_user_message_without_code(self):
+        for code, text in (
+            (11253, "白名单"),
+            (11282, "群管理员"),
+            (40062003, "没有该操作权限"),
+            (40064004, "撤回"),
+            (40103011, "移除群成员"),
+            (40103012, "群主"),
+        ):
+            error = QQAPIError(400, code, "platform detail", "trace")
+            self.assertIn(text, error.user_message)
+            self.assertNotIn(str(code), error.user_message)
+            self.assertIn(str(code), str(error))
+
+
     async def test_non_json_success_is_action_failure_without_retry_or_body_disclosure(self):
         calls = []
 
@@ -673,6 +688,19 @@ class QQClientTests(unittest.IsolatedAsyncioTestCase):
         await self.bot.send(self.event.target, Message.text("x"))
         await self.bot.delete_message("reply-id")
         self.assertEqual(self.api.request.await_args.args, ("DELETE", "/v2/groups/GROUP_OPENID/messages/reply-id"))
+
+    async def test_recall_without_send_cache_uses_current_conversation(self):
+        token = bind_event(self.bot, self.event)
+        try:
+            await self.bot.delete_message("MEMBER_MSG")
+        finally:
+            reset_event(token)
+        self.assertEqual(self.api.request.await_args.args, ("DELETE", "/v2/groups/GROUP_OPENID/messages/MEMBER_MSG"))
+
+    async def test_recall_without_conversation_context_is_unsupported(self):
+        with self.assertRaises(UnsupportedCapability):
+            await self.bot.delete_message("MEMBER_MSG")
+        self.api.request.assert_not_awaited()
 
     async def test_group_mentions_use_markdown_and_channel_text_cannot_inject_mentions(self):
         await self.bot.send(

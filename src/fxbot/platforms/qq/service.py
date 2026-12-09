@@ -19,8 +19,9 @@ _PAYLOAD = TypeAdapter(PayloadType)
 
 
 class QQService:
-    def __init__(self, application, settings):
+    def __init__(self, application, settings, history=None):
         self.application, self.settings = application, settings
+        self.history = history
         self.connections = {}
         self._resources = AsyncExitStack()
         self._lock = asyncio.Lock()
@@ -29,9 +30,9 @@ class QQService:
         for app_id, config in self.settings.qq_bots.items():
             connection: QQGateway | QQWebhookConnection
             if config.mode == "websocket":
-                connection = QQGateway(self.application, app_id, config, self.settings)
+                connection = QQGateway(self.application, app_id, config, self.settings, history=self.history)
             else:
-                connection = QQWebhookConnection(self.application, app_id, config, self.settings)
+                connection = QQWebhookConnection(self.application, app_id, config, self.settings, history=self.history)
             self._resources.push_async_callback(connection.close)
             self.connections[app_id] = connection
             if isinstance(connection, QQGateway):

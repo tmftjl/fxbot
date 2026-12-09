@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import Mock, AsyncMock
 
 from fxbot.core import Message, SessionTarget
 from tests.runtime.test_qq import APP_ID, payload
@@ -19,6 +19,34 @@ class QQRecentReplyTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self.http = SimpleNamespace(request=AsyncMock(return_value={"ok": True}), put_upload_part=AsyncMock())
         self.bot = QQClient(APP_ID, self.http)
+
+    async def test_quote_index_resolves_real_message_from_history(self) -> None:
+        history = SimpleNamespace(
+            find_reply=Mock(
+                return_value={
+                    "message_id": "ROBOT1.0_REAL",
+                    "user_id": "AUTHOR_OPENID",
+                    "user_name": "原作者",
+                    "text": "历史原文",
+                }
+            )
+        )
+        bot = QQClient(APP_ID, self.http, history=history)
+        source = payload("GROUP_MESSAGE_CREATE", content="question")
+        source["d"].update(
+            group_openid="HISTORY_GROUP",
+            message_type=103,
+            message_scene={"source": "test", "ext": ["ref_msg_idx=REFIDX_HISTORY"]},
+            msg_elements=[{"msg_idx": "REFIDX_HISTORY", "content": ""}],
+        )
+        quoted = await bot.get_reply(parse_event(source, bot_id=APP_ID))
+        self.assertEqual(quoted.message_id, "ROBOT1.0_REAL")
+        self.assertEqual(quoted.sender_id, "AUTHOR_OPENID")
+        self.assertEqual(quoted.sender_name, "原作者")
+        self.assertEqual(quoted.message.plain_text(), "历史原文")
+        history.find_reply.assert_called_once_with(
+            ("qq", APP_ID, "group", "HISTORY_GROUP"), "REFIDX_HISTORY", "REFIDX_HISTORY"
+        )
 
     async def test_bot_sent_group_message_is_read_from_cache_when_quoted(self) -> None:
         self.http.request.return_value = {"id": "BOT_MSG", "ext_info": {"ref_idx": "REFIDX_BOT"}}

@@ -46,8 +46,9 @@ def sequence(frame):
 
 
 class QQGateway:
-    def __init__(self, application, app_id, config, settings, *, connector=connect, owner=None):
+    def __init__(self, application, app_id, config, settings, *, connector=connect, owner=None, history=None):
         self.application, self.app_id, self.config, self.settings = application, app_id, config, settings
+        self._history = history if history is not None else getattr(owner, "_history", None)
         self.signer = QQSigner(config.secret)
         self.api = (
             owner.api
@@ -118,7 +119,11 @@ class QQGateway:
             return
         if self._event_stream is None:
             client = QQClient(
-                self.app_id, self.api, sequences=self._reply_sequences, available=lambda: not self._stopped
+                self.app_id,
+                self.api,
+                sequences=self._reply_sequences,
+                available=lambda: not self._stopped,
+                history=self._history,
             )
             self._event_stream = QQEventStream(
                 self.application, client, bot_user_id=self._bot_user_id, manage_group_info=True

@@ -146,6 +146,22 @@ class NativePluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.success)
         self.assertEqual(self.mutations(), [("set_group_ban", {"group_id": 300, "user_id": 400, "duration": 60})])
 
+    async def test_action_failure_returns_safe_user_message(self):
+        failure = ActionFailed("platform detail 11253")
+        failure.user_message = "QQ 应用未开通该群管理接口权限，需要向平台申请白名单"
+        with patch.object(self.bot, "ban", AsyncMock(side_effect=failure)):
+            result = await self.service.execute(self.bot, self.event, "mute_member", user_id="400", duration=60)
+        self.assertFalse(result.success)
+        self.assertEqual(result.message, failure.user_message)
+        self.assertNotIn("11253", result.message)
+
+    async def test_recall_does_not_lookup_target_member_or_mutate_roles(self):
+        result = await self.service.execute(self.bot, self.event, "recall_msg", message_id="999")
+        self.assertTrue(result.success)
+        lookups = [params["user_id"] for action, params in self.calls if action == "get_group_member_info"]
+        self.assertEqual(lookups, [100])
+        self.assertEqual(self.mutations(), [("delete_msg", {"message_id": 999})])
+
     async def test_unknown_role_does_not_mutate(self):
         self.roles["400"] = None
         result = await self.service.execute(self.bot, self.event, "kick_member", user_id="400")

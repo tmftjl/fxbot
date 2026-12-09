@@ -16,11 +16,22 @@ AUTH_URL = "https://api.bot.qq.com/app/getAppAccessToken"
 # 上传不设写超时，只限制等待响应的时间。
 UPLOAD_READ_TIMEOUT = 30.0
 
+# 面向用户的失败原因；不展示平台错误码。
+_USER_MESSAGES = {
+    11253: "QQ 应用未开通该群管理接口权限，需要向平台申请白名单",
+    11282: "Bot 还不是该群管理员",
+    40062003: "Bot 没有该操作权限",
+    40064004: "QQ 拒绝了撤回：超过平台允许的撤回时限",
+    40103011: "QQ 开放平台未开启移除群成员权限",
+    40103012: "群主未在手机 QQ 开启移除群成员权限",
+}
+
 
 class QQAPIError(ActionFailed):
     def __init__(self, status: int, code: int | None = None, message: str = "", trace_id: str = "") -> None:
         self.status, self.code = status, code
         self.status_code, self.message, self.trace_id = status, message, trace_id
+        self.user_message = _USER_MESSAGES.get(code, "")
         detail = f"QQ 官方接口请求失败（HTTP {status}，code={code}）"
         if message:
             detail += f"：{message}"

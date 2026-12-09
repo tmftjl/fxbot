@@ -198,7 +198,8 @@ def _translate(error: Exception, action: str) -> HTTPException:
         return HTTPException(status_code=409, detail=f"当前 Bot 不支持{action}")
     if isinstance(error, (ActionFailed, ValueError)):
         logger.warning("[BotOps] {}失败: {}", action, error)
-        return HTTPException(status_code=400, detail=str(error) or f"{action}失败")
+        detail = getattr(error, "user_message", "") or str(error) or f"{action}失败"
+        return HTTPException(status_code=400, detail=detail)
     logger.opt(exception=error).error("[BotOps] {}失败", action)
     return HTTPException(status_code=502, detail=f"{action}失败，请稍后再试")
 

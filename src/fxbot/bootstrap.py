@@ -122,7 +122,7 @@ def create_runtime(settings: Settings) -> Runtime:
         console_chat.start(application)
 
     application.resource(start_console, console_chat.stop)
-    qq = QQService(application, settings)
+    qq = QQService(application, settings, history)
     application.resource(qq.start, qq.close)
     return Runtime(
         application,
