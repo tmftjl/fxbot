@@ -14,7 +14,8 @@ from .config import ConfigManager, get_manager
 from .console import account, log_store, log_stream
 from .core.history import HistoryStore
 from .chat.lifecycle import ChatLifecycle
-from .core.scheduler import Scheduler
+from .core.scheduler import Job, Interval, Scheduler
+from .runtime.malloc import enabled as malloc_tuning_enabled, configure as configure_malloc, trim_async
 from .membership.gate import MembershipGate
 from .runtime.bot_ops import BotOpsStore
 from .runtime.browser import install as install_browser_renderer
@@ -59,6 +60,7 @@ _dependencies_checked = False
 def create_runtime(settings: Settings) -> Runtime:
     """基础命令和目录发现的插件使用同一注册流程。"""
     global _dependencies_checked
+    configure_malloc()
     plugins = discover_plugins()
     if not _dependencies_checked:
         # 同一进程只检查一次；只补缺失，不升级已装版本。冲突记录后继续装配。
@@ -100,6 +102,8 @@ def create_runtime(settings: Settings) -> Runtime:
         maintenance.configure()
         resources.callback(config.subscribe(maintenance.configure))
         application.spawn(scheduler.run(), name="scheduler")
+        if malloc_tuning_enabled():
+            scheduler.set(Job("malloc-trim", Interval(600), trim_async))
 
     application.resource(start_services, resources.aclose)
     application.resource(lambda: history.start(application), history.stop)
