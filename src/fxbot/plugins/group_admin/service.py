@@ -101,8 +101,8 @@ class GroupAdminService:
                 raise Rejected("禁言秒数必须在 0 到 2592000 之间")
             if not isinstance(title, str) or sum(1 if ord(char) <= 127 else 2 for char in title) > 12:
                 raise Rejected("头衔不能超过 6 个中文字或 12 个英文字母")
-            if action == "recall_msg":
-                # 撤回只校验 Bot 有群管身份；目标能否撤回由平台决定，不再查目标成员身份。
+            if action in {"recall_msg", "set_essence", "unset_essence"}:
+                # 消息级操作只校验 Bot 群管身份；目标消息发送者是谁不影响操作。
                 self._online(bot, event.target)
                 own = await bot.capabilities.require(Capability.GROUP_ROLE).member_role(
                     event.target.target_id, bot.bot_id

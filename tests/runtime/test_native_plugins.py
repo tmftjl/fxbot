@@ -91,11 +91,14 @@ class NativePluginTests(unittest.IsolatedAsyncioTestCase):
 
         async def send(action, params, **kwargs):
             self.calls.append((action, params))
+            if action == "get_version_info":
+                return {"app_name": "napcat"}
             if action == "get_group_member_info":
                 user = str(params["user_id"])
                 return {"user_id": int(user), "role": self.roles.get(user)}
             return {"message_id": 1}
 
+        self.send_action = send
         self.bot = OneBot11Client("100", send)
         self.app.register(self.bot, close=AsyncMock())
         self.auth = Mock()
@@ -154,6 +157,21 @@ class NativePluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result.success)
         self.assertEqual(result.message, failure.user_message)
         self.assertNotIn("11253", result.message)
+
+    async def test_message_actions_ignore_protected_sender(self):
+        app = Application()
+        await app.start()
+        self.addAsyncCleanup(app.stop)
+        bot = OneBot11ExtendedClient("100", self.send_action)
+        app.register(bot, close=AsyncMock())
+        service = GroupAdminService(app, self.auth)
+        self.auth.configuration.get_system.return_value = {
+            "system": {"superusers": ["onebot11:100:private:400"], "bot_admins": []}
+        }
+        for action, expected in (("set_essence", "set_essence_msg"), ("unset_essence", "delete_essence_msg")):
+            result = await service.execute(bot, self.event, action, user_id="400", message_id="123")
+            self.assertTrue(result.success, result.message)
+            self.assertIn(expected, [name for name, _ in self.calls])
 
     async def test_recall_does_not_lookup_target_member_or_mutate_roles(self):
         result = await self.service.execute(self.bot, self.event, "recall_msg", message_id="999")

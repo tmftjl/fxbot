@@ -133,9 +133,10 @@ class GroupCommands:
             if event.reply is None:
                 await context.finish("请引用需要操作的消息")
             reply = await bot.capabilities.require(Capability.REPLY).get_reply(event)
-            if reply is None or reply.sender_id is None:
+            if reply is None or not reply.message_id:
                 await context.finish("无法确认引用消息身份，未执行")
-            users = [reply.sender_id]
+            # 消息级操作只需要消息 ID；发送者可能只存在于历史里。
+            users = [reply.sender_id or ""]
             message_id = reply.message_id
         if not users:
             await context.finish("请 @ 目标成员或提供用户 ID")
