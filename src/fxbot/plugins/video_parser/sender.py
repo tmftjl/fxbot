@@ -36,6 +36,7 @@ def _summary(result: VideoResult) -> str:
         lines.append(f"发布时间：{as_shanghai(result.published_at):%Y-%m-%d %H:%M}")
     if result.duration:
         lines.append(f"时长：{int(result.duration)} 秒")
+    lines.extend(result.extra_lines)
     return "\n".join(lines)
 
 

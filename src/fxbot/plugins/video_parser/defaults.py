@@ -11,6 +11,7 @@ DEFAULTS: dict[str, Any] = {
         "send_cover": False,
         "max_file_mb": 80,
         "max_duration_seconds": 600,
+        "live_clip_seconds": 30,
         "request_timeout_seconds": 20,
     },
     "platforms": {

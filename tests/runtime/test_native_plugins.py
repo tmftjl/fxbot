@@ -1096,6 +1096,28 @@ class NativePluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any("video" in str(params) for _, params in self.calls))
         self.assertTrue(any("bilibili | 测试" in str(params) for _, params in self.calls))
 
+    async def test_video_live_clip_is_sent_from_local_file(self):
+        plugin = video.VideoParser(self.app, self.auth)
+        path = self.root / "live.mp4"
+        path.write_bytes(b"fake-video")
+        with (
+            patch.object(video.state, "STATE_PATH", self.root / "groups.json"),
+            patch.object(video, "create_download_dir", return_value=self.root / "download"),
+            patch.object(
+                video,
+                "parse_url",
+                return_value=VideoResult(
+                    "B站直播", "测试直播", local_video_path=path, extra_lines=["状态：直播中"]
+                ),
+            ),
+            patch.object(video, "cleanup_download_dir"),
+            patch.object(video, "download_video", new_callable=AsyncMock) as download,
+        ):
+            await plugin.parse(self.context("https://live.bilibili.com/1993748518"))
+        download.assert_not_awaited()
+        self.assertTrue(any("video" in str(params) for _, params in self.calls))
+        self.assertTrue(any("状态：直播中" in str(params) for _, params in self.calls))
+
     async def test_video_sender_reports_quota_failure_with_source_link(self):
         from fxbot.core.capabilities import Capabilities
         from fxbot.core.errors import ActionFailed
@@ -1231,6 +1253,122 @@ class NativePluginTests(unittest.IsolatedAsyncioTestCase):
 
         stream = SimpleNamespace(video_quality=80, video_codecs=VideoCodecs.AVC)
         self.assertEqual(bilibili._video_stream_rank(stream), (80, 3))
+
+    def test_bilibili_live_stream_url_prefers_http_flv(self):
+        from fxbot.plugins.video_parser.parsers import bilibili
+
+        data = {
+            "playurl_info": {
+                "playurl": {
+                    "stream": [
+                        {
+                            "protocol_name": "http_hls",
+                            "format": [
+                                {
+                                    "format_name": "ts",
+                                    "codec": [
+                                        {
+                                            "codec_name": "avc",
+                                            "base_url": "/live.m3u8?",
+                                            "url_info": [{"host": "https://hls.example", "extra": "a=1"}],
+                                        }
+                                    ],
+                                }
+                            ],
+                        },
+                        {
+                            "protocol_name": "http_stream",
+                            "format": [
+                                {
+                                    "format_name": "flv",
+                                    "codec": [
+                                        {
+                                            "codec_name": "avc",
+                                            "base_url": "/live.flv?",
+                                            "url_info": [{"host": "https://flv.example", "extra": "expires=1"}],
+                                        }
+                                    ],
+                                }
+                            ],
+                        },
+                    ]
+                }
+            }
+        }
+        self.assertEqual(bilibili._stream_url_from_play_info(data), "https://flv.example/live.flv?expires=1")
+        self.assertEqual(bilibili._join_stream_url("https://x", "/a.flv", "k=v"), "https://x/a.flv?k=v")
+        self.assertEqual(bilibili._join_stream_url("https://x", "/a.flv?k=1", "k=v"), "https://x/a.flv?k=1&k=v")
+
+    async def test_bilibili_live_records_clip_and_builds_summary(self):
+        from fxbot.plugins.video_parser.parsers import bilibili
+
+        room = {
+            "room_id": 1993748518,
+            "uid": 2819233,
+            "live_status": 1,
+            "title": "测试直播",
+            "area_name": "战舰世界",
+            "keyframe": "https://cover.example/keyframe.jpg",
+            "live_time": "2026-12-10 13:40:45",
+        }
+        anchor = {"info": {"uname": "主播"}}
+
+        async def fake_api(url, params):
+            return room if "get_info" in url else anchor
+
+        clip = self.root / "live.mp4"
+        clip.write_bytes(b"fake-video")
+        with (
+            patch.object(bilibili, "_live_api", side_effect=fake_api),
+            patch.object(bilibili, "_record_live", new=AsyncMock(return_value=clip)) as record,
+            patch.object(bilibili, "cfg_general", return_value={"live_clip_seconds": 30}),
+        ):
+            result = await bilibili._parse_live(1993748518, source="https://live.bilibili.com/1993748518")
+
+        record.assert_awaited_once_with(1993748518, seconds=30, directory=None)
+        self.assertEqual(result.platform, "B站直播")
+        self.assertEqual(result.title, "测试直播")
+        self.assertEqual(result.local_video_path, clip)
+        self.assertEqual(result.source_url, "https://live.bilibili.com/1993748518")
+        summary = _summary(result)
+        self.assertIn("B站直播 | 测试直播", summary)
+        self.assertIn("主播：主播", summary)
+        self.assertIn("状态：直播中", summary)
+        self.assertIn("分区：战舰世界", summary)
+        self.assertIn("开播时间：2026-12-10 13:40", summary)
+        self.assertNotIn("13:40:45", summary)
+        self.assertNotIn("直播间：", summary)
+        self.assertNotIn("https://live.bilibili.com", summary)
+        self.assertNotIn("录制失败", summary)
+
+    async def test_bilibili_live_offline_skips_recording(self):
+        from fxbot.plugins.video_parser.parsers import bilibili
+
+        room = {
+            "room_id": 1,
+            "uid": 2,
+            "live_status": 0,
+            "title": "",
+            "area_name": "",
+            "keyframe": "",
+            "live_time": "0000-00-00 00:00:00",
+        }
+        anchor = {"info": {"uname": ""}}
+
+        async def fake_api(url, params):
+            return room if "get_info" in url else anchor
+
+        with (
+            patch.object(bilibili, "_live_api", side_effect=fake_api),
+            patch.object(bilibili, "_record_live", new=AsyncMock()) as record,
+            patch.object(bilibili, "cfg_general", return_value={"live_clip_seconds": 30}),
+        ):
+            result = await bilibili._parse_live(1, source="https://live.bilibili.com/1")
+
+        record.assert_not_awaited()
+        self.assertIsNone(result.local_video_path)
+        self.assertIn("状态：未开播", result.extra_lines)
+        self.assertIn("主播：UID 2", result.extra_lines)
 
     def test_douyin_video_uses_uri_instead_of_signed_url_list(self):
         from fxbot.plugins.video_parser.parsers import douyin

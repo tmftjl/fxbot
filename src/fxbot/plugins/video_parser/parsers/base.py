@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import html
+from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from ..types import VideoResult
@@ -103,8 +104,8 @@ def _match_enabled_platform(url: str) -> str | None:
     return platform if platform and cfg_platforms()[platform] else None
 
 
-async def parse_url(url: str) -> VideoResult:
-    """按平台解析链接。"""
+async def parse_url(url: str, *, workdir: Path | None = None) -> VideoResult:
+    """按平台解析链接；workdir 用于直播录制等解析阶段产生本地文件的场景。"""
     platform = _match_enabled_platform(url)
 
     if platform == "douyin":
@@ -126,6 +127,6 @@ async def parse_url(url: str) -> VideoResult:
     if platform == "bilibili":
         from .bilibili import parse
 
-        return await parse(url)
+        return await parse(url, workdir=workdir)
 
     raise ParseError("没有启用的平台能处理该链接")

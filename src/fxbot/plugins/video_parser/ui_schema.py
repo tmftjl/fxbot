@@ -55,6 +55,14 @@ def get_ui_schema() -> dict[str, Any]:
                         "componentProps": {"min": 1, "max": 7200},
                     },
                     {
+                        "field": "live_clip_seconds",
+                        "label": "直播录制秒数",
+                        "component": "InputNumber",
+                        "default": DEFAULTS["general"]["live_clip_seconds"],
+                        "helpMessage": "解析 B 站直播间链接时录制的时长，录好的片段随解析结果发送。",
+                        "componentProps": {"min": 3, "max": 120},
+                    },
+                    {
                         "field": "request_timeout_seconds",
                         "label": "请求超时秒",
                         "component": "InputNumber",

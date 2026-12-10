@@ -4,19 +4,25 @@ from __future__ import annotations
 
 import re
 import json
+import uuid
+import shutil
 import asyncio
 import inspect
 from typing import Any
 from pathlib import Path
 from datetime import datetime
+from urllib.parse import urlencode
 from collections.abc import Callable, Awaitable
 
+import httpx
 from loguru import logger
 
 from .base import ParseError
 from ..types import VideoResult
-from .common import COMMON_HEADERS, redirect_url
+from .common import COMMON_HEADERS, get_text, redirect_url
+from ..config import cfg_general
 from ....utils.tz import SHANGHAI_TZ
+from ..downloader import create_download_dir
 from ....utils.paths import data_dir
 
 COOKIE_PATH: Path = data_dir("video_parser") / "bilibili_cookies.json"
@@ -24,6 +30,15 @@ BILI_HEADERS = {
     **COMMON_HEADERS,
     "Referer": "https://www.bilibili.com/",
 }
+LIVE_ROOM_INFO_API = "https://api.live.bilibili.com/room/v1/Room/get_info"
+LIVE_ANCHOR_INFO_API = "https://api.live.bilibili.com/live_user/v1/UserInfo/get_anchor_in_room"
+LIVE_PLAY_INFO_API = "https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo"
+LIVE_HEADERS = {
+    **BILI_HEADERS,
+    "Referer": "https://live.bilibili.com/",
+}
+# ffmpeg 连接直播流可能比录制本身更久，超时留出余量。
+LIVE_RECORD_TIMEOUT_PADDING = 45
 BILI_MAX_VIDEO_QUALITY = 80
 VIDEO_CODEC_RANK = {
     "avc": 3,
@@ -39,8 +54,8 @@ def reset_qrcode() -> None:
     _qr_login = None
 
 
-async def parse(url: str) -> VideoResult:
-    """解析 B 站视频或图文。"""
+async def parse(url: str, *, workdir: Path | None = None) -> VideoResult:
+    """解析 B 站视频、图文或直播间。"""
     if "b23.tv" in url or "bili2233.cn" in url:
         url = await redirect_url(url, headers=BILI_HEADERS)
     matched = re.search(r"(?P<bvid>BV[0-9A-Za-z]{10})", url)
@@ -71,11 +86,225 @@ async def parse(url: str) -> VideoResult:
         return await _parse_article(int(read.group("id")), source=url)
 
     if "live.bilibili.com/" in url:
-        raise ParseError("暂不支持 B 站直播解析")
+        room = re.search(r"live\.bilibili\.com/(?:blanc/|h5/)?(?P<room>\d+)", url)
+        if room is None:
+            raise ParseError("无法识别 B 站直播间链接")
+        return await _parse_live(int(room.group("room")), source=url, workdir=workdir)
     if "favlist" in url:
         raise ParseError("暂不支持 B 站收藏夹解析")
 
     raise ParseError("无法识别 B 站链接")
+
+
+async def _parse_live(room_id: int, *, source: str, workdir: Path | None = None) -> VideoResult:
+    """解析直播间：直播中录一段片段，未开播只返回房间信息。"""
+    room = await _live_api(LIVE_ROOM_INFO_API, {"room_id": room_id})
+    canonical_id = int(room.get("room_id") or 0) or room_id
+    uid = int(room.get("uid") or 0)
+    live_status = int(room.get("live_status") or 0)
+    title = str(room.get("title") or "未设置直播标题").strip()
+    area = str(room.get("area_name") or room.get("parent_area_name") or "未知分区").strip()
+    cover = str(room.get("keyframe") or room.get("user_cover") or "").strip()
+    live_time = str(room.get("live_time") or "").strip()
+
+    anchor = await _live_anchor_name(canonical_id)
+    lines = [f"主播：{anchor or (f'UID {uid}' if uid > 0 else '未知主播')}"]
+    lines.append(f"状态：{'直播中' if live_status == 1 else '未开播'}")
+    lines.append(f"分区：{area}")
+    if live_status == 1 and (started_at := _live_started_at(live_time)):
+        lines.append(f"开播时间：{started_at}")
+
+    clip_path = None
+    if live_status == 1:
+        config = cfg_general()
+        seconds = max(1, int(config.get("live_clip_seconds", 30)))
+        clip_path = await _record_live(canonical_id, seconds=seconds, directory=workdir)
+        if clip_path is None:
+            lines.append("提示：本次直播录制失败，仅返回直播间信息")
+        else:
+            max_bytes = int(config.get("max_file_mb", 80)) * 1024 * 1024
+            if clip_path.stat().st_size > max_bytes:
+                clip_path.unlink(missing_ok=True)
+                clip_path = None
+                lines.append(f"提示：直播片段超过大小限制（{max_bytes // 1024 // 1024} MB），仅返回直播间信息")
+
+    return VideoResult(
+        platform="B站直播",
+        title=title,
+        cover_url=cover or None,
+        source_url=source,
+        headers=LIVE_HEADERS.copy(),
+        local_video_path=clip_path,
+        extra_lines=lines,
+    )
+
+
+def _live_started_at(value: str) -> str:
+    """开播时间只展示到分钟；未开播或格式异常时返回空字符串。"""
+    if not value or value.startswith("0000-00-00"):
+        return ""
+    try:
+        return datetime.strptime(value, "%Y-%m-%d %H:%M:%S").strftime("%Y-%m-%d %H:%M")
+    except ValueError:
+        return ""
+
+
+async def _live_api(url: str, params: dict[str, Any]) -> dict[str, Any]:
+    """请求 B 站直播接口并校验通用返回结构。"""
+    text = await get_text(f"{url}?{urlencode(params)}", headers=LIVE_HEADERS)
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ParseError("B 站接口返回了无效数据") from exc
+    if not isinstance(payload, dict):
+        raise ParseError("B 站接口返回了无效数据")
+    try:
+        code = int(payload.get("code", -1))
+    except (TypeError, ValueError) as exc:
+        raise ParseError("B 站接口返回了无效状态码") from exc
+    if code != 0:
+        message = str(payload.get("message") or payload.get("msg") or "").strip()
+        raise ParseError(f"B 站接口返回错误 {code}：{message}" if message else f"B 站接口返回错误 {code}")
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        raise ParseError("直播间不存在或暂时无法访问")
+    return data
+
+
+async def _live_anchor_name(room_id: int) -> str:
+    """查询主播昵称；失败时返回空字符串，由调用方兜底。"""
+    try:
+        data = await _live_api(LIVE_ANCHOR_INFO_API, {"roomid": room_id})
+    except (ParseError, httpx.HTTPError, ValueError):
+        return ""
+    info = data.get("info")
+    return str(info.get("uname") or "").strip() if isinstance(info, dict) else ""
+
+
+async def _live_stream_url(room_id: int) -> str:
+    """获取直播间可录制的 http-flv 地址。"""
+    data = await _live_api(
+        LIVE_PLAY_INFO_API,
+        {
+            "room_id": room_id,
+            "protocol": "0,1",
+            "format": "0,1,2",
+            "codec": "0",
+            "qn": 10000,
+            "platform": "web",
+            "ptype": 8,
+        },
+    )
+    url = _stream_url_from_play_info(data)
+    if not url:
+        raise ParseError("直播间没有可用的播放流")
+    return url
+
+
+def _stream_url_from_play_info(data: dict[str, Any]) -> str:
+    """从 getRoomPlayInfo 返回中优先挑选 http-flv 播放地址。"""
+    playurl_info = data.get("playurl_info")
+    playurl = playurl_info.get("playurl") if isinstance(playurl_info, dict) else None
+    streams = playurl.get("stream") if isinstance(playurl, dict) else None
+    fallback = ""
+    for stream in streams or []:
+        if not isinstance(stream, dict):
+            continue
+        protocol = str(stream.get("protocol_name") or "")
+        for fmt in stream.get("format") or []:
+            if not isinstance(fmt, dict):
+                continue
+            format_name = str(fmt.get("format_name") or "")
+            for codec in fmt.get("codec") or []:
+                if not isinstance(codec, dict):
+                    continue
+                base_url = str(codec.get("base_url") or "")
+                if not base_url:
+                    continue
+                codec_name = str(codec.get("codec_name") or "")
+                for url_info in codec.get("url_info") or []:
+                    if not isinstance(url_info, dict):
+                        continue
+                    host = str(url_info.get("host") or "")
+                    if not host:
+                        continue
+                    url = _join_stream_url(host, base_url, str(url_info.get("extra") or ""))
+                    if protocol == "http_stream" and format_name == "flv" and codec_name == "avc":
+                        return url
+                    fallback = fallback or url
+    return fallback
+
+
+def _join_stream_url(host: str, base_url: str, extra: str) -> str:
+    """拼接播放地址：base_url 常以 ? 结尾，extra 是查询串。"""
+    url = host + base_url
+    if not extra:
+        return url
+    separator = "" if url.endswith(("?", "&")) else ("&" if "?" in url else "?")
+    return url + separator + extra
+
+
+async def _record_live(room_id: int, *, seconds: int, directory: Path | None) -> Path | None:
+    """用 ffmpeg 录制直播流的前若干秒，失败时只记日志并返回 None。"""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        logger.warning("[video_parser] 未安装 ffmpeg，跳过直播录制 room={}", room_id)
+        return None
+    try:
+        stream_url = await _live_stream_url(room_id)
+    except (ParseError, httpx.HTTPError, ValueError) as exc:
+        logger.warning("[video_parser] 直播流地址获取失败 room={}：{}", room_id, exc)
+        return None
+
+    output_dir = directory or create_download_dir()
+    output = output_dir / f"live_{room_id}_{uuid.uuid4().hex}.mp4"
+    command = [
+        ffmpeg,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-y",
+        "-user_agent",
+        LIVE_HEADERS["User-Agent"],
+        "-headers",
+        f"Referer: {LIVE_HEADERS['Referer']}\r\n",
+        "-i",
+        stream_url,
+        "-t",
+        str(seconds),
+        "-c",
+        "copy",
+        "-movflags",
+        "+faststart",
+        str(output),
+    ]
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *command, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE
+        )
+    except (FileNotFoundError, OSError) as exc:
+        logger.warning("[video_parser] 直播录制进程启动失败 room={}：{}", room_id, exc)
+        return None
+
+    try:
+        try:
+            _, stderr = await asyncio.wait_for(
+                process.communicate(), timeout=seconds + LIVE_RECORD_TIMEOUT_PADDING
+            )
+        except TimeoutError:
+            logger.warning("[video_parser] 直播录制超时 room={} seconds={}", room_id, seconds)
+            return None
+        if process.returncode != 0 or not output.exists() or output.stat().st_size == 0:
+            detail = stderr.decode("utf-8", "ignore").strip()[-500:]
+            logger.warning("[video_parser] 直播录制失败 room={} code={} {}", room_id, process.returncode, detail)
+            output.unlink(missing_ok=True)
+            return None
+        return output
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
 
 
 def _setup_client() -> None:

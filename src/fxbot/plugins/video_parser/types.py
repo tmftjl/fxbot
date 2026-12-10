@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from datetime import datetime
 from dataclasses import field, dataclass
 
@@ -25,6 +26,10 @@ class VideoResult:
     author_avatar: str = ""
     published_at: datetime | None = None
     headers: dict[str, str] = field(default_factory=dict)
+    # 解析阶段已生成的本地媒体（如直播录制片段），存在时无需再下载。
+    local_video_path: Path | None = None
+    # 摘要里追加的信息行，用于直播等没有媒体可展示的场景。
+    extra_lines: list[str] = field(default_factory=list)
 
     @property
     def display_title(self) -> str:

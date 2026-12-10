@@ -106,7 +106,7 @@ class VideoParser:
         directory = create_download_dir()
         self.downloads.add(directory)
         try:
-            result = await parse_url(context.arguments)
+            result = await parse_url(context.arguments, workdir=directory)
             if not self.application.is_registered(context.bot) or not await self.authorizer.check(
                 "video_parser:parse", context.event
             ):
@@ -114,7 +114,13 @@ class VideoParser:
             video_path = None
             image_paths: list[Path] = []
             audio_path = None
-            if result.video_url:
+            if result.local_video_path is not None:
+                # 直播录制等解析阶段已生成的文件不再走下载器。
+                if Capability.VIDEO in context.bot.capabilities:
+                    video_path = result.local_video_path
+                else:
+                    result.extra_lines.append("当前平台不支持发送视频，仅发送直播间信息")
+            elif result.video_url:
                 if Capability.VIDEO not in context.bot.capabilities:
                     await context.finish("当前平台不支持视频发送")
                 video_path = await download_video(result, directory=directory)
@@ -138,6 +144,8 @@ class VideoParser:
                 and not image_paths
                 and not result.text
                 and not result.video_url
+                and result.local_video_path is None
+                and not result.extra_lines
             ):
                 raise ParseError("解析结果没有可发送媒体")
             if not self.application.is_registered(context.bot) or not await self.authorizer.check(
