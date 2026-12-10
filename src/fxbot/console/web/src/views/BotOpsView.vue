@@ -919,8 +919,7 @@ async function jumpToQuote(message: BotOpsMessage) {
     ElMessage.info('原消息不在当前记录中')
     return
   }
-  chatScroll.intent()
-  element.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  chatScroll.jumpTo(element)
   highlightedId.value = target.id
   window.setTimeout(() => {
     if (highlightedId.value === target.id) highlightedId.value = null

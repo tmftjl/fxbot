@@ -15,6 +15,7 @@ export function useChatScroll(root: Ref<HTMLElement | undefined>) {
   let observer: ResizeObserver | undefined
   let disposed = false
   let dragging = false
+  let jumping = false
   let programmaticTop: number | null = null
   let reading: ReadingPosition = { bottom: true, top: 0 }
 
@@ -52,7 +53,7 @@ export function useChatScroll(root: Ref<HTMLElement | undefined>) {
   }
 
   function schedule() {
-    if (frame || dragging || disposed) return
+    if (frame || dragging || jumping || disposed) return
     const version = generation
     frame = requestAnimationFrame(() => {
       frame = 0
@@ -64,6 +65,7 @@ export function useChatScroll(root: Ref<HTMLElement | undefined>) {
   async function restore(position?: ReadingPosition) {
     cancelAnimationFrame(frame)
     frame = 0
+    jumping = false
     const version = ++generation
     reading = position ?? { bottom: true, top: 0 }
     pinned.value = reading.bottom
@@ -75,6 +77,7 @@ export function useChatScroll(root: Ref<HTMLElement | undefined>) {
   }
 
   function intent() {
+    jumping = false
     ++generation
     cancelAnimationFrame(frame)
     frame = 0
@@ -83,9 +86,37 @@ export function useChatScroll(root: Ref<HTMLElement | undefined>) {
     capture()
   }
 
+  function jumpTo(element: HTMLElement) {
+    const box = root.value
+    if (!box) return
+    const version = ++generation
+    cancelAnimationFrame(frame)
+    frame = 0
+    programmaticTop = null
+    pinned.value = false
+    jumping = true
+    capture()
+    let timer = 0
+    const done = () => {
+      if (version !== generation || !jumping) return
+      jumping = false
+      window.clearTimeout(timer)
+      box.removeEventListener('scrollend', done)
+      capture()
+      schedule()
+    }
+    timer = window.setTimeout(done, 700)
+    box.addEventListener('scrollend', done, { once: true })
+    element.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  }
+
   function onScroll() {
     const box = root.value
     if (!box) return
+    if (jumping) {
+      capture()
+      return
+    }
     if (programmaticTop !== null && Math.abs(box.scrollTop - programmaticTop) <= 1) {
       programmaticTop = null
       return
@@ -178,6 +209,6 @@ export function useChatScroll(root: Ref<HTMLElement | undefined>) {
     window.removeEventListener('pointercancel', endDrag)
   })
 
-  return { pinned, unread, capture, restore, intent, onScroll, onWheel, onPointer, onKeydown, changed,
+  return { pinned, unread, capture, restore, intent, jumpTo, onScroll, onWheel, onPointer, onKeydown, changed,
     bottom: () => restore({ bottom: true, top: 0 }), beforeLayout, afterLayout, layoutChanged: schedule }
 }
