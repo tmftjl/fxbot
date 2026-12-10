@@ -3,6 +3,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef } from 'vue'
 import BotOpsMessageRow from '@/components/BotOpsMessageRow.vue'
 import { useChatScroll } from '@/composables/useChatScroll'
+import { bumpAvatarVersion, useAvatarVersion } from '@/composables/avatarVersion'
 import { botOpsSelection, botOpsSessions, rememberSession, targetLists, type Attachment } from '@/composables/botOpsSessions'
 import { Microphone, Picture, Refresh, Top, User, VideoCamera } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox, type UploadFile } from 'element-plus'
@@ -26,6 +27,7 @@ interface Target {
   activityId?: number
 }
 
+const avatarVersion = useAvatarVersion()
 const bots = ref<BotOpsBot[]>([])
 const selectedKey = ref(botOpsSelection.botKey)
 const mode = ref<Mode>(botOpsSelection.mode)
@@ -446,8 +448,9 @@ function initialOf(name: string, id: string) {
 
 function userAvatar(platform: string, botId: string, userId: string) {
   if (!userId) return ''
-  if (platform === 'qq') return `https://q.qlogo.cn/qqapp/${botId}/${userId}/100`
-  if (platform.startsWith('onebot')) return `https://q1.qlogo.cn/g?b=qq&nk=${userId}&s=100`
+  const version = avatarVersion.value
+  if (platform === 'qq') return `https://q.qlogo.cn/qqapp/${botId}/${userId}/100?v=${version}`
+  if (platform.startsWith('onebot')) return `https://q1.qlogo.cn/g?b=qq&nk=${userId}&s=100&v=${version}`
   return ''
 }
 
@@ -456,7 +459,9 @@ function targetAvatar(target?: Target) {
   if (!bot || !target) return ''
   if (mode.value === 'private') return userAvatar(bot.platform, bot.bot_id, target.id)
   // QQ 官方群没有群头像接口，只能用群名首字；OneBot 群号可以拼 QQ 群头像。
-  if (bot.platform.startsWith('onebot')) return `https://p.qlogo.cn/gh/${target.id}/${target.id}/100`
+  if (bot.platform.startsWith('onebot')) {
+    return `https://p.qlogo.cn/gh/${target.id}/${target.id}/100?v=${avatarVersion.value}`
+  }
   return ''
 }
 
@@ -563,6 +568,7 @@ async function refreshTargets() {
   const version = targetVersion
   await loadTargets()
   if (disposed || targetVersion !== version + 1) return
+  bumpAvatarVersion()
   ElMessage.success(`已刷新，共 ${targets.value.length} 个${isGroup.value ? '群' : '私聊'}`)
 }
 

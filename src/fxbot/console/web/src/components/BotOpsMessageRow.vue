@@ -3,6 +3,7 @@ import { computed, nextTick, ref } from 'vue'
 import { Top } from '@element-plus/icons-vue'
 import type { BotOpsBot, BotOpsMedia, BotOpsMessage } from '@/api/botops'
 import { cachedImageSize, rememberImageSize, validImageSize, type ImageSize } from '@/composables/botOpsImageSizes'
+import { useAvatarVersion } from '@/composables/avatarVersion'
 
 const props = defineProps<{
   message: BotOpsMessage
@@ -23,11 +24,17 @@ const emit = defineEmits<{
 const failed = ref(new Set<number>())
 const original = ref(new Set<number>())
 const measured = ref<Record<string, ImageSize>>({})
+const avatarVersion = useAvatarVersion()
 const avatar = computed(() => {
   if (props.message.direction === 'out') return props.bot?.avatar || ''
   const id = props.message.user_id
-  if (props.bot?.platform === 'qq') return `https://q.qlogo.cn/qqapp/${props.bot.bot_id}/${id}/100`
-  return props.bot?.platform.startsWith('onebot') ? `https://q1.qlogo.cn/g?b=qq&nk=${id}&s=100` : ''
+  const version = avatarVersion.value
+  if (props.bot?.platform === 'qq') {
+    return `https://q.qlogo.cn/qqapp/${props.bot.bot_id}/${id}/100?v=${version}`
+  }
+  return props.bot?.platform.startsWith('onebot')
+    ? `https://q1.qlogo.cn/g?b=qq&nk=${id}&s=100&v=${version}`
+    : ''
 })
 const time = computed(() => new Date(props.message.created_at * 1000).toLocaleString('zh-CN', {
   month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
