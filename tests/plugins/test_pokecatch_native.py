@@ -237,6 +237,9 @@ class InfoTests(unittest.TestCase):
         self.assertTrue(all(item["gem"] for item in megas))
         self.assertTrue(all("喷火龙进化石" in item["gem_name"] for item in megas))
         self.assertTrue(megas[0]["locations"])
+        self.assertEqual(megas[0]["total"], 634)
+        self.assertEqual(megas[0]["stat_values"][1], 130)
+        self.assertEqual(megas[1]["total"], 634)
 
     def test_region_aliases(self) -> None:
         self.assertEqual(data.resolve_region("关都"), "kanto")

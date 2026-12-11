@@ -816,6 +816,59 @@ def _draw_capture(draw: ImageDraw.ImageDraw, info: dict[str, Any], y: float) -> 
     return y + total_height + 10
 
 
+def _draw_form_row(
+    image: Image.Image,
+    draw: ImageDraw.ImageDraw,
+    y: float,
+    row: dict[str, Any],
+    condition_lines: list[str],
+    row_height: int,
+) -> None:
+    current = bool(row.get("current"))
+    sprite = _load_sprite(int(row["id"]), str(row["name"]), False)
+    fitted = _fit_sprite(sprite, 72, 62)
+    image.alpha_composite(
+        fitted,
+        (round(CONTENT_LEFT + 20 + (72 - fitted.width) / 2), round(y + 10 + (62 - fitted.height) / 2)),
+    )
+    name_x = CONTENT_LEFT + 106
+    row_name = str(row["name"])
+    _draw_text(draw, (name_x, y + 8), row_name, font=F_H2, fill=TEXT, anchor="la")
+    if current:
+        _draw_text(
+            draw,
+            (name_x + _text_width(row_name, F_H2) + 8, y + 16),
+            "当前",
+            font=F_TINY,
+            fill=YELLOW,
+            anchor="la",
+        )
+
+    chips = [(key, type_name(key), _chip_width(type_name(key))) for key in row.get("types") or []]
+    chips_width = sum(width for _, _, width in chips) + max(0, len(chips) - 1) * 5
+    chip_x = CONTENT_LEFT + CONTENT_WIDTH - 20 - chips_width
+    for key, _type_name, _width in chips:
+        chip_x += _draw_chip(draw, chip_x, y + 10, key, height=28) + 5
+
+    values = row["stat_values"]
+    stats_line1 = "  ".join(f"{label}{value}" for label, value in zip(("HP", "攻击", "防御"), values[:3], strict=True))
+    stats_line2 = "  ".join(
+        f"{label}{value}" for label, value in zip(("特攻", "特防", "速度"), values[3:], strict=True)
+    )
+    stats_line2 += f"  合计 {row['total']}"
+    _draw_text(draw, (name_x, y + 48), stats_line1, font=F_SMALL, fill=MUTED, anchor="la")
+    _draw_text(draw, (name_x, y + 72), stats_line2, font=F_SMALL, fill=MUTED, anchor="la")
+    for index, line in enumerate(condition_lines):
+        _draw_text(
+            draw,
+            (name_x, y + 96 + index * 24),
+            line,
+            font=F_SMALL,
+            fill=MUTED,
+            anchor="la",
+        )
+
+
 def _draw_special_forms(
     image: Image.Image,
     draw: ImageDraw.ImageDraw,
@@ -847,16 +900,22 @@ def _draw_special_forms(
     shiny_row_height = max(78, len(shiny_lines) * 24)
     header_height = 34
 
-    mega_rows = (len(mega) + 1) // 2
-    mega_height = (header_height + mega_rows * 84 + len(mega_lines) * 24 + 10) if mega else 0
-
     row_width = CONTENT_WIDTH - 24
+    mega_rows: list[tuple[dict[str, Any], list[str], int]] = []
+    for item in mega:
+        condition = str(item.get("condition") or "")
+        condition_lines = _wrap_text(condition, F_SMALL, row_width - 116) if condition else []
+        mega_rows.append((item, condition_lines, 100 + len(condition_lines) * 24))
+    mega_height = (
+        header_height + sum(height + 12 for _, _, height in mega_rows) + len(mega_lines) * 24 + 10 if mega else 0
+    )
+
     variant_rows: list[tuple[dict[str, Any], list[str], int]] = []
     for variant in info.get("variants") or []:
         condition = str(variant.get("condition") or "")
         condition_lines = _wrap_text(condition, F_SMALL, row_width - 116) if condition else []
         variant_rows.append((variant, condition_lines, 100 + len(condition_lines) * 24))
-    variants_height = (header_height + sum(height + 8 for _, _, height in variant_rows) + 2) if variant_rows else 0
+    variants_height = (header_height + sum(height + 12 for _, _, height in variant_rows) + 2) if variant_rows else 0
 
     panel_height = 16 + mega_height + variants_height + header_height + shiny_row_height + 16
     y = _section_title(draw, y, "特殊形态")
@@ -879,24 +938,9 @@ def _draw_special_forms(
             anchor="la",
         )
         cursor += header_height
-        cell_gap = 12
-        cell_width = (CONTENT_WIDTH - 24 - cell_gap) / 2
-        for start in range(0, len(mega), 2):
-            for column, item in enumerate(mega[start : start + 2]):
-                cell_x = CONTENT_LEFT + 12 + column * (cell_width + cell_gap)
-                sprite = _load_sprite(int(item["id"]), str(item["name"]), False)
-                fitted = _fit_sprite(sprite, 84, 70)
-                image.alpha_composite(
-                    fitted,
-                    (round(cell_x), round(cursor + (84 - fitted.height) / 2)),
-                )
-                label = str(item["name"])
-                if info.get("is_form") and int(item["id"]) == int(info["id"]):
-                    label += "（当前）"
-                _draw_text(draw, (cell_x + 96, cursor + 10), label, font=F_H2, fill=TEXT, anchor="la")
-                stone = str(item.get("gem_name") or "无石头（Mega团体战）")
-                _draw_text(draw, (cell_x + 96, cursor + 50), stone, font=F_TINY, fill=MUTED, anchor="la")
-            cursor += 84
+        for item, condition_lines, row_height in mega_rows:
+            _draw_form_row(image, draw, cursor, item, condition_lines, row_height)
+            cursor += row_height + 12
         for line in mega_lines:
             _draw_text(draw, (CONTENT_LEFT + 12, cursor), line, font=F_SMALL, fill=MUTED, anchor="la")
             cursor += 24
@@ -913,62 +957,8 @@ def _draw_special_forms(
         )
         cursor += header_height
         for variant, condition_lines, row_height in variant_rows:
-            current = bool(variant.get("current"))
-            draw.rounded_rectangle(
-                (CONTENT_LEFT + 12, cursor, CONTENT_LEFT + CONTENT_WIDTH - 12, cursor + row_height),
-                radius=8,
-                fill=SUNKEN,
-                outline=YELLOW if current else LINE,
-                width=1,
-            )
-            sprite = _load_sprite(int(variant["id"]), str(variant["name"]), False)
-            fitted = _fit_sprite(sprite, 72, 62)
-            image.alpha_composite(
-                fitted,
-                (
-                    round(CONTENT_LEFT + 20 + (72 - fitted.width) / 2),
-                    round(cursor + 10 + (62 - fitted.height) / 2),
-                ),
-            )
-            name_x = CONTENT_LEFT + 106
-            variant_name = str(variant["name"])
-            _draw_text(draw, (name_x, cursor + 8), variant_name, font=F_H2, fill=TEXT, anchor="la")
-            if current:
-                _draw_text(
-                    draw,
-                    (name_x + _text_width(variant_name, F_H2) + 8, cursor + 16),
-                    "当前",
-                    font=F_TINY,
-                    fill=YELLOW,
-                    anchor="la",
-                )
-
-            chips = [(key, type_name(key), _chip_width(type_name(key))) for key in variant.get("types") or []]
-            chips_width = sum(width for _, _, width in chips) + max(0, len(chips) - 1) * 5
-            chip_x = CONTENT_LEFT + CONTENT_WIDTH - 20 - chips_width
-            for key, _type_name, _width in chips:
-                chip_x += _draw_chip(draw, chip_x, cursor + 10, key, height=28) + 5
-
-            values = variant["stat_values"]
-            stats_line1 = "  ".join(
-                f"{label}{value}" for label, value in zip(("HP", "攻击", "防御"), values[:3], strict=True)
-            )
-            stats_line2 = "  ".join(
-                f"{label}{value}" for label, value in zip(("特攻", "特防", "速度"), values[3:], strict=True)
-            )
-            stats_line2 += f"  合计 {variant['total']}"
-            _draw_text(draw, (name_x, cursor + 48), stats_line1, font=F_SMALL, fill=MUTED, anchor="la")
-            _draw_text(draw, (name_x, cursor + 72), stats_line2, font=F_SMALL, fill=MUTED, anchor="la")
-            for index, line in enumerate(condition_lines):
-                _draw_text(
-                    draw,
-                    (name_x, cursor + 96 + index * 24),
-                    line,
-                    font=F_SMALL,
-                    fill=MUTED,
-                    anchor="la",
-                )
-            cursor += row_height + 8
+            _draw_form_row(image, draw, cursor, variant, condition_lines, row_height)
+            cursor += row_height + 12
         cursor += 2
 
     _draw_text(draw, (CONTENT_LEFT + 12, cursor), "闪光", font=F_H2, fill=GOLD, anchor="la")

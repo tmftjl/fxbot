@@ -1211,11 +1211,22 @@ def mega_info(base_id: int) -> list[dict[str, Any]]:
                 if matched:
                     drop = entry
                     break
+        raw = _species().get(str(base_id)) or {}
+        stats = [int(value) for value in (form.get("stats") or raw.get("s") or [0] * 6)][:6]
+        while len(stats) < 6:
+            stats.append(0)
+        types = [str(item) for item in form.get("types") or raw.get("t") or []]
+        gem_name = item_name(gem) if gem else ""
         info: dict[str, Any] = {
             "id": int(form_id),
             "name": str(form["name"]),
             "gem": gem,
-            "gem_name": item_name(gem) if gem else "",
+            "gem_name": gem_name,
+            "types": types,
+            "type_names": [type_name(item) for item in types],
+            "stat_values": stats,
+            "total": sum(stats),
+            "condition": f"Mega石：{gem_name}" if gem_name else "Mega团体战获取",
         }
         if drop:
             family_ids = drop.get("fam") or []
