@@ -29,6 +29,25 @@ class LookupTests(unittest.TestCase):
         self.assertEqual(data.find_species(" 快龙 ").species_id, 149)
         self.assertIsNone(data.find_species("【皮卡丘】").species_id)
 
+    def test_pinyin_initials(self) -> None:
+        self.assertEqual(data.find_species("phl").species_id, 6)
+        self.assertEqual(data.find_species("ahqlm").species_id, 64601)
+        self.assertEqual(data.find_species("penhuolong").species_id, 6)
+        ambiguous = data.find_species("qlm")
+        self.assertIsNone(ambiguous.species_id)
+        self.assertEqual({species_id for species_id, _name in ambiguous.suggestions}, {308, 646})
+        self.assertEqual(data.find_species("cjqlm").species_id, 73081)
+        self.assertEqual(data.find_species("qialeimu").species_id, 308)
+        self.assertEqual(data.find_species("qiuleimu").species_id, 646)
+
+    def test_region_initials(self) -> None:
+        self.assertEqual(data.resolve_region("gd"), "kanto")
+        self.assertEqual(data.resolve_region("cd"), "johto")
+        self.assertEqual(data.resolve_region("fy"), "hoenn")
+        self.assertEqual(data.resolve_region("sa"), "sinnoh")
+        self.assertEqual(data.resolve_region("hz"), "unova")
+        self.assertEqual(data.resolve_region("kls"), "kalos")
+
     def test_unknown_has_no_id(self) -> None:
         lookup = data.find_species("不存在的宝可梦名字")
         self.assertIsNone(lookup.species_id)
@@ -312,6 +331,21 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
         sent = bot.send.await_args.args[1]
         self.assertEqual(sent.segments[-1].type, "image")
         self.assertTrue(bytes(sent.segments[-1].data["file"]).startswith(b"\x89PNG"))
+
+    async def test_ambiguous_suggests_full_pinyin(self) -> None:
+        bot = SimpleNamespace(send=AsyncMock())
+        event = SimpleNamespace(target="target")
+        context = HandlerContext(
+            bot=bot,
+            event=event,
+            match=MatchResult("", named_groups=(("inner", "qlm"),)),
+        )
+        with self.assertRaises(_Finished):
+            await handle_pokedex(context)
+        text = bot.send.await_args.args[1].plain_text()
+        self.assertIn("全拼", text)
+        self.assertIn("qialeimu", text)
+        self.assertIn("qiuleimu", text)
 
     async def test_bracket_query_is_rejected(self) -> None:
         bot = SimpleNamespace(send=AsyncMock())

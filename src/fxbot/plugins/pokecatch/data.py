@@ -9,6 +9,8 @@ from pathlib import Path
 from functools import lru_cache
 from dataclasses import field, dataclass
 
+from pypinyin import lazy_pinyin
+
 DATA_DIR = Path(__file__).resolve().parent / "resources" / "data"
 
 TYPE_NAMES: dict[str, str] = {
@@ -328,8 +330,11 @@ def resolve_region(value: str) -> str:
     text = str(value or "").strip()
     if not text:
         return ""
+    lowered = text.lower()
+    if lowered in _region_pinyin_index():
+        return _region_pinyin_index()[lowered]
     for alias, key in REGION_ALIASES.items():
-        if text.lower() == alias.lower():
+        if lowered == alias.lower():
             return key
     for alias, key in REGION_ALIASES.items():
         if alias in text:
@@ -433,6 +438,70 @@ def _name_index() -> dict[str, int]:
     return index
 
 
+def full_pinyin(text: str) -> str:
+    """返回中文名的全拼，例如 酋雷姆 -> qiuleimu。"""
+    return _pinyin_tokens(text)[1]
+
+
+def _pinyin_tokens(text: str) -> tuple[str, str]:
+    """返回（首字母串, 全拼串），忽略括号等标点。"""
+    cleaned = str(text or "").replace("（", " ").replace("）", " ").replace("(", " ").replace(")", " ")
+    syllables = [str(item).lower() for item in lazy_pinyin(cleaned)]
+    syllables = [item for item in syllables if item and item.isalnum()]
+    if not syllables:
+        return "", ""
+    return "".join(item[0] for item in syllables), "".join(syllables)
+
+
+@lru_cache(maxsize=1)
+def _pinyin_index() -> dict[str, list[tuple[int, str]]]:
+    """首字母/全拼 -> [(图鉴 id, 显示名)]。"""
+    index: dict[str, list[tuple[int, str]]] = {}
+
+    def add(text: str, species_id: int, display: str) -> None:
+        for token in _pinyin_tokens(text):
+            if len(token) < 2:
+                continue
+            bucket = index.setdefault(token, [])
+            item = (species_id, display)
+            if item not in bucket:
+                bucket.append(item)
+
+    for name, species_id in _name_index().items():
+        add(name, species_id, name)
+
+    for form_id, form in _forms().items():
+        try:
+            base_id = int(form.get("base") or 0)
+        except (TypeError, ValueError):
+            continue
+        full_name = str(form.get("name") or "")
+        base_name = species_name(base_id)
+        display = _display_form_name(base_name, full_name)
+        candidates = [full_name, *(form.get("aliases") or [])]
+        if "（" in full_name and full_name.endswith("）"):
+            start = full_name.index("（")
+            candidates.append(full_name[start + 1 : -1])
+        for candidate in candidates:
+            text = str(candidate or "").strip()
+            if not text or text == base_name:
+                continue
+            add(text, int(form_id), display)
+    return index
+
+
+@lru_cache(maxsize=1)
+def _region_pinyin_index() -> dict[str, str]:
+    index: dict[str, str] = {}
+    for alias, key in REGION_ALIASES.items():
+        if alias.isascii():
+            continue
+        for token in _pinyin_tokens(alias):
+            if len(token) >= 2 and token not in index:
+                index[token] = key
+    return index
+
+
 @lru_cache(maxsize=1)
 def _reverse_evolutions() -> dict[int, list[tuple[int, dict[str, Any]]]]:
     reverse: dict[int, list[tuple[int, dict[str, Any]]]] = {}
@@ -502,6 +571,14 @@ def find_species(query: str) -> Lookup:
     exact = [(sid, name) for name, sid in index.items() if name.replace(" ", "").lower() == compact]
     if len(exact) == 1:
         return Lookup(exact[0][0])
+
+    if compact.isascii() and compact.isalpha():
+        pinyin_matches = _pinyin_index().get(compact)
+        if pinyin_matches:
+            if len(pinyin_matches) == 1:
+                return Lookup(pinyin_matches[0][0])
+            matches = sorted(pinyin_matches, key=lambda item: (len(item[1]), item[1]))
+            return Lookup(None, matches[:10])
 
     form_exact = [(fid, name) for name, fid in forms.items() if name.replace(" ", "").lower() == compact]
     if len(form_exact) == 1:

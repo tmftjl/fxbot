@@ -7,6 +7,7 @@ import re
 from loguru import logger
 
 from .data import (
+    full_pinyin,
     find_species,
     species_info,
     resolve_region,
@@ -22,7 +23,13 @@ from ...core.plugin import PluginMetadata, on_regex
 __plugin_meta__ = PluginMetadata(
     name="宝可梦图鉴",
     description="Poke'Catch 宝可梦资料查询：属性、种族值、进化条件、属性克制与地区道馆。",
-    usage="#pk图鉴名字\n例如：#pk图鉴喷火龙\n#pk道馆关都\n#pk能力排行",
+    usage="pk图鉴名字或首字母"
+    + chr(10)
+    + "例如：pk图鉴喷火龙、pk图鉴phl"
+    + chr(10)
+    + "pk道馆关都 / pk道馆gd"
+    + chr(10)
+    + "pk能力排行 / pk能力排行2",
 )
 
 pokedex_query = on_regex(
@@ -55,8 +62,14 @@ gym_query = on_regex(
     block=True,
 )
 
-USAGE = "用法：#pk图鉴名字\n例如：#pk图鉴喷火龙"
-GYM_USAGE = "用法：#pk道馆关都\n可用：关都 / 城都 / 丰缘 / 神奥 / 合众 / 卡洛斯"
+USAGE = "用法：pk图鉴名字或首字母" + chr(10) + "例如：pk图鉴喷火龙、pk图鉴phl"
+GYM_USAGE = (
+    "用法：pk道馆地区或首字母"
+    + chr(10)
+    + "可用：关都 / 城都 / 丰缘 / 神奥 / 合众 / 卡洛斯"
+    + chr(10)
+    + "首字母：gd / cd / fy / sa / hz / kls"
+)
 
 
 def _format_text(info: dict) -> str:
@@ -100,14 +113,24 @@ async def handle_pokedex(context: HandlerContext) -> None:
         await context.finish(USAGE)
         return
     if any(char in query for char in "【】[]"):
-        await context.finish("直接写名字即可，例如：#pk图鉴喷火龙")
+        await context.finish("直接写名字即可，例如：pk图鉴喷火龙")
         return
 
     lookup = find_species(query)
     if lookup.species_id is None:
         if lookup.suggestions:
-            names = "、".join(name for _, name in lookup.suggestions[:8])
-            await context.finish(f"没有找到「{query}」。你是不是想找：{names}？")
+            choices = lookup.suggestions[:8]
+            lines = [f"- {name}：{full_pinyin(name)}" for _species_id, name in choices]
+            await context.finish(
+                "「"
+                + query
+                + "」匹配到多个，请用全拼再发一次："
+                + chr(10)
+                + chr(10).join(lines)
+                + chr(10)
+                + "例如：pk图鉴"
+                + full_pinyin(choices[0][1])
+            )
         else:
             await context.finish(f"没有找到「{query}」。")
         return
@@ -150,7 +173,7 @@ async def handle_stat_ranking(context: HandlerContext) -> None:
     page_size = 30
     total_pages = max(1, (len(entries) + page_size - 1) // page_size)
     if page > total_pages:
-        await context.finish(f"能力排行共 {total_pages} 页，请用 #pk能力排行1 ~ {total_pages}")
+        await context.finish(f"能力排行共 {total_pages} 页，请用 pk能力排行1 ~ {total_pages}")
         return
     try:
         image = render_stat_ranking(entries, page, page_size)
@@ -170,7 +193,7 @@ async def handle_gyms(context: HandlerContext) -> None:
         await context.finish(GYM_USAGE)
         return
     if any(char in region for char in "【】[]"):
-        await context.finish("直接写地区即可，例如：#pk道馆关都")
+        await context.finish("直接写地区即可，例如：pk道馆关都")
         return
     key = resolve_region(region)
     if not key:
