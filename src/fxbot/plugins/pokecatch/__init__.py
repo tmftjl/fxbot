@@ -11,17 +11,18 @@ from .data import (
     species_info,
     resolve_region,
     gyms_for_region,
+    stat_leaderboard,
     region_display_name,
     challenges_for_region,
 )
 from ...core import Message, HandlerContext, MessageSegment
-from .renderer import render_gym_image, render_pokedex_image
+from .renderer import render_gym_image, render_stat_ranking, render_pokedex_image
 from ...core.plugin import PluginMetadata, on_regex
 
 __plugin_meta__ = PluginMetadata(
     name="宝可梦图鉴",
     description="Poke'Catch 宝可梦资料查询：属性、种族值、进化条件、属性克制与地区道馆。",
-    usage="#pk图鉴名字\n例如：#pk图鉴喷火龙\n#pk道馆关都",
+    usage="#pk图鉴名字\n例如：#pk图鉴喷火龙\n#pk道馆关都\n#pk能力排行",
 )
 
 pokedex_query = on_regex(
@@ -29,6 +30,16 @@ pokedex_query = on_regex(
     flags=re.IGNORECASE,
     name="pokecatch_pokedex",
     display_name="宝可梦图鉴",
+    level="all",
+    priority=5,
+    block=True,
+)
+
+stat_query = on_regex(
+    r"^[#＃/]?\s*pk(?:能力|种族值)排行\s*(?P<page>\d{0,3})\s*$",
+    flags=re.IGNORECASE,
+    name="pokecatch_stat_ranking",
+    display_name="宝可梦能力排行",
     level="all",
     priority=5,
     block=True,
@@ -51,7 +62,7 @@ GYM_USAGE = "用法：#pk道馆关都\n可用：关都 / 城都 / 丰缘 / 神�
 def _format_text(info: dict) -> str:
     """图片渲染失败时的文字兜底。"""
     lines = [
-        f"{info['name']}（No.{info['id']:04d}）",
+        f"{info.get('display_name') or info['name']}（No.{info['dex_id']:04d}）",
         f"属性：{' / '.join(info['type_names'])}",
         "种族值：" + "  ".join(f"{label}{value}" for label, value in info["stats"]) + f"  合计{info['total']}",
     ]
@@ -77,7 +88,7 @@ def _format_text(info: dict) -> str:
         if entry["immune_names"]:
             detail.append(f"无效{'、'.join(entry['immune_names'])}")
         if detail:
-            lines.append(f"{entry['name']}系攻击：" + "；".join(detail))
+            lines.append(f"{entry['name']}系攻击：" + "，".join(detail))
     return "\n".join(lines)
 
 
@@ -126,6 +137,29 @@ def _format_gyms(gyms: list[dict], challenges: list[dict]) -> str:
             if challenge["team"]:
                 lines.append("   " + "、".join(f"{mon['name']} Lv.{mon['level']}" for mon in challenge["team"]))
     return "\n".join(lines)
+
+
+@stat_query.handle()
+async def handle_stat_ranking(context: HandlerContext) -> None:
+    """返回种族值总分排行榜图片。"""
+    entries = list(stat_leaderboard())
+    try:
+        page = max(1, int(context.match.group("page") or 1))
+    except ValueError:
+        page = 1
+    page_size = 30
+    total_pages = max(1, (len(entries) + page_size - 1) // page_size)
+    if page > total_pages:
+        await context.finish(f"能力排行共 {total_pages} 页，请用 #pk能力排行1 ~ {total_pages}")
+        return
+    try:
+        image = render_stat_ranking(entries, page, page_size)
+    except Exception:
+        logger.opt(exception=True).error("[pokecatch] 能力排行渲染失败")
+        lines = [f"{index}. {entry['name']} {entry['total']}" for index, entry in enumerate(entries[:20], start=1)]
+        await context.finish("能力排行前20：" + chr(10) + chr(10).join(lines))
+        return
+    await context.finish(Message([MessageSegment.image(image)]))
 
 
 @gym_query.handle()

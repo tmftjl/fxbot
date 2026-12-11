@@ -918,6 +918,19 @@ def _badge_label(key: Any) -> str:
     return label
 
 
+_ELITE_NUMERALS = ("", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X")
+
+
+def _elite_label(zone: int, tier: Any) -> str:
+    """精英战条件：在精英I中打败捷克罗姆。"""
+    try:
+        index = int(tier)
+    except (TypeError, ValueError):
+        index = 0
+    roman = _ELITE_NUMERALS[index] if 0 < index < len(_ELITE_NUMERALS) else str(tier or "")
+    return f"在精英{roman}中打败{species_name(zone)}"
+
+
 def _condition_text(condition: Any) -> str:
     """把特殊地点的前置条件翻译成简短中文。"""
     if not isinstance(condition, dict):
@@ -949,16 +962,81 @@ def _condition_text(condition: Any) -> str:
         return f"{condition.get('field')}≥{condition.get('need')}"
     if kind == "all":
         parts = [_condition_text(item) for item in condition.get("list") or []]
-        return " 且 ".join(part for part in parts if part)
+        return "，".join(part for part in parts if part)
     if kind == "item":
         text = str(condition.get("text") or "")
         if text:
+            if text.startswith("获得") and "：" in text:
+                gain, how = text.split("：", 1)
+                return f"{how}{gain}"
             return text
         return f"需{_item_names().get(str(condition.get('item') or ''), condition.get('item'))}"
     if kind == "elite":
-        zone = int(condition.get("zone") or 0)
-        return f"精英 {species_name(zone)} 第{condition.get('tier')}层"
+        return _elite_label(int(condition.get("zone") or 0), condition.get("tier"))
     return kind
+
+
+def _display_form_name(base_name: str, full_name: str) -> str:
+    """把「酋雷姆（暗黑酋雷姆）」压缩成「酋雷姆·暗黑酋雷姆」。"""
+    if "（" in full_name and full_name.endswith("）"):
+        inner = full_name[full_name.index("（") + 1 : -1]
+        if inner.startswith(base_name):
+            return inner
+        return f"{base_name}·{inner}"
+    return full_name
+
+
+@lru_cache(maxsize=1)
+def _form_zone_conditions() -> dict[int, tuple[str, ...]]:
+    """按特殊地点记录捕捉条件，例如暗黑酋雷姆的融合条件。"""
+    result: dict[int, list[str]] = {}
+    for zone in _special_zones():
+        try:
+            zone_id = int(zone.get("id"))
+        except (TypeError, ValueError):
+            continue
+        text = _condition_text(zone.get("condition"))
+        if not text:
+            continue
+        place = str(zone.get("zone") or "")
+        line = f"{place}：{text}" if place else text
+        bucket = result.setdefault(zone_id, [])
+        if line not in bucket:
+            bucket.append(line)
+    return {key: tuple(value) for key, value in result.items()}
+
+
+@lru_cache(maxsize=1)
+def _non_mega_forms_by_base() -> dict[int, tuple[dict[str, Any], ...]]:
+    """基础图鉴编号 -> 其他形态（不含 Mega），用于图鉴竖排对比。"""
+    species = _species()
+    conditions = _form_zone_conditions()
+    grouped: dict[int, list[dict[str, Any]]] = {}
+    for form_id, form in _forms().items():
+        if form.get("mega"):
+            continue
+        try:
+            base_id = int(form.get("base") or 0)
+            form_key = int(form_id)
+        except (TypeError, ValueError):
+            continue
+        raw = species.get(str(base_id)) or {}
+        stats = [int(value) for value in (form.get("stats") or raw.get("s") or [0] * 6)]
+        while len(stats) < 6:
+            stats.append(0)
+        types = [str(item) for item in form.get("types") or raw.get("t") or []]
+        grouped.setdefault(base_id, []).append(
+            {
+                "id": form_key,
+                "name": _display_form_name(species_name(base_id), str(form.get("name") or "")),
+                "types": types,
+                "type_names": [type_name(item) for item in types],
+                "stat_values": stats[:6],
+                "total": sum(stats[:6]),
+                "condition": "，".join(conditions.get(form_key, ())),
+            }
+        )
+    return {base: tuple(sorted(rows, key=lambda item: item["id"])) for base, rows in grouped.items()}
 
 
 def _money_label(price: Any) -> str:
@@ -1015,11 +1093,11 @@ def item_sources(item_key: str) -> str:
         if str(entry.get("key")) != item_key:
             continue
         zone = int(entry.get("zone") or 0)
-        sources.append(f"精英 {species_name(zone)} 第{entry.get('tier')}层")
+        sources.append(_elite_label(zone, entry.get("tier")))
 
     seen: set[str] = set()
     unique = [source for source in sources if not (source in seen or seen.add(source))]
-    return "；".join(unique)
+    return "，".join(unique)
 
 
 def _drop_locations(drop: dict[str, Any]) -> list[str]:
@@ -1126,8 +1204,12 @@ def group_capture_locations(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return result
 
 
-def capture_locations(species_id: int) -> list[dict[str, Any]]:
-    """返回野生捕捉地、固定神兽地点、漫游信息和天气/时间条件。"""
+def capture_locations(species_id: int, form_id: int | None = None) -> list[dict[str, Any]]:
+    """返回野生捕捉地、固定神兽地点、漫游信息和天气/时间条件。
+
+    form_id 用于形态查询：只展示该形态自己的特殊地点条件，
+    其余形态的条件交给图鉴里的「其他形态」竖排列表展示。
+    """
     rows = [dict(item) for item in _capture_index().get(species_id, [])]
     forms = _forms()
 
@@ -1137,7 +1219,14 @@ def capture_locations(species_id: int) -> list[dict[str, Any]]:
         except (TypeError, ValueError):
             continue
         form = forms.get(str(zone_id))
-        base_id = int(form["base"]) if form else zone_id
+        if form:
+            if form_id is None or zone_id != form_id:
+                continue
+            base_id = int(form["base"])
+        else:
+            if form_id is not None:
+                continue
+            base_id = zone_id
         if base_id != species_id:
             continue
         level = zone.get("level")
@@ -1216,6 +1305,91 @@ def _rarity(raw: dict[str, Any]) -> str:
     return "常见"
 
 
+@lru_cache(maxsize=1)
+def stat_leaderboard() -> tuple[dict[str, Any], ...]:
+    """按种族值总和排序；包含 Mega 和有独立种族值的形态，跳过纯外观形态。"""
+    species = _species()
+    rows: list[dict[str, Any]] = []
+    for species_id, raw in species.items():
+        stats = [int(value) for value in (raw.get("s") or [0] * 6)][:6]
+        while len(stats) < 6:
+            stats.append(0)
+        types = [str(item) for item in raw.get("t") or []]
+        rows.append(
+            {
+                "id": int(species_id),
+                "name": species_name(int(species_id)),
+                "types": types,
+                "type_names": [type_name(item) for item in types],
+                "stat_values": stats,
+                "total": sum(stats),
+                "is_form": False,
+                "mega": False,
+            }
+        )
+    for form_id, form in _forms().items():
+        try:
+            base_id = int(form.get("base") or 0)
+            form_key = int(form_id)
+        except (TypeError, ValueError):
+            continue
+        raw = species.get(str(base_id)) or {}
+        base_stats = [int(value) for value in (raw.get("s") or [0] * 6)][:6]
+        while len(base_stats) < 6:
+            base_stats.append(0)
+        form_stats = form.get("stats")
+        stats = [int(value) for value in form_stats][:6] if form_stats else list(base_stats)
+        while len(stats) < 6:
+            stats.append(0)
+        if not form.get("mega") and stats == base_stats:
+            continue
+        types = [str(item) for item in form.get("types") or raw.get("t") or []]
+        rows.append(
+            {
+                "id": form_key,
+                "name": _display_form_name(species_name(base_id), str(form.get("name") or "")),
+                "types": types,
+                "type_names": [type_name(item) for item in types],
+                "stat_values": stats,
+                "total": sum(stats),
+                "is_form": True,
+                "mega": bool(form.get("mega")),
+            }
+        )
+    rows.sort(key=lambda item: (-item["total"], item["id"]))
+    return tuple(rows)
+
+
+def _variants_for(base_id: int, species_id: int) -> list[dict[str, Any]]:
+    """基础形态 + 其他形态的竖排对比数据；没有其他形态时返回空列表。"""
+    form_rows = _non_mega_forms_by_base().get(base_id, ())
+    if not form_rows:
+        return []
+    raw = _species().get(str(base_id)) or {}
+    stats = [int(value) for value in raw.get("s") or [0] * 6][:6]
+    while len(stats) < 6:
+        stats.append(0)
+    types = [str(item) for item in raw.get("t") or []]
+    base_name = species_name(base_id)
+    variants: list[dict[str, Any]] = [
+        {
+            "id": base_id,
+            "name": base_name,
+            "types": types,
+            "type_names": [type_name(item) for item in types],
+            "stat_values": stats,
+            "total": sum(stats),
+            "condition": "，".join(_form_zone_conditions().get(base_id, ())),
+            "current": species_id == base_id,
+        }
+    ]
+    for row in form_rows:
+        item = dict(row)
+        item["current"] = int(row["id"]) == species_id
+        variants.append(item)
+    return variants
+
+
 def species_info(species_id: int, shiny: bool = False) -> dict[str, Any]:
     """组装图鉴卡片需要的全部信息；形态使用基础种族的图鉴/进化/捕捉数据。"""
     form = _forms().get(str(species_id))
@@ -1228,6 +1402,8 @@ def species_info(species_id: int, shiny: bool = False) -> dict[str, Any]:
     flavor = str(entry[2]) if len(entry) > 2 else ""
     types = [str(item) for item in (form.get("types") if form else raw.get("t")) or []]
     stats = form.get("stats") if form else raw.get("s")
+    if not stats:
+        stats = raw.get("s")
     stats = [int(value) for value in (stats or [0] * 6)][:6]
     while len(stats) < 6:
         stats.append(0)
@@ -1240,6 +1416,7 @@ def species_info(species_id: int, shiny: bool = False) -> dict[str, Any]:
         "dex_id": base_id,
         "sprite_id": species_id,
         "name": name,
+        "display_name": _display_form_name(base_name, name) if form else name,
         "base_name": base_name,
         "genus": genus,
         "flavor": flavor,
@@ -1262,6 +1439,7 @@ def species_info(species_id: int, shiny: bool = False) -> dict[str, Any]:
         "evolution": evolution_chain(base_id),
         "defense": defensive_matchups(types),
         "offense": offensive_matchups(types),
-        "capture": group_capture_locations(capture_locations(base_id)),
+        "capture": group_capture_locations(capture_locations(base_id, species_id if form else None)),
+        "variants": _variants_for(base_id, species_id),
         "build": data_build(),
     }

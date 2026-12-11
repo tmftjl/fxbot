@@ -11,8 +11,8 @@ from PIL import Image
 
 from fxbot.core.router import HandlerContext, _Finished
 from fxbot.core.matching import MatchResult
-from fxbot.plugins.pokecatch import data, handle_pokedex
-from fxbot.plugins.pokecatch.renderer import render_gym_image, render_pokedex_image
+from fxbot.plugins.pokecatch import data, handle_pokedex, handle_stat_ranking
+from fxbot.plugins.pokecatch.renderer import render_gym_image, render_stat_ranking, render_pokedex_image
 
 
 class LookupTests(unittest.TestCase):
@@ -175,6 +175,43 @@ class InfoTests(unittest.TestCase):
         self.assertIn("商店", source)
         self.assertIn("50万", source)
 
+    def test_form_stats_fallback(self) -> None:
+        base = data.species_info(649)
+        form = data.species_info(64901)
+        self.assertEqual(form["total"], base["total"])
+        self.assertEqual(form["stat_values"], base["stat_values"])
+        self.assertGreater(form["total"], 0)
+
+    def test_form_variants(self) -> None:
+        info = data.species_info(646)
+        names = [item["name"] for item in info["variants"]]
+        self.assertEqual(names, ["酋雷姆", "酋雷姆·暗黑酋雷姆", "酋雷姆·焰白酋雷姆"])
+        self.assertTrue(info["variants"][0]["current"])
+        dark = next(item for item in info["variants"] if "暗黑" in item["name"])
+        self.assertIn("在精英I中打败捷克罗姆", dark["condition"])
+        self.assertEqual(dark["total"], 700)
+
+    def test_form_capture_attribution(self) -> None:
+        base_rows = data.capture_locations(646)
+        base_conditions = [condition for row in base_rows for condition in row["conditions"]]
+        self.assertIn("拥有莱希拉姆和捷克罗姆", base_conditions)
+        self.assertNotIn("拥有酋雷姆，在精英I中打败捷克罗姆", base_conditions)
+        form_rows = data.capture_locations(646, 64601)
+        form_conditions = [condition for row in form_rows for condition in row["conditions"]]
+        self.assertIn("拥有酋雷姆，在精英I中打败捷克罗姆", form_conditions)
+        self.assertNotIn("拥有莱希拉姆和捷克罗姆", form_conditions)
+
+    def test_stat_leaderboard(self) -> None:
+        rows = data.stat_leaderboard()
+        self.assertGreater(len(rows), 700)
+        self.assertEqual(rows[0]["name"], "超级超梦X")
+        self.assertEqual(rows[0]["total"], 780)
+        totals = [row["total"] for row in rows]
+        self.assertEqual(totals, sorted(totals, reverse=True))
+        names = {row["name"] for row in rows}
+        self.assertIn("酋雷姆·暗黑酋雷姆", names)
+        self.assertFalse(any(name.startswith("彩粉蝶·") for name in names))
+
     def test_mega_info(self) -> None:
         megas = data.mega_info(6)
         self.assertEqual(len(megas), 2)
@@ -222,6 +259,20 @@ class RenderTests(unittest.TestCase):
         self.assertTrue((renderer.SPRITE_DIR / "1.png").is_file())
         self.assertTrue((renderer.SPRITE_DIR / "721.png").is_file())
 
+    def test_render_form_png(self) -> None:
+        payload = render_pokedex_image(data.species_info(64601))
+        self.assertTrue(payload.startswith(b"\x89PNG"))
+        image = Image.open(BytesIO(payload))
+        self.assertGreaterEqual(image.width, 680)
+        self.assertGreater(image.height, 800)
+
+    def test_render_stat_ranking_png(self) -> None:
+        payload = render_stat_ranking(list(data.stat_leaderboard()), 1, 30)
+        self.assertTrue(payload.startswith(b"\x89PNG"))
+        image = Image.open(BytesIO(payload))
+        self.assertGreaterEqual(image.width, 680)
+        self.assertGreater(image.height, 1500)
+
     def test_render_gym_png(self) -> None:
         gyms = data.gyms_for_region("kanto")
         challenges = data.challenges_for_region("kanto")
@@ -244,6 +295,20 @@ class HandlerTests(unittest.IsolatedAsyncioTestCase):
         )
         with self.assertRaises(_Finished):
             await handle_pokedex(context)
+        sent = bot.send.await_args.args[1]
+        self.assertEqual(sent.segments[-1].type, "image")
+        self.assertTrue(bytes(sent.segments[-1].data["file"]).startswith(b"\x89PNG"))
+
+    async def test_stat_handler_sends_png(self) -> None:
+        bot = SimpleNamespace(send=AsyncMock())
+        event = SimpleNamespace(target="target")
+        context = HandlerContext(
+            bot=bot,
+            event=event,
+            match=MatchResult("", named_groups=()),
+        )
+        with self.assertRaises(_Finished):
+            await handle_stat_ranking(context)
         sent = bot.send.await_args.args[1]
         self.assertEqual(sent.segments[-1].type, "image")
         self.assertTrue(bytes(sent.segments[-1].data["file"]).startswith(b"\x89PNG"))

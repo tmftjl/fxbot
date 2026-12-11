@@ -67,16 +67,17 @@ SPRITE_CACHE_LIMIT = 256
 SPRITE_DIR: Path = Path(__file__).resolve().parent / "resources" / "sprites"
 
 _FONT_PATH = get_shared_font_path("FZB.ttf")
-F_NAME = load_font(_FONT_PATH, 54)
-F_NO = load_font(_FONT_PATH, 19)
-F_GENUS = load_font(_FONT_PATH, 23)
-F_H2 = load_font(_FONT_PATH, 27)
-F_BODY = load_font(_FONT_PATH, 21)
-F_SMALL = load_font(_FONT_PATH, 17)
-F_TINY = load_font(_FONT_PATH, 14)
-F_MICRO = load_font(_FONT_PATH, 12)
-F_CHIP = load_font(_FONT_PATH, 15)
-F_STAT = load_font(_FONT_PATH, 18)
+F_NAME = load_font(_FONT_PATH, 56)
+F_NO = load_font(_FONT_PATH, 21)
+F_GENUS = load_font(_FONT_PATH, 26)
+F_H2 = load_font(_FONT_PATH, 30)
+F_BODY = load_font(_FONT_PATH, 23)
+F_SMALL = load_font(_FONT_PATH, 19)
+F_TINY = load_font(_FONT_PATH, 16)
+F_MICRO = load_font(_FONT_PATH, 14)
+F_CHIP = load_font(_FONT_PATH, 16)
+F_STAT = load_font(_FONT_PATH, 20)
+F_NANO = load_font(_FONT_PATH, 12)
 
 _FALLBACK_PATH = get_jp_fallback_font_path()
 _FALLBACK_FONTS: dict[int, Any] = {}
@@ -224,6 +225,12 @@ def _wrap_delimited(text: str, font: Any, max_width: float, separator: str = "�
     lines: list[str] = []
     line = ""
     for part in parts:
+        if _text_width(part, font) > max_width:
+            if line:
+                lines.append(line)
+                line = ""
+            lines.extend(_wrap_text(part, font, max_width))
+            continue
         candidate = part if not line else f"{line}{separator}{part}"
         if line and _text_width(candidate, font) > max_width:
             lines.append(line)
@@ -357,7 +364,7 @@ def _pack_chips(keys: list[str], max_width: float) -> list[list[str]]:
     return rows
 
 
-def _draw_chip(draw: ImageDraw.ImageDraw, x: float, y: float, key: str, height: int = 22) -> int:
+def _draw_chip(draw: ImageDraw.ImageDraw, x: float, y: float, key: str, height: int = 24) -> int:
     name = type_name(key)
     width = _chip_width(name)
     draw.rounded_rectangle((x, y, x + width, y + height), radius=6, fill=type_color(key))
@@ -379,15 +386,15 @@ def _draw_chips(draw: ImageDraw.ImageDraw, x: float, y: float, keys: list[str], 
         cursor = x
         for key in row:
             cursor += _draw_chip(draw, cursor, y, key) + 4
-        y += 30
+        y += 34
     return y
 
 
 def _section_title(draw: ImageDraw.ImageDraw, y: float, title: str) -> float:
-    draw.rectangle((CONTENT_LEFT, y + 3, CONTENT_LEFT + 3, y + 23), fill=RED)
+    draw.rectangle((CONTENT_LEFT, y + 3, CONTENT_LEFT + 3, y + 27), fill=RED)
     _draw_text(
         draw,
-        (CONTENT_LEFT + 11, y + 13),
+        (CONTENT_LEFT + 11, y + 15),
         title,
         font=F_H2,
         fill=TEXT,
@@ -395,8 +402,8 @@ def _section_title(draw: ImageDraw.ImageDraw, y: float, title: str) -> float:
         stroke_width=1,
         stroke_fill=(0, 0, 0),
     )
-    draw.line((CONTENT_LEFT, y + 34, CONTENT_LEFT + CONTENT_WIDTH, y + 34), fill=LINE, width=1)
-    return y + 44
+    draw.line((CONTENT_LEFT, y + 38, CONTENT_LEFT + CONTENT_WIDTH, y + 38), fill=LINE, width=1)
+    return y + 48
 
 
 def _draw_header(draw: ImageDraw.ImageDraw, info: dict[str, Any], y: float) -> float:
@@ -410,8 +417,8 @@ def _draw_header(draw: ImageDraw.ImageDraw, info: dict[str, Any], y: float) -> f
         anchor="rm",
     )
 
-    name_y = y + 24
-    name = _clean(info["name"])
+    name_y = y + 26
+    name = _clean(info.get("display_name") or info["name"])
     _draw_text(
         draw,
         (CONTENT_LEFT, name_y),
@@ -434,10 +441,10 @@ def _draw_header(draw: ImageDraw.ImageDraw, info: dict[str, Any], y: float) -> f
     tag_x = CONTENT_LEFT + _text_width(name, F_NAME) + 12
     for label, color, text_color in tags:
         width = 62 if len(label) > 2 else 56
-        draw.rounded_rectangle((tag_x, name_y + 10, tag_x + width, name_y + 38), radius=6, fill=color)
+        draw.rounded_rectangle((tag_x, name_y + 12, tag_x + width, name_y + 44), radius=6, fill=color)
         _draw_text(
             draw,
-            (tag_x + width / 2, name_y + 24),
+            (tag_x + width / 2, name_y + 28),
             label,
             font=F_CHIP,
             fill=text_color,
@@ -447,7 +454,7 @@ def _draw_header(draw: ImageDraw.ImageDraw, info: dict[str, Any], y: float) -> f
 
     _draw_text(
         draw,
-        (CONTENT_LEFT, y + 88),
+        (CONTENT_LEFT, y + 94),
         _clean(info.get("genus") or "未知宝可梦"),
         font=F_GENUS,
         fill=MUTED,
@@ -459,7 +466,7 @@ def _draw_header(draw: ImageDraw.ImageDraw, info: dict[str, Any], y: float) -> f
     total = sum(item[2] for item in chips) + max(0, len(chips) - 1) * 5
     cursor = CONTENT_LEFT + CONTENT_WIDTH - total
     for key, _name, _width in chips:
-        cursor += _draw_chip(draw, cursor, y + 82, key, height=24) + 5
+        cursor += _draw_chip(draw, cursor, y + 86, key, height=28) + 5
 
     facts: list[str] = []
     height = info.get("height")
@@ -469,24 +476,24 @@ def _draw_header(draw: ImageDraw.ImageDraw, info: dict[str, Any], y: float) -> f
     if weight is not None:
         facts.append(f"体重 {float(weight):g}kg")
     if info.get("capture_rate") is not None:
-        facts.append(f"捕获率 {info['capture_rate']}")
+        facts.append(f"捕获 {info['capture_rate']}")
     if info.get("rarity"):
         facts.append(f"稀有度 {info['rarity']}")
     if info.get("stat_rank"):
-        facts.append(f"种族值排名 {info['stat_rank']}/{info['stat_total_count']}")
+        facts.append(f"排名 {info['stat_rank']}/{info['stat_total_count']}")
     facts_lines: list[str] = []
     if facts:
         facts_lines = _wrap_text("  ".join(facts), F_TINY, CONTENT_WIDTH)
         for index, line in enumerate(facts_lines):
             _draw_text(
                 draw,
-                (CONTENT_LEFT, y + 116 + index * 18),
+                (CONTENT_LEFT, y + 126 + index * 20),
                 line,
                 font=F_TINY,
                 fill=MUTED,
                 anchor="la",
             )
-    return y + 140 + max(0, len(facts_lines) - 1) * 18
+    return y + 152 + max(0, len(facts_lines) - 1) * 20
 
 
 def _draw_stats(
@@ -495,39 +502,39 @@ def _draw_stats(
     draw.rounded_rectangle((x, y, x + width, y + height), radius=12, fill=PANEL_2, outline=LINE, width=1)
     inner_x = x + 12
     inner_width = width - 24
-    bar_left = inner_x + 86
-    bar_width = inner_width - 86
-    row_y = y + 10
+    bar_left = inner_x + 96
+    bar_width = inner_width - 96
+    row_y = y + 12
     values = info["stat_values"]
     for index, ((label, value), color) in enumerate(zip(info["stats"], STAT_COLORS, strict=True)):
-        _draw_text(draw, (inner_x, row_y + 13), label, font=F_STAT, fill=MUTED, anchor="lm")
-        _draw_text(draw, (inner_x + 76, row_y + 13), str(value), font=F_STAT, fill=TEXT, anchor="rm")
-        draw.rounded_rectangle((bar_left, row_y + 8, bar_left + bar_width, row_y + 16), radius=4, fill=LINE)
+        _draw_text(draw, (inner_x, row_y + 14), label, font=F_STAT, fill=MUTED, anchor="lm")
+        _draw_text(draw, (inner_x + 86, row_y + 14), str(value), font=F_STAT, fill=TEXT, anchor="rm")
+        draw.rounded_rectangle((bar_left, row_y + 9, bar_left + bar_width, row_y + 18), radius=4, fill=LINE)
         fill_width = max(3.0, bar_width * min(values[index] / STAT_BAR_MAX, 1.0))
-        draw.rounded_rectangle((bar_left, row_y + 8, bar_left + fill_width, row_y + 16), radius=4, fill=color)
+        draw.rounded_rectangle((bar_left, row_y + 9, bar_left + fill_width, row_y + 18), radius=4, fill=color)
         for ratio in (0.25, 0.5, 0.75):
             tick_x = bar_left + bar_width * ratio
-            draw.line((tick_x, row_y + 8, tick_x, row_y + 16), fill=BG, width=1)
-        row_y += 25
+            draw.line((tick_x, row_y + 9, tick_x, row_y + 18), fill=BG, width=1)
+        row_y += 27
 
     row_y += 2
     draw.line((inner_x, row_y, inner_x + inner_width, row_y), fill=LINE, width=1)
     row_y += 4
-    _draw_text(draw, (inner_x, row_y + 9), "合计", font=F_STAT, fill=MUTED, anchor="lm")
-    _draw_text(draw, (inner_x + 76, row_y + 9), str(info["total"]), font=F_STAT, fill=YELLOW, anchor="rm")
+    _draw_text(draw, (inner_x, row_y + 11), "合计", font=F_STAT, fill=MUTED, anchor="lm")
+    _draw_text(draw, (inner_x + 86, row_y + 11), str(info["total"]), font=F_STAT, fill=YELLOW, anchor="rm")
     total_width = max(3.0, bar_width * min(info["total"] / TOTAL_BAR_MAX, 1.0))
-    draw.rounded_rectangle((bar_left, row_y + 3, bar_left + bar_width, row_y + 11), radius=4, fill=LINE)
-    draw.rounded_rectangle((bar_left, row_y + 3, bar_left + total_width, row_y + 11), radius=4, fill=YELLOW)
+    draw.rounded_rectangle((bar_left, row_y + 4, bar_left + bar_width, row_y + 13), radius=4, fill=LINE)
+    draw.rounded_rectangle((bar_left, row_y + 4, bar_left + total_width, row_y + 13), radius=4, fill=YELLOW)
     for ratio in (0.25, 0.5, 0.75):
         tick_x = bar_left + bar_width * ratio
-        draw.line((tick_x, row_y + 3, tick_x, row_y + 11), fill=BG, width=1)
+        draw.line((tick_x, row_y + 4, tick_x, row_y + 13), fill=BG, width=1)
 
 
 def _draw_flavor(draw: ImageDraw.ImageDraw, y: float, flavor: str) -> float:
     if not flavor:
         return y
     lines = _wrap_text(flavor, F_BODY, CONTENT_WIDTH - 40)
-    height = 28 + len(lines) * 28
+    height = 32 + len(lines) * 30
     draw.rounded_rectangle(
         (CONTENT_LEFT, y, CONTENT_LEFT + CONTENT_WIDTH, y + height),
         radius=10,
@@ -536,10 +543,10 @@ def _draw_flavor(draw: ImageDraw.ImageDraw, y: float, flavor: str) -> float:
         width=1,
     )
     draw.rectangle((CONTENT_LEFT + 1, y + 1, CONTENT_LEFT + 3, y + height - 1), fill=RED)
-    line_y = y + 14
+    line_y = y + 16
     for line in lines:
         _draw_text(draw, (CONTENT_LEFT + 18, line_y), line, font=F_BODY, fill=TEXT, anchor="la")
-        line_y += 28
+        line_y += 30
     return y + height
 
 
@@ -556,9 +563,9 @@ def _draw_evolution(
         return y
 
     y = _section_title(draw, y, "进化链")
-    node_height = 118
+    node_height = 126
     gap = 40.0
-    node_width = max(100, min(120, int((CONTENT_WIDTH - max(0, len(path) - 1) * gap) / len(path))))
+    node_width = max(104, min(128, int((CONTENT_WIDTH - max(0, len(path) - 1) * gap) / len(path))))
     total = len(path) * node_width + max(0, len(path) - 1) * gap
     cursor = CONTENT_LEFT + (CONTENT_WIDTH - total) / 2
     for index, node in enumerate(path):
@@ -572,21 +579,21 @@ def _draw_evolution(
             width=2 if node.current else 1,
         )
         sprite = sprites.get(node.species_id) or _placeholder((68, 56), node.name)
-        fitted = _fit_sprite(sprite, node_width - 28, 72)
+        fitted = _fit_sprite(sprite, node_width - 28, 80)
         image.alpha_composite(
             fitted,
-            (round(cursor + (node_width - fitted.width) / 2), round(y + 8 + (72 - fitted.height) / 2)),
+            (round(cursor + (node_width - fitted.width) / 2), round(y + 8 + (80 - fitted.height) / 2)),
         )
         _draw_text(
             draw,
-            (cursor + node_width / 2, y + 88),
+            (cursor + node_width / 2, y + 94),
             node.name,
             font=F_SMALL,
             fill=TEXT if node.current else MUTED,
             anchor="ma",
         )
         if index < len(path) - 1:
-            line_y = y + 56
+            line_y = y + 62
             draw.line((cursor + node_width + 6, line_y, cursor + node_width + gap - 10, line_y), fill=MUTED, width=1)
             arrow_x = cursor + node_width + gap - 10
             draw.polygon(
@@ -611,19 +618,19 @@ def _draw_evolution(
             transitions.append(f"{path[index - 1].name} -> {node.name}：{' / '.join(parts)}")
     if transitions:
         y += 8
-        lines = _wrap_text("；".join(transitions), F_TINY, CONTENT_WIDTH - 4)
+        lines = _wrap_text("，".join(transitions), F_TINY, CONTENT_WIDTH - 4)
         for line in lines[:3]:
             _draw_text(draw, (CONTENT_LEFT, y), line, font=F_TINY, fill=MUTED, anchor="la")
-            y += 16
+            y += 19
         y += 2
 
     if branches:
         y += 12
         _draw_text(draw, (CONTENT_LEFT, y), "分支进化", font=F_TINY, fill=MUTED, anchor="la")
-        y += 18
-        cell_width = 88
-        cell_gap = 8
-        cell_height = 112
+        y += 20
+        cell_width = 96
+        cell_gap = 10
+        cell_height = 124
         per_row = min(4, max(1, int((CONTENT_WIDTH + cell_gap) // (cell_width + cell_gap))))
         for start in range(0, len(branches), per_row):
             row = branches[start : start + per_row]
@@ -638,14 +645,14 @@ def _draw_evolution(
                     width=1,
                 )
                 sprite = sprites.get(node.species_id) or _placeholder((68, 56), node.name)
-                fitted = _fit_sprite(sprite, 40, 34)
+                fitted = _fit_sprite(sprite, 48, 40)
                 image.alpha_composite(
                     fitted,
-                    (round(cursor + (cell_width - fitted.width) / 2), round(y + 6 + (34 - fitted.height) / 2)),
+                    (round(cursor + (cell_width - fitted.width) / 2), round(y + 6 + (40 - fitted.height) / 2)),
                 )
                 _draw_text(
                     draw,
-                    (cursor + cell_width / 2, y + 46),
+                    (cursor + cell_width / 2, y + 50),
                     node.name,
                     font=F_SMALL,
                     fill=TEXT,
@@ -660,14 +667,14 @@ def _draw_evolution(
                 for line_index, line in enumerate(lines[:2]):
                     _draw_text(
                         draw,
-                        (cursor + cell_width / 2, y + 66 + line_index * 14),
+                        (cursor + cell_width / 2, y + 72 + line_index * 16),
                         line,
                         font=F_MICRO,
                         fill=MUTED,
                         anchor="ma",
                     )
                 cursor += cell_width + cell_gap
-            y += cell_height + 8
+            y += cell_height + 10
 
     branch_regions: list[str] = []
     for node in branches:
@@ -687,7 +694,7 @@ def _draw_evolution(
         lines = _wrap_text("地区：" + "  ".join(pieces), F_MICRO, CONTENT_WIDTH - 4)
         for line in lines[:2]:
             _draw_text(draw, (CONTENT_LEFT, y), line, font=F_MICRO, fill=MUTED, anchor="la")
-            y += 15
+            y += 17
 
     items: list[str] = []
     for index, node in enumerate(path):
@@ -704,11 +711,11 @@ def _draw_evolution(
     if item_lines:
         y += 2
         _draw_text(draw, (CONTENT_LEFT, y), "道具来源：", font=F_TINY, fill=MUTED, anchor="la")
-        y += 18
+        y += 20
         for line in item_lines:
             for wrapped in _wrap_text(f"- {line}", F_MICRO, CONTENT_WIDTH - 16):
                 _draw_text(draw, (CONTENT_LEFT + 10, y), wrapped, font=F_MICRO, fill=MUTED, anchor="la")
-                y += 15
+                y += 17
 
     return y + 6
 
@@ -718,16 +725,16 @@ def _draw_capture(draw: ImageDraw.ImageDraw, info: dict[str, Any], y: float) -> 
     y = _section_title(draw, y, "捕捉地")
 
     prepared: list[tuple[dict[str, Any], list[str], list[str], int]] = []
-    total_height = 34
+    total_height = 42
     for item in locations:
         place_lines = _wrap_delimited(str(item.get("place") or ""), F_TINY, 224)
-        detail = "/".join(item.get("conditions") or []) or "—"
-        detail_lines = _wrap_text(detail, F_TINY, 210)
-        row_height = max(25, max(len(place_lines) * 17, len(detail_lines) * 16) + 8)
+        detail = "，".join(item.get("conditions") or []) or "—"
+        detail_lines = _wrap_delimited(detail, F_TINY, 210, "，")
+        row_height = max(30, max(len(place_lines) * 19, len(detail_lines) * 18) + 8)
         prepared.append((item, place_lines, detail_lines, row_height))
         total_height += row_height
     if not locations:
-        total_height = 59
+        total_height = 68
 
     draw.rounded_rectangle(
         (CONTENT_LEFT, y, CONTENT_LEFT + CONTENT_WIDTH, y + total_height),
@@ -739,18 +746,18 @@ def _draw_capture(draw: ImageDraw.ImageDraw, info: dict[str, Any], y: float) -> 
     for label, x in (("地区", 10), ("章节/徽章", 64), ("地点", 166), ("条件", 404)):
         _draw_text(
             draw,
-            (CONTENT_LEFT + x, y + 16),
+            (CONTENT_LEFT + x, y + 20),
             label,
             font=F_MICRO,
             fill=MUTED,
             anchor="lm",
         )
 
-    cursor = y + 22
+    cursor = y + 28
     if not locations:
         _draw_text(
             draw,
-            (CONTENT_LEFT + 12, cursor + 12),
+            (CONTENT_LEFT + 12, cursor + 14),
             "暂未收录野生捕捉地（可能是固定地点或特殊条件）",
             font=F_TINY,
             fill=MUTED,
@@ -760,15 +767,15 @@ def _draw_capture(draw: ImageDraw.ImageDraw, info: dict[str, Any], y: float) -> 
 
     for item, place_lines, detail_lines, row_height in prepared:
         region = item.get("region") or "特殊"
-        chip_y = cursor + (row_height - 16) / 2
+        chip_y = cursor + 2
         draw.rounded_rectangle(
-            (CONTENT_LEFT + 10, chip_y, CONTENT_LEFT + 56, chip_y + 16),
+            (CONTENT_LEFT + 10, chip_y, CONTENT_LEFT + 56, chip_y + 20),
             radius=5,
             fill=REGION_COLORS.get(region, REGION_COLORS["特殊"]),
         )
         _draw_text(
             draw,
-            (CONTENT_LEFT + 33, chip_y + 8),
+            (CONTENT_LEFT + 33, chip_y + 10),
             region,
             font=F_MICRO,
             fill=WHITE,
@@ -780,16 +787,16 @@ def _draw_capture(draw: ImageDraw.ImageDraw, info: dict[str, Any], y: float) -> 
         chapter_fill = GOLD if "徽章" in chapter else MUTED
         _draw_text(
             draw,
-            (CONTENT_LEFT + 64, cursor + row_height / 2),
+            (CONTENT_LEFT + 64, cursor + 3),
             _truncate(chapter, F_TINY, 92),
             font=F_TINY,
             fill=chapter_fill,
-            anchor="lm",
+            anchor="la",
         )
         for index, line in enumerate(place_lines):
             _draw_text(
                 draw,
-                (CONTENT_LEFT + 166, cursor + 4 + index * 17),
+                (CONTENT_LEFT + 166, cursor + 3 + index * 19),
                 line,
                 font=F_TINY,
                 fill=TEXT,
@@ -798,7 +805,7 @@ def _draw_capture(draw: ImageDraw.ImageDraw, info: dict[str, Any], y: float) -> 
         for index, line in enumerate(detail_lines):
             _draw_text(
                 draw,
-                (CONTENT_LEFT + 404, cursor + 4 + index * 16),
+                (CONTENT_LEFT + 404, cursor + 3 + index * 18),
                 line,
                 font=F_TINY,
                 fill=MUTED,
@@ -819,32 +826,39 @@ def _draw_special_forms(
     mega_notes: list[str] = []
     if mega:
         if any(item.get("gem") for item in mega):
-            mega_notes.append(f"Mega形态不能直接捕捉；拿到石头后对{info['base_name']}使用即可。")
-            mega_notes.append("闪光宝可梦需要闪光石头；每队限1只Mega，Mega不能交换。")
+            mega_notes.append(f"Mega形态不能直接捕捉，拿到石头后对{info['base_name']}使用即可。")
+            mega_notes.append("闪光宝可梦需要闪光石头，每队限1只Mega，Mega不能交换。")
         if any(not item.get("gem") for item in mega):
             mega_notes.append("无石头的传说Mega只能在Mega团体战中获得。")
 
     mega_lines: list[str] = []
     for note in mega_notes:
-        mega_lines.extend(_wrap_text(note, F_MICRO, CONTENT_WIDTH - 40))
+        mega_lines.extend(_wrap_text(note, F_SMALL, CONTENT_WIDTH - 56))
 
     shiny_text = [
-        (
-            f"野生 {SHINY_WILD_RATE}；孵蛋 {SHINY_EGG_RATE}"
-            f"（闪光亲本 {SHINY_PARENT_RATE}）；图鉴加成最高 {SHINY_DEX_MAX}"
-        ),
-        f"能力 {SHINY_STAT_BONUS}；捕捉地同普通形态。",
+        f"野生 {SHINY_WILD_RATE}，孵蛋 {SHINY_EGG_RATE}（闪光亲本 {SHINY_PARENT_RATE}）",
+        f"图鉴加成最高 {SHINY_DEX_MAX}",
+        f"能力 {SHINY_STAT_BONUS}，捕捉地同普通形态。",
         "闪光不影响进化，进化条件同普通形态。",
     ]
     shiny_lines: list[str] = []
     for line in shiny_text:
-        shiny_lines.extend(_wrap_text(line, F_MICRO, CONTENT_WIDTH - 120))
-    shiny_row_height = max(42, len(shiny_lines) * 16)
-    shiny_header_height = 22
+        shiny_lines.extend(_wrap_text(line, F_SMALL, CONTENT_WIDTH - 140))
+    shiny_row_height = max(78, len(shiny_lines) * 24)
+    header_height = 34
 
     mega_rows = (len(mega) + 1) // 2
-    mega_height = (22 + mega_rows * 46 + len(mega_lines) * 16 + 6) if mega else 0
-    panel_height = 12 + mega_height + shiny_header_height + shiny_row_height + 12
+    mega_height = (header_height + mega_rows * 84 + len(mega_lines) * 24 + 10) if mega else 0
+
+    row_width = CONTENT_WIDTH - 24
+    variant_rows: list[tuple[dict[str, Any], list[str], int]] = []
+    for variant in info.get("variants") or []:
+        condition = str(variant.get("condition") or "")
+        condition_lines = _wrap_text(condition, F_SMALL, row_width - 116) if condition else []
+        variant_rows.append((variant, condition_lines, 100 + len(condition_lines) * 24))
+    variants_height = (header_height + sum(height + 8 for _, _, height in variant_rows) + 2) if variant_rows else 0
+
+    panel_height = 16 + mega_height + variants_height + header_height + shiny_row_height + 16
     y = _section_title(draw, y, "特殊形态")
     draw.rounded_rectangle(
         (CONTENT_LEFT, y, CONTENT_LEFT + CONTENT_WIDTH, y + panel_height),
@@ -853,56 +867,125 @@ def _draw_special_forms(
         outline=LINE,
         width=1,
     )
-    cursor = y + 12
+    cursor = y + 16
 
     if mega:
         _draw_text(
             draw,
             (CONTENT_LEFT + 12, cursor),
             "Mega进化",
-            font=F_SMALL,
+            font=F_H2,
             fill=(167, 120, 255),
             anchor="la",
         )
-        cursor += 22
+        cursor += header_height
         cell_gap = 12
         cell_width = (CONTENT_WIDTH - 24 - cell_gap) / 2
         for start in range(0, len(mega), 2):
             for column, item in enumerate(mega[start : start + 2]):
                 cell_x = CONTENT_LEFT + 12 + column * (cell_width + cell_gap)
                 sprite = _load_sprite(int(item["id"]), str(item["name"]), False)
-                fitted = _fit_sprite(sprite, 48, 40)
+                fitted = _fit_sprite(sprite, 84, 70)
                 image.alpha_composite(
                     fitted,
-                    (round(cell_x), round(cursor + (46 - fitted.height) / 2)),
+                    (round(cell_x), round(cursor + (84 - fitted.height) / 2)),
                 )
                 label = str(item["name"])
                 if info.get("is_form") and int(item["id"]) == int(info["id"]):
                     label += "（当前）"
-                _draw_text(draw, (cell_x + 56, cursor + 6), label, font=F_SMALL, fill=TEXT, anchor="la")
-                stone = str(item.get("gem_name") or "无石头（Mega团体战捕获）")
-                _draw_text(draw, (cell_x + 56, cursor + 26), stone, font=F_MICRO, fill=MUTED, anchor="la")
-            cursor += 46
+                _draw_text(draw, (cell_x + 96, cursor + 10), label, font=F_H2, fill=TEXT, anchor="la")
+                stone = str(item.get("gem_name") or "无石头（Mega团体战）")
+                _draw_text(draw, (cell_x + 96, cursor + 50), stone, font=F_TINY, fill=MUTED, anchor="la")
+            cursor += 84
         for line in mega_lines:
-            _draw_text(draw, (CONTENT_LEFT + 12, cursor), line, font=F_MICRO, fill=MUTED, anchor="la")
-            cursor += 16
-        cursor += 6
+            _draw_text(draw, (CONTENT_LEFT + 12, cursor), line, font=F_SMALL, fill=MUTED, anchor="la")
+            cursor += 24
+        cursor += 10
 
-    _draw_text(draw, (CONTENT_LEFT + 12, cursor), "闪光", font=F_SMALL, fill=GOLD, anchor="la")
-    cursor += shiny_header_height
+    if variant_rows:
+        _draw_text(
+            draw,
+            (CONTENT_LEFT + 12, cursor),
+            "其他形态",
+            font=F_H2,
+            fill=(95, 190, 255),
+            anchor="la",
+        )
+        cursor += header_height
+        for variant, condition_lines, row_height in variant_rows:
+            current = bool(variant.get("current"))
+            draw.rounded_rectangle(
+                (CONTENT_LEFT + 12, cursor, CONTENT_LEFT + CONTENT_WIDTH - 12, cursor + row_height),
+                radius=8,
+                fill=SUNKEN,
+                outline=YELLOW if current else LINE,
+                width=1,
+            )
+            sprite = _load_sprite(int(variant["id"]), str(variant["name"]), False)
+            fitted = _fit_sprite(sprite, 72, 62)
+            image.alpha_composite(
+                fitted,
+                (
+                    round(CONTENT_LEFT + 20 + (72 - fitted.width) / 2),
+                    round(cursor + 10 + (62 - fitted.height) / 2),
+                ),
+            )
+            name_x = CONTENT_LEFT + 106
+            variant_name = str(variant["name"])
+            _draw_text(draw, (name_x, cursor + 8), variant_name, font=F_H2, fill=TEXT, anchor="la")
+            if current:
+                _draw_text(
+                    draw,
+                    (name_x + _text_width(variant_name, F_H2) + 8, cursor + 16),
+                    "当前",
+                    font=F_TINY,
+                    fill=YELLOW,
+                    anchor="la",
+                )
+
+            chips = [(key, type_name(key), _chip_width(type_name(key))) for key in variant.get("types") or []]
+            chips_width = sum(width for _, _, width in chips) + max(0, len(chips) - 1) * 5
+            chip_x = CONTENT_LEFT + CONTENT_WIDTH - 20 - chips_width
+            for key, _type_name, _width in chips:
+                chip_x += _draw_chip(draw, chip_x, cursor + 10, key, height=28) + 5
+
+            values = variant["stat_values"]
+            stats_line1 = "  ".join(
+                f"{label}{value}" for label, value in zip(("HP", "攻击", "防御"), values[:3], strict=True)
+            )
+            stats_line2 = "  ".join(
+                f"{label}{value}" for label, value in zip(("特攻", "特防", "速度"), values[3:], strict=True)
+            )
+            stats_line2 += f"  合计 {variant['total']}"
+            _draw_text(draw, (name_x, cursor + 48), stats_line1, font=F_SMALL, fill=MUTED, anchor="la")
+            _draw_text(draw, (name_x, cursor + 72), stats_line2, font=F_SMALL, fill=MUTED, anchor="la")
+            for index, line in enumerate(condition_lines):
+                _draw_text(
+                    draw,
+                    (name_x, cursor + 96 + index * 24),
+                    line,
+                    font=F_SMALL,
+                    fill=MUTED,
+                    anchor="la",
+                )
+            cursor += row_height + 8
+        cursor += 2
+
+    _draw_text(draw, (CONTENT_LEFT + 12, cursor), "闪光", font=F_H2, fill=GOLD, anchor="la")
+    cursor += header_height
     shiny_sprite = _load_sprite(int(info["sprite_id"]), str(info["name"]), True)
-    fitted = _fit_sprite(shiny_sprite, 48, 40)
+    fitted = _fit_sprite(shiny_sprite, 78, 66)
     image.alpha_composite(
         fitted,
         (
-            round(CONTENT_LEFT + 12 + (48 - fitted.width) / 2),
+            round(CONTENT_LEFT + 16 + (78 - fitted.width) / 2),
             round(cursor + (shiny_row_height - fitted.height) / 2),
         ),
     )
-    text_y = cursor + max(0, (shiny_row_height - len(shiny_lines) * 16) // 2) + 2
+    text_y = cursor + max(0, (shiny_row_height - len(shiny_lines) * 24) // 2) + 2
     for line in shiny_lines:
-        _draw_text(draw, (CONTENT_LEFT + 70, text_y), line, font=F_MICRO, fill=MUTED, anchor="la")
-        text_y += 16
+        _draw_text(draw, (CONTENT_LEFT + 104, text_y), line, font=F_SMALL, fill=MUTED, anchor="la")
+        text_y += 24
     return y + panel_height + 10
 
 
@@ -915,21 +998,28 @@ def _draw_type_matchups(draw: ImageDraw.ImageDraw, info: dict[str, Any], y: floa
     offense = info["offense"]
 
     def defense_height() -> float:
-        height = 28.0
+        height = 30.0
         for group in defense:
-            height += 20 + len(_pack_chips(group["types"], inner_width)) * 30
+            height += 22 + len(_pack_chips(group["types"], inner_width)) * 34
         return height
+
+    offense_labels = (
+        ("strong", "克制", (76, 201, 106)),
+        ("resisted", "被抵抗", MUTED),
+        ("immune", "无效", MUTED),
+    )
+    label_offset = max(_text_width(label, F_TINY) for _key, label, _color in offense_labels) + 8
 
     def offense_height() -> float:
-        height = 28.0
+        height = 32.0
         for entry in offense:
-            height += 28
-            for key in ("strong", "resisted", "immune"):
+            height += 32
+            for key, _label, _color in offense_labels:
                 if entry[key]:
-                    height += len(_pack_chips(entry[key], inner_width - 38)) * 30 + 2
+                    height += len(_pack_chips(entry[key], inner_width - label_offset)) * 34 + 2
         return height
 
-    panel_height = max(defense_height(), offense_height()) + 24
+    panel_height = max(defense_height(), offense_height()) + 26
     left_x = CONTENT_LEFT
     right_x = CONTENT_LEFT + panel_width + panel_gap
     for x in (left_x, right_x):
@@ -942,8 +1032,8 @@ def _draw_type_matchups(draw: ImageDraw.ImageDraw, info: dict[str, Any], y: floa
         )
 
     cursor_x = left_x + 10
-    _draw_text(draw, (cursor_x, y + 12), "防御（受到伤害）", font=F_TINY, fill=MUTED, anchor="la")
-    cursor_y = y + 36
+    _draw_text(draw, (cursor_x, y + 14), "防御（受到伤害）", font=F_TINY, fill=MUTED, anchor="la")
+    cursor_y = y + 42
     for group in defense:
         multiplier = group["multiplier"]
         if multiplier > 1:
@@ -953,25 +1043,20 @@ def _draw_type_matchups(draw: ImageDraw.ImageDraw, info: dict[str, Any], y: floa
         else:
             color, label = (76, 201, 106), f"抵抗 {group['label']}"
         _draw_text(draw, (cursor_x, cursor_y), label, font=F_TINY, fill=color, anchor="la")
-        cursor_y += 20
+        cursor_y += 22
         cursor_y = _draw_chips(draw, cursor_x, cursor_y, group["types"], inner_width)
 
     cursor_x = right_x + 10
-    _draw_text(draw, (cursor_x, y + 12), "攻击（本系技能）", font=F_TINY, fill=MUTED, anchor="la")
-    cursor_y = y + 36
+    _draw_text(draw, (cursor_x, y + 14), "攻击（本系技能）", font=F_TINY, fill=MUTED, anchor="la")
+    cursor_y = y + 42
     for entry in offense:
-        chip_width = _draw_chip(draw, cursor_x, cursor_y, entry["type"], height=22)
-        _draw_text(draw, (cursor_x + chip_width + 6, cursor_y + 11), "本系", font=F_TINY, fill=MUTED, anchor="lm")
-        cursor_y += 28
-        for key, label, color in (
-            ("strong", "克制", (76, 201, 106)),
-            ("resisted", "被抵抗", MUTED),
-            ("immune", "无效", MUTED),
-        ):
+        _draw_chip(draw, cursor_x, cursor_y, entry["type"], height=24)
+        cursor_y += 32
+        for key, label, color in offense_labels:
             if not entry[key]:
                 continue
-            _draw_text(draw, (cursor_x, cursor_y + 14), label, font=F_TINY, fill=color, anchor="lm")
-            cursor_y = _draw_chips(draw, cursor_x + 38, cursor_y, entry[key], inner_width - 38)
+            _draw_text(draw, (cursor_x, cursor_y + 16), label, font=F_TINY, fill=color, anchor="lm")
+            cursor_y = _draw_chips(draw, cursor_x + label_offset, cursor_y, entry[key], inner_width - label_offset)
             cursor_y += 2
 
     return y + panel_height + 12
@@ -982,17 +1067,17 @@ def _draw_footer(draw: ImageDraw.ImageDraw, y: float, build: str) -> float:
     version = f"  |  数据 {build}" if build else ""
     _draw_text(
         draw,
-        (CONTENT_LEFT, y + 12),
+        (CONTENT_LEFT, y + 14),
         f"Poke'Catch 图鉴{version}",
         font=F_TINY,
         fill=MUTED,
         anchor="la",
     )
-    return y + 34
+    return y + 38
 
 
 def _draw_card(info: dict[str, Any], sprites: dict[int, Image.Image]) -> bytes:
-    overlay_height = max(3200, 1600 + len(info.get("capture") or []) * 30)
+    overlay_height = max(4800, 1800 + len(info.get("capture") or []) * 34 + len(info.get("variants") or []) * 120)
     overlay = Image.new("RGBA", (WIDTH, overlay_height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
     y = CARD_TOP + PAD + VERTICAL_MARGIN
@@ -1001,7 +1086,7 @@ def _draw_card(info: dict[str, Any], sprites: dict[int, Image.Image]) -> bytes:
     main_y = y + 6
 
     stage_width = 200
-    stage_height = 190
+    stage_height = 205
     draw.rounded_rectangle(
         (CONTENT_LEFT, main_y, CONTENT_LEFT + stage_width, main_y + stage_height),
         radius=14,
@@ -1068,8 +1153,58 @@ def render_pokedex_image(info: dict[str, Any]) -> bytes:
     return _draw_card(info, sprites)
 
 
+def _team_summary(team: list[dict[str, Any]]) -> str:
+    levels = [int(member["level"]) for member in team if member.get("level") is not None]
+    if not levels:
+        return f"队伍 {len(team)} 只"
+    low, high = min(levels), max(levels)
+    level_text = f"Lv.{low}" if low == high else f"Lv.{low}-{high}"
+    return f"队伍 {len(team)} 只 · {level_text}"
+
+
+def _draw_team_slots(
+    image: Image.Image,
+    draw: ImageDraw.ImageDraw,
+    x: float,
+    y: float,
+    width: float,
+    team: list[dict[str, Any]],
+) -> None:
+    if not team:
+        return
+    slots = 6
+    cell = width / slots
+    start = x + (width - len(team) * cell) / 2
+    ace = max(range(len(team)), key=lambda index: int(team[index].get("level") or 0))
+    for index, member in enumerate(team):
+        center = start + index * cell + cell / 2
+        if index == ace:
+            draw.rounded_rectangle(
+                (center - 24, y - 3, center + 24, y + 36),
+                radius=8,
+                fill=(*GOLD, 26),
+                outline=GOLD,
+                width=1,
+            )
+        sprite = _load_sprite(int(member["id"]), str(member["name"]), False)
+        fitted = _fit_sprite(sprite, 40, 34)
+        image.alpha_composite(
+            fitted,
+            (round(center - fitted.width / 2), round(y + (34 - fitted.height) / 2)),
+        )
+        _draw_text(draw, (center, y + 38), str(member["name"]), font=F_TINY, fill=TEXT, anchor="ma")
+        _draw_text(
+            draw,
+            (center, y + 56),
+            f"Lv.{member['level']}",
+            font=F_MICRO,
+            fill=GOLD if index == ace else MUTED,
+            anchor="ma",
+        )
+
+
 def _draw_gym_row(image: Image.Image, draw: ImageDraw.ImageDraw, y: float, order: int, gym: dict[str, Any]) -> float:
-    panel_height = 124
+    panel_height = 172
     type_key = str(gym.get("type") or "")
     color = type_color(type_key) if type_key else MUTED
     draw.rounded_rectangle(
@@ -1079,27 +1214,23 @@ def _draw_gym_row(image: Image.Image, draw: ImageDraw.ImageDraw, y: float, order
         outline=LINE,
         width=1,
     )
-    draw.rounded_rectangle((CONTENT_LEFT + 2, y + 14, CONTENT_LEFT + 6, y + panel_height - 14), radius=2, fill=color)
 
-    frame = (CONTENT_LEFT + 14, y + 16, CONTENT_LEFT + 78, y + 80)
+    frame = (CONTENT_LEFT + 14, y + 16, CONTENT_LEFT + 98, y + 100)
     draw.rounded_rectangle(frame, radius=12, fill=(*color, 40), outline=color, width=2)
     trainer = _load_trainer(str(gym.get("sprite") or ""), str(gym.get("leader") or ""))
-    fitted = _fit_sprite(trainer, 58, 58)
+    fitted = _fit_sprite(trainer, 74, 74)
     image.alpha_composite(
         fitted,
-        (round(CONTENT_LEFT + 14 + (64 - fitted.width) / 2), round(y + 16 + (64 - fitted.height) / 2)),
+        (round(CONTENT_LEFT + 14 + (84 - fitted.width) / 2), round(y + 16 + (84 - fitted.height) / 2)),
     )
 
+    content_x = CONTENT_LEFT + 112
     badge = str(gym.get("badge") or "")
-    badge_width = max(64, int(_text_width(badge, F_CHIP)) + 18)
-    draw.rounded_rectangle(
-        (CONTENT_LEFT + 92, y + 10, CONTENT_LEFT + 92 + badge_width, y + 34),
-        radius=6,
-        fill=GOLD,
-    )
+    badge_width = max(72, int(_text_width(badge, F_CHIP)) + 20)
+    draw.rounded_rectangle((content_x, y + 14, content_x + badge_width, y + 42), radius=7, fill=GOLD)
     _draw_text(
         draw,
-        (CONTENT_LEFT + 92 + badge_width / 2, y + 22),
+        (content_x + badge_width / 2, y + 28),
         badge,
         font=F_CHIP,
         fill=(58, 42, 0),
@@ -1107,45 +1238,22 @@ def _draw_gym_row(image: Image.Image, draw: ImageDraw.ImageDraw, y: float, order
     )
     _draw_text(
         draw,
-        (CONTENT_LEFT + 92 + badge_width + 10, y + 22),
+        (content_x + badge_width + 10, y + 28),
         f"{order:02d}",
         font=F_SMALL,
         fill=MUTED,
         anchor="lm",
     )
-    name_x = CONTENT_LEFT + 92 + badge_width + 46
-    _draw_text(draw, (name_x, y + 10), str(gym.get("gym") or ""), font=F_SMALL, fill=TEXT, anchor="la")
-    _draw_text(
-        draw,
-        (CONTENT_LEFT + 92, y + 38),
-        f"馆主 {gym.get('leader') or ''}",
-        font=F_MICRO,
-        fill=MUTED,
-        anchor="la",
-    )
+    name_x = content_x + badge_width + 48
+    _draw_text(draw, (name_x, y + 12), str(gym.get("gym") or ""), font=F_H2, fill=TEXT, anchor="la")
     if type_key:
         chip_width = _chip_width(str(gym.get("type_name") or type_key))
-        _draw_chip(draw, CONTENT_LEFT + CONTENT_WIDTH - 12 - chip_width, y + 10, type_key, height=22)
+        _draw_chip(draw, CONTENT_LEFT + CONTENT_WIDTH - 12 - chip_width, y + 14, type_key, height=28)
 
     team = (gym.get("team") or [])[:6]
-    cell_width = 86
-    for index, member in enumerate(team):
-        cell_x = CONTENT_LEFT + 92 + index * cell_width
-        sprite = _load_sprite(int(member["id"]), str(member["name"]), False)
-        fitted = _fit_sprite(sprite, 32, 28)
-        image.alpha_composite(
-            fitted,
-            (round(cell_x + (32 - fitted.width) / 2), round(y + 58 + (28 - fitted.height) / 2)),
-        )
-        _draw_text(draw, (cell_x + 16, y + 88), str(member["name"]), font=F_MICRO, fill=TEXT, anchor="ma")
-        _draw_text(
-            draw,
-            (cell_x + 16, y + 101),
-            f"Lv.{member['level']}",
-            font=F_MICRO,
-            fill=MUTED,
-            anchor="ma",
-        )
+    info = f"馆主 {gym.get('leader') or ''} · {_team_summary(team)}"
+    _draw_text(draw, (content_x, y + 52), info, font=F_TINY, fill=MUTED, anchor="la")
+    _draw_team_slots(image, draw, content_x, y + 82, CONTENT_WIDTH - 112 - 12, team)
     return y + panel_height + 10
 
 
@@ -1156,8 +1264,8 @@ def _draw_challenge_card(
     y: float,
     challenge: dict[str, Any],
 ) -> None:
-    card_width = (CONTENT_WIDTH - 12) / 2
-    card_height = 118
+    card_width = CONTENT_WIDTH
+    card_height = 152
     type_key = str(challenge.get("type") or "")
     color = type_color(type_key) if type_key else MUTED
     draw.rounded_rectangle(
@@ -1167,15 +1275,14 @@ def _draw_challenge_card(
         outline=LINE,
         width=1,
     )
-    draw.rounded_rectangle((x + 2, y + 12, x + 5, y + card_height - 12), radius=2, fill=color)
 
-    frame = (x + 10, y + 10, x + 54, y + 54)
+    frame = (x + 14, y + 14, x + 78, y + 78)
     draw.rounded_rectangle(frame, radius=10, fill=(*color, 40), outline=color, width=2)
     trainer = _load_trainer(str(challenge.get("sprite") or ""), str(challenge.get("leader") or ""))
-    fitted = _fit_sprite(trainer, 40, 40)
+    fitted = _fit_sprite(trainer, 56, 56)
     image.alpha_composite(
         fitted,
-        (round(x + 10 + (44 - fitted.width) / 2), round(y + 10 + (44 - fitted.height) / 2)),
+        (round(x + 14 + (64 - fitted.width) / 2), round(y + 14 + (64 - fitted.height) / 2)),
     )
 
     badge = str(challenge.get("badge") or "")
@@ -1188,60 +1295,39 @@ def _draw_challenge_card(
     else:
         kind, kind_color = "挑战", (59, 111, 224)
 
-    title_width = card_width - 62 - 58
+    right = x + card_width - 12
+    kind_width = max(52, int(_text_width(kind, F_TINY)) + 20)
+    kind_x = right - kind_width
+    draw.rounded_rectangle((kind_x, y + 12, right, y + 36), radius=6, fill=kind_color)
     _draw_text(
         draw,
-        (x + 62, y + 8),
-        _truncate(str(challenge.get("title") or ""), F_TINY, title_width),
-        font=F_TINY,
-        fill=TEXT,
-        anchor="la",
-    )
-    _draw_text(
-        draw,
-        (x + 62, y + 26),
-        f"馆主/首领 {challenge.get('leader') or ''}",
-        font=F_MICRO,
-        fill=MUTED,
-        anchor="la",
-    )
-    kind_width = max(44, int(_text_width(kind, F_TINY)) + 16)
-    draw.rounded_rectangle(
-        (x + card_width - 10 - kind_width, y + 6, x + card_width - 10, y + 26),
-        radius=5,
-        fill=kind_color,
-    )
-    _draw_text(
-        draw,
-        (x + card_width - 10 - kind_width / 2, y + 16),
+        (kind_x + kind_width / 2, y + 24),
         kind,
         font=F_TINY,
         fill=(58, 42, 0) if kind_color == GOLD else WHITE,
         anchor="mm",
     )
+
+    type_width = _chip_width(str(challenge.get("type_name") or type_key)) if type_key else 0
+    type_x = kind_x - 8 - type_width
     if type_key:
-        type_width = _chip_width(str(challenge.get("type_name") or type_key))
-        _draw_chip(draw, x + card_width - 10 - type_width, y + 28, type_key, height=18)
+        _draw_chip(draw, type_x, y + 12, type_key, height=24)
+
+    title = str(challenge.get("title") or "")
+    title_width = max(80, type_x - (x + 92) - 10)
+    _draw_text(
+        draw,
+        (x + 92, y + 12),
+        _truncate(title, F_BODY, title_width),
+        font=F_BODY,
+        fill=TEXT,
+        anchor="la",
+    )
 
     team = (challenge.get("team") or [])[:6]
-    cell_width = 46
-    for index, member in enumerate(team):
-        cell_x = x + 10 + index * cell_width
-        sprite = _load_sprite(int(member["id"]), str(member["name"]), False)
-        fitted = _fit_sprite(sprite, 26, 22)
-        image.alpha_composite(
-            fitted,
-            (round(cell_x + (26 - fitted.width) / 2), round(y + 56 + (22 - fitted.height) / 2)),
-        )
-        _draw_text(draw, (cell_x + 13, y + 84), str(member["name"]), font=F_MICRO, fill=TEXT, anchor="ma")
-        _draw_text(
-            draw,
-            (cell_x + 13, y + 97),
-            f"Lv.{member['level']}",
-            font=F_TINY,
-            fill=MUTED,
-            anchor="ma",
-        )
+    info = f"馆主/首领 {challenge.get('leader') or ''} · {_team_summary(team)}"
+    _draw_text(draw, (x + 92, y + 44), info, font=F_TINY, fill=MUTED, anchor="la")
+    _draw_team_slots(image, draw, x + 92, y + 70, card_width - 92 - 14, team)
 
 
 def render_gym_image(
@@ -1251,7 +1337,7 @@ def render_gym_image(
     challenges: list[dict[str, Any]],
 ) -> bytes:
     """生成地区道馆与其他挑战总览图。"""
-    overlay = Image.new("RGBA", (WIDTH, 3000), (0, 0, 0, 0))
+    overlay = Image.new("RGBA", (WIDTH, 4200), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
     y = CARD_TOP + PAD + VERTICAL_MARGIN
 
@@ -1274,8 +1360,8 @@ def render_gym_image(
         stroke_width=1,
         stroke_fill=(0, 0, 0),
     )
-    _draw_text(draw, (CONTENT_LEFT, y + 96), "按挑战顺序", font=F_GENUS, fill=MUTED, anchor="la")
-    y += 136
+    _draw_text(draw, (CONTENT_LEFT, y + 100), "按挑战顺序 · 金框为王牌", font=F_GENUS, fill=MUTED, anchor="la")
+    y += 142
 
     if gyms:
         y = _section_title(draw, y, "道馆")
@@ -1284,12 +1370,9 @@ def render_gym_image(
 
     if challenges:
         y = _section_title(draw, y, "其他挑战")
-        card_width = (CONTENT_WIDTH - 12) / 2
-        for start in range(0, len(challenges), 2):
-            row = challenges[start : start + 2]
-            for column, challenge in enumerate(row):
-                _draw_challenge_card(overlay, draw, CONTENT_LEFT + column * (card_width + 12), y, challenge)
-            y += 128
+        for challenge in challenges:
+            _draw_challenge_card(overlay, draw, CONTENT_LEFT, y, challenge)
+            y += 162
 
     y += 2
     draw.line((CONTENT_LEFT, y, CONTENT_LEFT + CONTENT_WIDTH, y), fill=LINE, width=1)
@@ -1297,6 +1380,137 @@ def render_gym_image(
         draw,
         (CONTENT_LEFT, y + 12),
         f"Poke'Catch 道馆  |  数据 {data_build()}",
+        font=F_TINY,
+        fill=MUTED,
+        anchor="la",
+    )
+    y += 36
+
+    image_height = max(1, int(y + PAD + VERTICAL_MARGIN))
+    image = _vertical_gradient(WIDTH, image_height, PANEL_TOP, PANEL_BOTTOM)
+    content = overlay.crop((0, 0, WIDTH, image_height))
+    image.paste(content, (0, 0), content)
+    output = BytesIO()
+    image.save(output, format="PNG", optimize=True)
+    return output.getvalue()
+
+
+def _draw_rank_row(
+    image: Image.Image,
+    draw: ImageDraw.ImageDraw,
+    y: float,
+    rank: int,
+    entry: dict[str, Any],
+) -> float:
+    row_height = 66
+    medal = {1: GOLD, 2: (192, 192, 192), 3: (205, 127, 50)}.get(rank)
+    draw.rounded_rectangle(
+        (CONTENT_LEFT, y, CONTENT_LEFT + CONTENT_WIDTH, y + row_height),
+        radius=10,
+        fill=PANEL_2,
+        outline=medal or LINE,
+        width=2 if medal else 1,
+    )
+
+    _draw_text(
+        draw,
+        (CONTENT_LEFT + 44, y + row_height / 2),
+        f"{rank:02d}",
+        font=F_H2 if medal else F_SMALL,
+        fill=medal or MUTED,
+        anchor="rm",
+    )
+
+    sprite = _load_sprite(int(entry["id"]), str(entry["name"]), False)
+    fitted = _fit_sprite(sprite, 58, 50)
+    image.alpha_composite(
+        fitted,
+        (round(CONTENT_LEFT + 46 + (58 - fitted.width) / 2), round(y + (row_height - fitted.height) / 2)),
+    )
+
+    name_x = CONTENT_LEFT + 112
+    _draw_text(
+        draw,
+        (name_x, y + 6),
+        _truncate(str(entry["name"]), F_BODY, 216),
+        font=F_BODY,
+        fill=TEXT,
+        anchor="la",
+    )
+
+    chips = [(key, type_name(key), _chip_width(type_name(key))) for key in entry.get("types") or []]
+    chip_x = CONTENT_LEFT + 340
+    for key, _type_name, _width in chips:
+        chip_x += _draw_chip(draw, chip_x, y + 8, key, height=26) + 5
+
+    _draw_text(draw, (CONTENT_LEFT + CONTENT_WIDTH - 72, y + 22), "合计", font=F_MICRO, fill=MUTED, anchor="rm")
+    _draw_text(
+        draw,
+        (CONTENT_LEFT + CONTENT_WIDTH - 12, y + 2),
+        str(entry["total"]),
+        font=F_H2,
+        fill=YELLOW,
+        anchor="ra",
+    )
+
+    stats_text = "  ".join(
+        f"{label}{value}"
+        for label, value in zip(("HP", "攻", "防", "特攻", "特防", "速"), entry["stat_values"], strict=True)
+    )
+    _draw_text(draw, (name_x, y + 40), stats_text, font=F_MICRO, fill=MUTED, anchor="la")
+    return y + row_height + 8
+
+
+def render_stat_ranking(entries: list[dict[str, Any]], page: int = 1, page_size: int = 30) -> bytes:
+    """生成种族值总和排行榜，每页固定条数。"""
+    page = max(1, page)
+    total_pages = max(1, (len(entries) + page_size - 1) // page_size)
+    page = min(page, total_pages)
+    start = (page - 1) * page_size
+    rows = entries[start : start + page_size]
+    overlay_height = max(2600, 340 + len(rows) * 74)
+    overlay = Image.new("RGBA", (WIDTH, overlay_height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    y = CARD_TOP + PAD + VERTICAL_MARGIN
+
+    _draw_text(draw, (CONTENT_LEFT, y + 8), "STAT RANKING", font=F_TINY, fill=MUTED, anchor="lm")
+    _draw_text(
+        draw,
+        (CONTENT_LEFT + CONTENT_WIDTH, y + 8),
+        f"第 {page} / {total_pages} 页",
+        font=F_NO,
+        fill=MUTED,
+        anchor="rm",
+    )
+    _draw_text(
+        draw,
+        (CONTENT_LEFT, y + 26),
+        "能力排行",
+        font=F_NAME,
+        fill=TEXT,
+        anchor="la",
+        stroke_width=1,
+        stroke_fill=(0, 0, 0),
+    )
+    _draw_text(
+        draw,
+        (CONTENT_LEFT, y + 100),
+        "按种族值总和排序，含 Mega 与独立形态",
+        font=F_GENUS,
+        fill=MUTED,
+        anchor="la",
+    )
+    y += 142
+
+    for index, entry in enumerate(rows):
+        y = _draw_rank_row(overlay, draw, y, start + index + 1, entry)
+
+    y += 8
+    draw.line((CONTENT_LEFT, y, CONTENT_LEFT + CONTENT_WIDTH, y), fill=LINE, width=1)
+    _draw_text(
+        draw,
+        (CONTENT_LEFT, y + 12),
+        f"Poke'Catch 能力排行  第 {page}/{total_pages} 页  |  数据 {data_build()}",
         font=F_TINY,
         fill=MUTED,
         anchor="la",
