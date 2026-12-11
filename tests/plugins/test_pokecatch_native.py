@@ -12,7 +12,7 @@ from PIL import Image
 from fxbot.core.router import HandlerContext, _Finished
 from fxbot.core.matching import MatchResult
 from fxbot.plugins.pokecatch import data, handle_pokedex
-from fxbot.plugins.pokecatch.renderer import render_pokedex_image
+from fxbot.plugins.pokecatch.renderer import render_gym_image, render_pokedex_image
 
 
 class LookupTests(unittest.TestCase):
@@ -118,6 +118,15 @@ class InfoTests(unittest.TestCase):
         self.assertIn("超级钓竿", safari["methods"])
         self.assertIn("常态", safari["conditions"])
 
+    def test_capture_grouping(self) -> None:
+        grouped = data.species_info(147)["capture"]
+        first = grouped[0]
+        self.assertEqual(first["region"], "关都")
+        self.assertEqual(first["chapter"], "粉红徽章")
+        self.assertIn("狩猎地带", first["place"])
+        self.assertIn("1号房间", first["place"])
+        self.assertIn("3号房间", first["place"])
+
     def test_pikachu_capture_levels(self) -> None:
         rows = data.capture_locations(25)
         forest = next(row for row in rows if row["place"] == "常青森林")
@@ -173,6 +182,28 @@ class InfoTests(unittest.TestCase):
         self.assertTrue(all("喷火龙进化石" in item["gem_name"] for item in megas))
         self.assertTrue(megas[0]["locations"])
 
+    def test_region_aliases(self) -> None:
+        self.assertEqual(data.resolve_region("关都"), "kanto")
+        self.assertEqual(data.resolve_region("成都"), "johto")
+        self.assertEqual(data.resolve_region("卡洛斯"), "kalos")
+
+    def test_kanto_gyms(self) -> None:
+        gyms = data.gyms_for_region("kanto")
+        self.assertEqual(len(gyms), 8)
+        first = gyms[0]
+        self.assertEqual(first["badge"], "灰色徽章")
+        self.assertEqual(first["gym"], "深灰道馆")
+        self.assertEqual(first["leader"], "小刚")
+        self.assertEqual(first["team"][0]["name"], "小拳石")
+        self.assertEqual(first["sprite"], "brock")
+
+    def test_kanto_challenges(self) -> None:
+        challenges = data.challenges_for_region("kanto")
+        titles = [item["title"] for item in challenges]
+        self.assertIn("冠军之路", titles)
+        self.assertIn("联盟冠军", titles)
+        self.assertTrue(all(item["sprite"] for item in challenges))
+
 
 class RenderTests(unittest.TestCase):
     """使用插件内置精灵图验证渲染流程，不访问网络。"""
@@ -190,6 +221,14 @@ class RenderTests(unittest.TestCase):
 
         self.assertTrue((renderer.SPRITE_DIR / "1.png").is_file())
         self.assertTrue((renderer.SPRITE_DIR / "721.png").is_file())
+
+    def test_render_gym_png(self) -> None:
+        gyms = data.gyms_for_region("kanto")
+        challenges = data.challenges_for_region("kanto")
+        payload = render_gym_image("kanto", "关都", gyms, challenges)
+        self.assertTrue(payload.startswith(b"\x89PNG"))
+        image = Image.open(BytesIO(payload))
+        self.assertGreaterEqual(image.width, 680)
 
 
 class HandlerTests(unittest.IsolatedAsyncioTestCase):

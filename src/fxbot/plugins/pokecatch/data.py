@@ -296,9 +296,124 @@ REGION_KEY_NAMES = {
     "kalos": "卡洛斯",
 }
 
+REGION_ALIASES = {
+    "关都": "kanto",
+    "关东": "kanto",
+    "kanto": "kanto",
+    "城都": "johto",
+    "成都": "johto",
+    "johto": "johto",
+    "丰缘": "hoenn",
+    "芳缘": "hoenn",
+    "hoenn": "hoenn",
+    "神奥": "sinnoh",
+    "sinnoh": "sinnoh",
+    "合众": "unova",
+    "unova": "unova",
+    "卡洛斯": "kalos",
+    "kalos": "kalos",
+}
+
 
 def _region_key_name(key: str) -> str:
     return REGION_KEY_NAMES.get(str(key), str(key))
+
+
+def region_display_name(key: str) -> str:
+    return _region_key_name(key)
+
+
+def resolve_region(value: str) -> str:
+    """把地区中文名、别名或英文键转换成内部键。"""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    for alias, key in REGION_ALIASES.items():
+        if text.lower() == alias.lower():
+            return key
+    for alias, key in REGION_ALIASES.items():
+        if alias in text:
+            return key
+    return ""
+
+
+def _team_members(step: dict[str, Any]) -> list[dict[str, Any]]:
+    team: list[dict[str, Any]] = []
+    for member in step.get("team") or []:
+        if not isinstance(member, list) or len(member) < 2:
+            continue
+        try:
+            species_id = int(member[0])
+            level = int(member[1])
+        except (TypeError, ValueError):
+            continue
+        team.append({"id": species_id, "name": species_name(species_id), "level": level})
+    return team
+
+
+def gyms_for_region(region_key: str) -> list[dict[str, Any]]:
+    """返回地区内按章节顺序排列的八个道馆。"""
+    translations = _translations()
+    result: list[dict[str, Any]] = []
+    for chapter in _chapters():
+        if str(chapter.get("reg") or "") != region_key or chapter.get("league"):
+            continue
+        chapter_name = str(chapter.get("name") or "")
+        if not chapter_name.lower().startswith("badge"):
+            continue
+        for step in chapter.get("steps") or []:
+            if str(step.get("kind")) != "gym" or not step.get("badge"):
+                continue
+            result.append(
+                {
+                    "index": int(chapter.get("index") or 0),
+                    "badge": translations.get(chapter_name, chapter_name),
+                    "gym": translations.get(str(step.get("name") or ""), str(step.get("name") or "")),
+                    "leader": translations.get(str(step.get("leader") or ""), str(step.get("leader") or "")),
+                    "sprite": str(step.get("sprite") or ""),
+                    "type": str(step.get("type") or ""),
+                    "type_name": type_name(str(step.get("type") or "")),
+                    "team": _team_members(step),
+                    "ace": step.get("ace"),
+                    "reward": step.get("reward"),
+                }
+            )
+    result.sort(key=lambda item: item["index"])
+    return result
+
+
+def challenges_for_region(region_key: str) -> list[dict[str, Any]]:
+    """返回冠军之路、四天王、联盟冠军等非道馆挑战。"""
+    translations = _translations()
+    result: list[dict[str, Any]] = []
+    for chapter in _chapters():
+        if str(chapter.get("reg") or "") != region_key:
+            continue
+        chapter_name = str(chapter.get("name") or "")
+        if chapter_name.lower().startswith("badge") and not chapter.get("league"):
+            continue
+        boss = None
+        for step in chapter.get("steps") or []:
+            if str(step.get("kind")) == "gym" and step.get("leader") and step.get("team"):
+                boss = step
+        if boss is None:
+            continue
+        result.append(
+            {
+                "index": int(chapter.get("index") or 0),
+                "title": translations.get(chapter_name, chapter_name),
+                "leader": translations.get(str(boss.get("leader") or ""), str(boss.get("leader") or "")),
+                "sprite": str(boss.get("sprite") or ""),
+                "type": str(boss.get("type") or ""),
+                "type_name": type_name(str(boss.get("type") or "")),
+                "team": _team_members(boss),
+                "badge": _badge_label(boss.get("badge")),
+                "league": bool(chapter.get("league")),
+                "champion": bool(boss.get("champion")),
+            }
+        )
+    result.sort(key=lambda item: item["index"])
+    return result
 
 
 def data_build() -> str:
@@ -967,6 +1082,50 @@ def mega_info(base_id: int) -> list[dict[str, Any]]:
     return result
 
 
+def group_capture_locations(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """把同一地区、同一章节的捕捉地合并成一行。"""
+    groups: dict[tuple[str, str], dict[str, Any]] = {}
+    order: list[tuple[str, str]] = []
+    for row in rows:
+        region = str(row.get("region") or "特殊")
+        chapter = str(row.get("chapter") or "—")
+        key = (region, chapter)
+        if key not in groups:
+            groups[key] = {
+                **row,
+                "places": [str(row.get("place") or "")],
+                "conditions": list(row.get("conditions") or []),
+                "methods": list(row.get("methods") or []),
+            }
+            order.append(key)
+            continue
+        group = groups[key]
+        place = str(row.get("place") or "")
+        if place and place not in group["places"]:
+            group["places"].append(place)
+        for condition in row.get("conditions") or []:
+            if condition not in group["conditions"]:
+                group["conditions"].append(condition)
+        for method in row.get("methods") or []:
+            if method not in group["methods"]:
+                group["methods"].append(method)
+        if row.get("min_level") is not None:
+            if group.get("min_level") is None or row["min_level"] < group["min_level"]:
+                group["min_level"] = row["min_level"]
+            if group.get("max_level") is None or row["max_level"] > group["max_level"]:
+                group["max_level"] = row["max_level"]
+        group["order"] = min(int(group.get("order") or 0), int(row.get("order") or 0))
+
+    result: list[dict[str, Any]] = []
+    for key in order:
+        group = groups[key]
+        group["place"] = "、".join(group["places"])
+        group["conditions"] = sorted(group["conditions"], key=_condition_sort)
+        result.append(group)
+    result.sort(key=lambda item: (item.get("min_level") is None, item.get("order", 0)))
+    return result
+
+
 def capture_locations(species_id: int) -> list[dict[str, Any]]:
     """返回野生捕捉地、固定神兽地点、漫游信息和天气/时间条件。"""
     rows = [dict(item) for item in _capture_index().get(species_id, [])]
@@ -1103,6 +1262,6 @@ def species_info(species_id: int, shiny: bool = False) -> dict[str, Any]:
         "evolution": evolution_chain(base_id),
         "defense": defensive_matchups(types),
         "offense": offensive_matchups(types),
-        "capture": capture_locations(base_id),
+        "capture": group_capture_locations(capture_locations(base_id)),
         "build": data_build(),
     }

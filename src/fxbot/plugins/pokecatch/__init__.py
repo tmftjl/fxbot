@@ -6,15 +6,22 @@ import re
 
 from loguru import logger
 
-from .data import find_species, species_info
+from .data import (
+    find_species,
+    species_info,
+    resolve_region,
+    gyms_for_region,
+    region_display_name,
+    challenges_for_region,
+)
 from ...core import Message, HandlerContext, MessageSegment
-from .renderer import render_pokedex_image
+from .renderer import render_gym_image, render_pokedex_image
 from ...core.plugin import PluginMetadata, on_regex
 
 __plugin_meta__ = PluginMetadata(
     name="宝可梦图鉴",
-    description="Poke'Catch 宝可梦资料查询：属性、种族值、进化条件与属性克制。",
-    usage="#pk图鉴名字\n例如：#pk图鉴喷火龙",
+    description="Poke'Catch 宝可梦资料查询：属性、种族值、进化条件、属性克制与地区道馆。",
+    usage="#pk图鉴名字\n例如：#pk图鉴喷火龙\n#pk道馆关都",
 )
 
 pokedex_query = on_regex(
@@ -27,7 +34,18 @@ pokedex_query = on_regex(
     block=True,
 )
 
+gym_query = on_regex(
+    r"^[#＃/]?\s*pk道馆\s*(?P<region>.*?)\s*$",
+    flags=re.IGNORECASE,
+    name="pokecatch_gyms",
+    display_name="宝可梦道馆",
+    level="all",
+    priority=5,
+    block=True,
+)
+
 USAGE = "用法：#pk图鉴名字\n例如：#pk图鉴喷火龙"
+GYM_USAGE = "用法：#pk道馆关都\n可用：关都 / 城都 / 丰缘 / 神奥 / 合众 / 卡洛斯"
 
 
 def _format_text(info: dict) -> str:
@@ -91,5 +109,48 @@ async def handle_pokedex(context: HandlerContext) -> None:
     except Exception:
         logger.opt(exception=True).error("[pokecatch] 图鉴渲染失败: {}", info.get("name"))
         await context.finish(_format_text(info))
+        return
+    await context.finish(Message([MessageSegment.image(image)]))
+
+
+def _format_gyms(gyms: list[dict], challenges: list[dict]) -> str:
+    lines: list[str] = []
+    for order, gym in enumerate(gyms, start=1):
+        lines.append(f"{order}. {gym['badge']} {gym['gym']}  馆主 {gym['leader']}（{gym['type_name']}）")
+        if gym["team"]:
+            lines.append("   " + "、".join(f"{mon['name']} Lv.{mon['level']}" for mon in gym["team"]))
+    if challenges:
+        lines.append("其他挑战：")
+        for challenge in challenges:
+            lines.append(f"- {challenge['title']}  {challenge['leader']}")
+            if challenge["team"]:
+                lines.append("   " + "、".join(f"{mon['name']} Lv.{mon['level']}" for mon in challenge["team"]))
+    return "\n".join(lines)
+
+
+@gym_query.handle()
+async def handle_gyms(context: HandlerContext) -> None:
+    """查询一个地区的全部道馆。"""
+    region = (context.match.group("region") or "").strip()
+    if not region:
+        await context.finish(GYM_USAGE)
+        return
+    if any(char in region for char in "【】[]"):
+        await context.finish("直接写地区即可，例如：#pk道馆关都")
+        return
+    key = resolve_region(region)
+    if not key:
+        await context.finish(f"没有找到地区「{region}」。可用：关都 / 城都 / 丰缘 / 神奥 / 合众 / 卡洛斯")
+        return
+    gyms = gyms_for_region(key)
+    challenges = challenges_for_region(key)
+    if not gyms and not challenges:
+        await context.finish(f"{region_display_name(key)}暂时没有道馆数据")
+        return
+    try:
+        image = render_gym_image(key, region_display_name(key), gyms, challenges)
+    except Exception:
+        logger.opt(exception=True).error("[pokecatch] 道馆图渲染失败: {}", key)
+        await context.finish(_format_gyms(gyms, challenges))
         return
     await context.finish(Message([MessageSegment.image(image)]))
