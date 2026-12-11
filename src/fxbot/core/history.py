@@ -827,7 +827,11 @@ class HistoryStore:
             return
         created = int(event.occurred_at.timestamp())
         if event.is_message:
-            text, mentions, reply, forward = _format_segments(event.message.segments)
+            # 群消息 @ 机器人时，路由会从 message 里去掉自身提及；历史保留原文以便控制台看见 @。
+            segments = event.message.segments
+            if event.target.kind == "group" and event.to_me and event.original_message is not None:
+                segments = event.original_message.segments
+            text, mentions, reply, forward = _format_segments(segments)
         else:
             text, mentions, reply, forward = "", [], None, False
         if reply is None and event.reply is not None:

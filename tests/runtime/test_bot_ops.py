@@ -322,6 +322,17 @@ class HistoryStoreTests(unittest.TestCase):
         self.assertEqual(reply["text"], "被引用的原文")
         self.assertEqual(reply["user_name"], "甲")
 
+    def test_group_to_me_keeps_bot_mention_in_history(self) -> None:
+        event = replace(
+            group_event("m60", text="你好"),
+            to_me=True,
+            original_message=Message([MessageSegment.mention("100", "机器人"), MessageSegment.text(" 你好")]),
+        )
+        self.store._record(event)
+        item = self.store.messages("onebot11", "100", "300")[0]
+        self.assertIn("@机器人", item["text"])
+        self.assertEqual(item["mentions"][0], {"user_id": "100", "name": "机器人"})
+
     def test_quote_preview_does_not_replace_message_text(self) -> None:
         event = replace(
             group_event("m30", text="这么好玩吗"),
