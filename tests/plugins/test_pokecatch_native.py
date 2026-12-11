@@ -1,0 +1,227 @@
+"""宝可梦图鉴：名称匹配、种族值、进化与属性克制。"""
+
+from __future__ import annotations
+
+import unittest
+from io import BytesIO
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+from PIL import Image
+
+from fxbot.core.router import HandlerContext, _Finished
+from fxbot.core.matching import MatchResult
+from fxbot.plugins.pokecatch import data, handle_pokedex
+from fxbot.plugins.pokecatch.renderer import render_pokedex_image
+
+
+class LookupTests(unittest.TestCase):
+    """中文名、编号、括号和近似名称都能落到同一只宝可梦。"""
+
+    def test_exact_name(self) -> None:
+        self.assertEqual(data.find_species("皮卡丘").species_id, 25)
+        self.assertEqual(data.find_species("快龙").species_id, 149)
+
+    def test_dex_number(self) -> None:
+        self.assertEqual(data.find_species("25").species_id, 25)
+
+    def test_spaces_and_brackets(self) -> None:
+        self.assertEqual(data.find_species(" 快龙 ").species_id, 149)
+        self.assertIsNone(data.find_species("【皮卡丘】").species_id)
+
+    def test_unknown_has_no_id(self) -> None:
+        lookup = data.find_species("不存在的宝可梦名字")
+        self.assertIsNone(lookup.species_id)
+
+    def test_ambiguous_returns_suggestions(self) -> None:
+        lookup = data.find_species("龙")
+        self.assertIsNone(lookup.species_id)
+        self.assertTrue(lookup.suggestions)
+
+
+class InfoTests(unittest.TestCase):
+    """图鉴卡片所需的种族值、进化与克制关系。"""
+
+    def test_pikachu_info(self) -> None:
+        info = data.species_info(25)
+        self.assertEqual(info["name"], "皮卡丘")
+        self.assertEqual(info["types"], ["electric"])
+        self.assertEqual(info["stat_values"], [35, 55, 40, 50, 50, 90])
+        self.assertEqual(info["total"], 320)
+        self.assertTrue(info["build"])
+
+    def test_pikachu_evolution(self) -> None:
+        chain = data.evolution_chain(25)
+        self.assertEqual([node.name for node in chain.path], ["皮丘", "皮卡丘", "雷丘"])
+        self.assertEqual(chain.path[1].condition, "使用安抚之铃")
+        self.assertEqual(chain.path[2].condition, "使用雷之石")
+        self.assertFalse(chain.branches)
+
+    def test_dratini_full_line(self) -> None:
+        chain = data.evolution_chain(147)
+        self.assertEqual([node.name for node in chain.path], ["迷你龙", "哈克龙", "快龙"])
+        self.assertEqual(chain.path[1].condition, "Lv.30")
+        self.assertEqual(chain.path[2].condition, "Lv.55")
+
+    def test_eevee_branches(self) -> None:
+        chain = data.evolution_chain(133)
+        self.assertEqual(chain.path[0].name, "伊布")
+        self.assertGreaterEqual(len(chain.branches), 8)
+        conditions = {node.condition for node in chain.branches}
+        self.assertIn("使用火之石", conditions)
+        self.assertIn("使用雷之石", conditions)
+        regions = {node.name: node.region for node in chain.branches}
+        self.assertEqual(regions["太阳伊布"], "城都")
+        self.assertEqual(regions["叶伊布"], "神奥")
+        self.assertEqual(regions["仙子伊布"], "卡洛斯")
+
+    def test_cross_region_evolution(self) -> None:
+        onix = data.evolution_chain(95)
+        self.assertEqual(onix.path[-1].name, "大钢蛇")
+        self.assertEqual(onix.path[-1].region, "城都")
+        pikachu = data.evolution_chain(25)
+        self.assertEqual([node.region for node in pikachu.path], ["城都", "关都", "关都"])
+        self.assertEqual(data.region_entry_place("城都"), "若叶镇")
+        self.assertEqual(data.region_entry_place("神奥"), "双叶镇")
+        self.assertEqual(data.region_entry_place("卡洛斯"), "朝香镇")
+
+    def test_pikachu_defense(self) -> None:
+        groups = {group["multiplier"]: group["names"] for group in data.defensive_matchups(["electric"])}
+        self.assertIn("地面", groups[2.0])
+        self.assertIn("电", groups[0.5])
+        self.assertIn("飞行", groups[0.5])
+        self.assertIn("钢", groups[0.5])
+
+    def test_pikachu_offense(self) -> None:
+        entry = data.offensive_matchups(["electric"])[0]
+        self.assertIn("water", entry["strong"])
+        self.assertIn("flying", entry["strong"])
+        self.assertIn("ground", entry["immune"])
+        self.assertIn("grass", entry["resisted"])
+
+    def test_dragonite_defense(self) -> None:
+        groups = {group["multiplier"]: group["names"] for group in data.defensive_matchups(["dragon", "flying"])}
+        self.assertIn("冰", groups[4.0])
+        self.assertIn("妖精", groups[2.0])
+        self.assertIn("地面", groups[0.0])
+        self.assertIn("草", groups[0.25])
+
+    def test_dratini_capture(self) -> None:
+        rows = data.capture_locations(147)
+        self.assertTrue(rows)
+        safari = rows[0]
+        self.assertEqual(safari["place"], "狩猎地带")
+        self.assertEqual(safari["region"], "关都")
+        self.assertEqual(safari["chapter"], "粉红徽章")
+        self.assertEqual(safari["badge"], "粉红徽章")
+        self.assertEqual((safari["min_level"], safari["max_level"]), (15, 15))
+        self.assertIn("超级钓竿", safari["methods"])
+        self.assertIn("常态", safari["conditions"])
+
+    def test_pikachu_capture_levels(self) -> None:
+        rows = data.capture_locations(25)
+        forest = next(row for row in rows if row["place"] == "常青森林")
+        self.assertEqual(forest["region"], "关都")
+        self.assertEqual((forest["min_level"], forest["max_level"]), (3, 5))
+        self.assertIn("走路", forest["methods"])
+        route32 = next(row for row in rows if row["place"] == "32号道路")
+        self.assertEqual(route32["region"], "城都")
+        self.assertEqual(route32["chapter"], "昆虫徽章")
+        self.assertEqual(route32["badge"], "昆虫徽章")
+        route6 = next(row for row in rows if row["place"] == "6号道路")
+        self.assertEqual(route6["region"], "卡洛斯")
+        self.assertEqual(route6["badge"], "岩壁徽章")
+
+    def test_legendary_special_zone(self) -> None:
+        rows = data.capture_locations(150)
+        self.assertTrue(any(row["place"] == "华蓝洞窟" for row in rows))
+
+    def test_roaming_legendary(self) -> None:
+        rows = data.capture_locations(243)
+        self.assertTrue(any(row["place"] == "漫游" for row in rows))
+
+    def test_form_lookup(self) -> None:
+        lookup = data.find_species("超级喷火龙X")
+        self.assertEqual(lookup.species_id, 70061)
+        info = data.species_info(70061)
+        self.assertEqual(info["name"], "超级喷火龙X")
+        self.assertEqual(info["dex_id"], 6)
+        self.assertTrue(info["is_form"])
+        self.assertTrue(info["form_mega"])
+        self.assertEqual(info["types"], ["fire", "dragon"])
+
+    def test_extra_species_info(self) -> None:
+        info = data.species_info(149)
+        self.assertEqual(info["height"], 2.2)
+        self.assertEqual(info["weight"], 210)
+        self.assertEqual(info["capture_rate"], 45)
+        self.assertEqual(info["rarity"], "稀有")
+        self.assertIsInstance(info["stat_rank"], int)
+        self.assertGreater(info["stat_rank"], 0)
+        self.assertGreater(info["stat_total_count"], 700)
+
+    def test_evolution_item_sources(self) -> None:
+        self.assertEqual(data.evolution_chain(95).path[-1].item, "metal-coat")
+        source = data.item_sources("metal-coat")
+        self.assertIn("商店", source)
+        self.assertIn("50万", source)
+
+    def test_mega_info(self) -> None:
+        megas = data.mega_info(6)
+        self.assertEqual(len(megas), 2)
+        self.assertTrue(all(item["gem"] for item in megas))
+        self.assertTrue(all("喷火龙进化石" in item["gem_name"] for item in megas))
+        self.assertTrue(megas[0]["locations"])
+
+
+class RenderTests(unittest.TestCase):
+    """使用插件内置精灵图验证渲染流程，不访问网络。"""
+
+    def test_render_png(self) -> None:
+        info = data.species_info(149)
+        payload = render_pokedex_image(info)
+        self.assertTrue(payload.startswith(b"\x89PNG"))
+        image = Image.open(BytesIO(payload))
+        self.assertGreaterEqual(image.width, 680)
+        self.assertGreater(image.height, 800)
+
+    def test_sprites_are_bundled(self) -> None:
+        from fxbot.plugins.pokecatch import renderer
+
+        self.assertTrue((renderer.SPRITE_DIR / "1.png").is_file())
+        self.assertTrue((renderer.SPRITE_DIR / "721.png").is_file())
+
+
+class HandlerTests(unittest.IsolatedAsyncioTestCase):
+    """命令命中后发送图片，而不是文字。"""
+
+    async def test_handler_sends_png(self) -> None:
+        bot = SimpleNamespace(send=AsyncMock())
+        event = SimpleNamespace(target="target")
+        context = HandlerContext(
+            bot=bot,
+            event=event,
+            match=MatchResult("", named_groups=(("inner", "皮卡丘"),)),
+        )
+        with self.assertRaises(_Finished):
+            await handle_pokedex(context)
+        sent = bot.send.await_args.args[1]
+        self.assertEqual(sent.segments[-1].type, "image")
+        self.assertTrue(bytes(sent.segments[-1].data["file"]).startswith(b"\x89PNG"))
+
+    async def test_bracket_query_is_rejected(self) -> None:
+        bot = SimpleNamespace(send=AsyncMock())
+        event = SimpleNamespace(target="target")
+        context = HandlerContext(
+            bot=bot,
+            event=event,
+            match=MatchResult("", named_groups=(("inner", "【皮卡丘】"),)),
+        )
+        with self.assertRaises(_Finished):
+            await handle_pokedex(context)
+        sent = bot.send.await_args.args[1]
+        self.assertIn("直接写名字", sent.plain_text())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,16 @@
+{
+  "title": "宝可梦图鉴",
+  "sub_title": "属性 / 种族值 / 进化 / 捕捉地 / 道具 / Mega / 闪光",
+  "key": "pk",
+  "aliases": ["宝可梦", "pokecatch"],
+  "footer": "FxBot 宝可梦图鉴",
+  "col_count": 1,
+  "groups": [
+    {
+      "group": "图鉴查询",
+      "list": [
+        {"icon": 1, "title": "#pk图鉴名字", "desc": "一张卡展示属性、种族值、进化、捕捉地、道具来源、Mega 和闪光；例如 #pk图鉴喷火龙"}
+      ]
+    }
+  ]
+}

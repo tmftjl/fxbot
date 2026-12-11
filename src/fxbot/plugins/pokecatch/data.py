@@ -1,0 +1,1108 @@
+"""Poke'Catch 图鉴数据访问、名称匹配与属性计算。"""
+
+from __future__ import annotations
+
+import json
+import difflib
+from typing import Any
+from pathlib import Path
+from functools import lru_cache
+from dataclasses import field, dataclass
+
+DATA_DIR = Path(__file__).resolve().parent / "resources" / "data"
+
+TYPE_NAMES: dict[str, str] = {
+    "normal": "一般",
+    "fire": "火",
+    "water": "水",
+    "electric": "电",
+    "grass": "草",
+    "ice": "冰",
+    "fighting": "格斗",
+    "poison": "毒",
+    "ground": "地面",
+    "flying": "飞行",
+    "psychic": "超能力",
+    "bug": "虫",
+    "rock": "岩石",
+    "ghost": "幽灵",
+    "dragon": "龙",
+    "dark": "恶",
+    "steel": "钢",
+    "fairy": "妖精",
+}
+
+TYPE_COLORS: dict[str, tuple[int, int, int]] = {
+    "normal": (168, 167, 122),
+    "fire": (238, 129, 48),
+    "water": (99, 144, 240),
+    "electric": (247, 208, 44),
+    "grass": (122, 199, 76),
+    "ice": (150, 217, 214),
+    "fighting": (194, 46, 40),
+    "poison": (163, 62, 161),
+    "ground": (226, 191, 101),
+    "flying": (169, 143, 243),
+    "psychic": (249, 85, 135),
+    "bug": (166, 185, 26),
+    "rock": (182, 161, 54),
+    "ghost": (115, 87, 151),
+    "dragon": (111, 53, 252),
+    "dark": (112, 87, 70),
+    "steel": (183, 183, 206),
+    "fairy": (214, 133, 173),
+}
+
+STAT_LABELS = ("HP", "攻击", "防御", "特攻", "特防", "速度")
+STAT_KEYS = ("hp", "atk", "def", "spa", "spd", "spe")
+STAT_COLORS: tuple[tuple[int, int, int], ...] = (
+    (227, 53, 59),
+    (238, 129, 48),
+    (247, 208, 44),
+    (99, 144, 240),
+    (76, 201, 106),
+    (249, 85, 135),
+)
+
+CONDITION_NAMES: dict[str, str] = {
+    "base": "常态",
+    "day": "白天",
+    "night": "夜晚",
+    "rain": "雨天",
+    "storm": "雷雨",
+    "sun": "晴天",
+    "snow": "雪天",
+    "fog": "雾天",
+    "sand": "沙暴",
+    "ash": "火山灰",
+    "blizzard": "暴风雪",
+    "breeze": "微风",
+    "gale": "强风",
+    "spring": "春天",
+    "summer": "夏天",
+    "autumn": "秋天",
+    "winter": "冬天",
+    "lv": "等级",
+}
+
+CONDITION_ORDER = (
+    "常态",
+    "白天",
+    "夜晚",
+    "雷雨",
+    "雨天",
+    "晴天",
+    "雪天",
+    "雾天",
+    "沙暴",
+    "火山灰",
+    "暴风雪",
+    "微风",
+    "强风",
+    "春天",
+    "夏天",
+    "秋天",
+    "冬天",
+    "等级",
+    "任务",
+)
+
+METHOD_NAMES: dict[str, str] = {
+    "walk": "走路",
+    "surf": "冲浪",
+    "old-rod": "旧钓竿",
+    "good-rod": "好钓竿",
+    "super-rod": "超级钓竿",
+    "static": "定点",
+    "gift": "赠送",
+    "npc-trade": "交换",
+    "pokeflute": "宝可梦笛",
+    "cave-spots": "洞窟点",
+    "surf-spots": "冲浪点",
+    "super-rod-spots": "超级钓竿点",
+}
+
+REGION_ORDER = ("关都", "城都", "丰缘", "神奥", "合众", "卡洛斯", "特殊")
+
+REGION_DEX_RANGES = (
+    ("关都", 1, 151),
+    ("城都", 152, 251),
+    ("丰缘", 252, 386),
+    ("神奥", 387, 493),
+    ("合众", 494, 649),
+    ("卡洛斯", 650, 721),
+)
+
+SPECIAL_PLACE_REGIONS = {
+    "Route 22": "关都",
+    "Route 28": "城都",
+    "Mont Argenté": "城都",
+    "Sommet": "城都",
+}
+
+
+def evolution_region(species_id: int) -> str:
+    """进化目标所属地区；地区未开放时游戏会锁住这次进化。"""
+    base = species_id // 100 if species_id > 721 else species_id
+    for name, start, end in REGION_DEX_RANGES:
+        if start <= base <= end:
+            return name
+    return ""
+
+
+@lru_cache(maxsize=1)
+def _region_entry_places() -> dict[str, str]:
+    """每个地区第一次可达的地点，用于把“到达某地区”精确到具体城镇。"""
+    translations = _translations()
+    regions = {name for name, _, _ in REGION_DEX_RANGES}
+    result: dict[str, str] = {}
+    for chapter in _chapters():
+        description = str(chapter.get("region") or "")
+        start = description.split("→")[0].strip() if "→" in description else ""
+        for step in chapter.get("steps") or []:
+            if str(step.get("kind")) != "route":
+                continue
+            for area in step.get("areas") or []:
+                region = _region_of_area(str(area))
+                if region in regions and region not in result:
+                    fallback = str(step.get("name") or "")
+                    name = start or fallback
+                    result[region] = translations.get(name, name)
+    return result
+
+
+def region_entry_place(region: str) -> str:
+    """地区首次可达的具体路线。"""
+    return _region_entry_places().get(region, "")
+
+
+@lru_cache(maxsize=16)
+def _special_chapter(place_key: str) -> str:
+    """k2 特殊地点没有区域 ID，按步骤名找到对应章节的徽章。"""
+    translations = _translations()
+    chapter_index = -1
+    for index, chapter in enumerate(_chapters()):
+        if any(str(step.get("name") or "") == place_key for step in chapter.get("steps") or []):
+            chapter_index = index
+    if chapter_index < 0:
+        return ""
+    chapter = _chapters()[chapter_index]
+    name = translations.get(str(chapter.get("name") or ""), str(chapter.get("name") or ""))
+    for step in chapter.get("steps") or []:
+        if str(step.get("kind")) == "gym" and step.get("badge"):
+            badge = translations.get(str(step["badge"]), str(step["badge"]))
+            return badge if "徽章" in badge else f"{badge}徽章"
+    return name
+
+
+@dataclass(slots=True)
+class EvolutionNode:
+    """进化链上的一个节点。"""
+
+    species_id: int
+    name: str
+    condition: str = ""
+    current: bool = False
+    branch: bool = False
+    region: str = ""
+    item: str = ""
+
+
+@dataclass(slots=True)
+class EvolutionChain:
+    """一条进化路径和当前形态的分支进化。"""
+
+    path: list[EvolutionNode]
+    branches: list[EvolutionNode]
+
+
+@dataclass(slots=True)
+class Lookup:
+    """名称查询结果；未命中时附带候选。"""
+
+    species_id: int | None
+    suggestions: list[tuple[int, str]] = field(default_factory=list)
+
+
+@lru_cache(maxsize=1)
+def _load() -> tuple[dict[str, Any], dict[str, Any]]:
+    raw = json.loads((DATA_DIR / "pokecatch.json").read_text(encoding="utf-8"))
+    names = json.loads((DATA_DIR / "names.json").read_text(encoding="utf-8"))
+    return raw, names
+
+
+def _species() -> dict[str, Any]:
+    return _load()[0]["species"]
+
+
+def _evolutions() -> dict[str, list[dict[str, Any]]]:
+    return _load()[0].get("evolutions") or {}
+
+
+def _type_chart() -> dict[str, dict[str, float]]:
+    return _load()[0]["typeChart"]
+
+
+def _names() -> dict[str, Any]:
+    return _load()[1]
+
+
+def _name_map() -> dict[str, str]:
+    return _names().get("species") or {}
+
+
+def _item_names() -> dict[str, str]:
+    return _names().get("items") or {}
+
+
+def _translations() -> dict[str, str]:
+    return _names().get("translations") or {}
+
+
+def _chapters() -> list[dict[str, Any]]:
+    return _load()[0].get("chapters") or []
+
+
+def _forms() -> dict[str, dict[str, Any]]:
+    return _load()[0].get("forms") or {}
+
+
+def _special_zones() -> list[dict[str, Any]]:
+    return _load()[0].get("special_zones") or []
+
+
+def _roaming_groups() -> list[dict[str, Any]]:
+    return _load()[0].get("roaming_groups") or []
+
+
+def _shop_items() -> dict[str, dict[str, Any]]:
+    return {str(item.get("id")): item for item in _load()[0].get("shop") or []}
+
+
+def _mega_gems() -> list[dict[str, Any]]:
+    return _load()[0].get("mega_gems") or []
+
+
+def _mega_drops() -> list[dict[str, Any]]:
+    return _load()[0].get("mega_drops") or []
+
+
+REGION_KEY_NAMES = {
+    "kanto": "关都",
+    "johto": "城都",
+    "hoenn": "丰缘",
+    "sinnoh": "神奥",
+    "unova": "合众",
+    "kalos": "卡洛斯",
+}
+
+
+def _region_key_name(key: str) -> str:
+    return REGION_KEY_NAMES.get(str(key), str(key))
+
+
+def data_build() -> str:
+    """返回数据快照对应的游戏构建号。"""
+    return str(_load()[0].get("appBuild") or "")
+
+
+@lru_cache(maxsize=1)
+def _name_index() -> dict[str, int]:
+    index: dict[str, int] = {}
+    for species_id in _species():
+        entry = _name_map().get(str(species_id))
+        if isinstance(entry, list) and entry:
+            name = str(entry[0]).strip()
+            if name and name not in index:
+                index[name] = int(species_id)
+    return index
+
+
+@lru_cache(maxsize=1)
+def _reverse_evolutions() -> dict[int, list[tuple[int, dict[str, Any]]]]:
+    reverse: dict[int, list[tuple[int, dict[str, Any]]]] = {}
+    for from_id, entries in _evolutions().items():
+        for entry in entries:
+            try:
+                to_id = int(entry.get("to"))
+            except (TypeError, ValueError):
+                continue
+            reverse.setdefault(to_id, []).append((int(from_id), entry))
+    return reverse
+
+
+def type_name(key: str) -> str:
+    """英文属性键转中文名。"""
+    return TYPE_NAMES.get(key, key)
+
+
+def type_color(key: str) -> tuple[int, int, int]:
+    """英文属性键转显示颜色。"""
+    return TYPE_COLORS.get(key, (120, 120, 120))
+
+
+def species_name(species_id: int) -> str:
+    """返回宝可梦中文名。"""
+    entry = _name_map().get(str(species_id))
+    if isinstance(entry, list) and entry:
+        return str(entry[0])
+    raw = _species().get(str(species_id)) or {}
+    return str(raw.get("n") or species_id)
+
+
+@lru_cache(maxsize=1)
+def _form_index() -> dict[str, int]:
+    index: dict[str, int] = {}
+    for form_id, form in _forms().items():
+        keys = [form.get("name"), form.get("slug"), *(form.get("aliases") or [])]
+        for key in keys:
+            value = str(key or "").strip()
+            if len(value) < 2:
+                continue
+            if value and value not in index:
+                index[value] = int(form_id)
+    return index
+
+
+def find_species(query: str) -> Lookup:
+    """按中文名、编号、形态名或近似名称查找宝可梦。"""
+    text = query.strip()
+    if not text:
+        return Lookup(None)
+
+    if text.isdigit():
+        species_id = int(text)
+        if str(species_id) in _species() or str(species_id) in _forms():
+            return Lookup(species_id)
+
+    index = _name_index()
+    if text in index:
+        return Lookup(index[text])
+
+    forms = _form_index()
+    if text in forms:
+        return Lookup(forms[text])
+
+    compact = text.replace(" ", "").lower()
+    exact = [(sid, name) for name, sid in index.items() if name.replace(" ", "").lower() == compact]
+    if len(exact) == 1:
+        return Lookup(exact[0][0])
+
+    form_exact = [(fid, name) for name, fid in forms.items() if name.replace(" ", "").lower() == compact]
+    if len(form_exact) == 1:
+        return Lookup(form_exact[0][0])
+    if form_exact:
+        form_exact.sort(key=lambda item: (len(item[1]), item[1]))
+        return Lookup(None, form_exact[:10])
+
+    contains = [(sid, name) for name, sid in index.items() if compact in name.lower()]
+    if len(contains) == 1:
+        return Lookup(contains[0][0])
+    if contains:
+        contains.sort(key=lambda item: (len(item[1]), item[1]))
+        return Lookup(None, contains[:10])
+
+    form_contains = [(fid, name) for name, fid in forms.items() if compact in name.lower()]
+    if len(form_contains) == 1:
+        return Lookup(form_contains[0][0])
+    if form_contains:
+        form_contains.sort(key=lambda item: (len(item[1]), item[1]))
+        return Lookup(None, form_contains[:10])
+
+    close = difflib.get_close_matches(text, list(index), n=5, cutoff=0.5)
+    return Lookup(None, [(index[name], name) for name in close])
+
+
+WEATHER_NAMES: dict[str, str] = {
+    "day": "白天",
+    "night": "夜晚",
+    "rain": "雨天",
+    "storm": "雷雨",
+    "fog": "雾天",
+    "sun": "晴天",
+    "snow": "雪天",
+    "sand": "沙暴",
+    "ash": "火山灰",
+    "blizzard": "暴风雪",
+    "breeze": "微风",
+    "gale": "强风",
+}
+
+
+def _condition_label(condition: dict[str, Any]) -> str:
+    parts: list[str] = []
+    party = condition.get("party")
+    weather = condition.get("weather")
+    if "item" in condition:
+        item = str(condition["item"])
+        parts.append(f"使用{_item_names().get(item, item)}")
+    if "level" in condition:
+        level = condition["level"]
+        if level and not (level == 1 and (party or weather)):
+            parts.append(f"Lv.{level}")
+    if party:
+        try:
+            parts.append(f"队伍中有{species_name(int(party))}")
+        except (TypeError, ValueError):
+            parts.append(f"队伍中有编号{party}的宝可梦")
+    if weather:
+        values = weather if isinstance(weather, list) else [weather]
+        names = [WEATHER_NAMES.get(str(item), str(item)) for item in values]
+        parts.append(" / ".join(names) + "时升级")
+    for key, value in condition.items():
+        if key in {"to", "level", "item", "party", "weather"}:
+            continue
+        parts.append(f"{key}:{value}")
+    return " / ".join(parts) or "特殊条件"
+
+
+def evolution_chain(species_id: int) -> EvolutionChain:
+    """构建当前形态前后的进化路径与分支。"""
+    reverse = _reverse_evolutions()
+    steps: list[tuple[int, dict[str, Any], int]] = []
+    current = species_id
+    seen = {species_id}
+    while True:
+        predecessor = next(
+            ((from_id, condition) for from_id, condition in reverse.get(current, []) if from_id not in seen),
+            None,
+        )
+        if predecessor is None:
+            break
+        from_id, condition = predecessor
+        steps.append((from_id, condition, current))
+        seen.add(from_id)
+        current = from_id
+    steps.reverse()
+
+    path: list[EvolutionNode] = []
+    if steps:
+        root_id = steps[0][0]
+        path.append(
+            EvolutionNode(
+                root_id,
+                species_name(root_id),
+                current=root_id == species_id,
+                region=evolution_region(root_id),
+            )
+        )
+        for _, condition, to_id in steps:
+            path.append(
+                EvolutionNode(
+                    to_id,
+                    species_name(to_id),
+                    _condition_label(condition),
+                    current=to_id == species_id,
+                    region=evolution_region(to_id),
+                    item=str(condition.get("item") or ""),
+                )
+            )
+    else:
+        path.append(
+            EvolutionNode(
+                species_id,
+                species_name(species_id),
+                current=True,
+                region=evolution_region(species_id),
+            )
+        )
+
+    # 从当前形态继续向下补齐线性进化链，直到分支或末端。
+    tail_id = species_id
+    while len(path) < 6:
+        children = _evolutions().get(str(tail_id), [])
+        if len(children) != 1:
+            break
+        condition = children[0]
+        try:
+            to_id = int(condition.get("to"))
+        except (TypeError, ValueError):
+            break
+        if to_id in {node.species_id for node in path}:
+            break
+        path.append(
+            EvolutionNode(
+                to_id,
+                species_name(to_id),
+                _condition_label(condition),
+                region=evolution_region(to_id),
+                item=str(condition.get("item") or ""),
+            )
+        )
+        tail_id = to_id
+
+    # 链末端（或当前形态）有多个分支时单独展示。
+    branches: list[EvolutionNode] = []
+    for condition in _evolutions().get(str(tail_id), []):
+        try:
+            to_id = int(condition.get("to"))
+        except (TypeError, ValueError):
+            continue
+        if to_id in {node.species_id for node in path}:
+            continue
+        branches.append(
+            EvolutionNode(
+                to_id,
+                species_name(to_id),
+                _condition_label(condition),
+                branch=True,
+                region=evolution_region(to_id),
+                item=str(condition.get("item") or ""),
+            )
+        )
+
+    if len(branches) == 1:
+        path.append(branches.pop())
+    if len(path) > 6:
+        path = [path[0], *path[-5:]]
+    return EvolutionChain(path, branches)
+
+
+def _multiplier_bucket(multiplier: float) -> float:
+    if multiplier >= 4:
+        return 4.0
+    if multiplier >= 2:
+        return 2.0
+    if multiplier == 0:
+        return 0.0
+    if multiplier >= 0.5:
+        return 0.5
+    return 0.25
+
+
+def defensive_matchups(types: list[str]) -> list[dict[str, Any]]:
+    """计算受到各属性攻击时的倍率分组。"""
+    chart = _type_chart()
+    groups: dict[float, list[str]] = {4.0: [], 2.0: [], 0.0: [], 0.5: [], 0.25: []}
+    for attacker in chart:
+        multiplier = 1.0
+        for defender in types:
+            multiplier *= float(chart.get(attacker, {}).get(defender, 1))
+        if multiplier == 1:
+            continue
+        groups[_multiplier_bucket(multiplier)].append(attacker)
+
+    labels = {4.0: "4x", 2.0: "2x", 0.0: "0x", 0.5: "0.5x", 0.25: "0.25x"}
+    result: list[dict[str, Any]] = []
+    for multiplier in (4.0, 2.0, 0.0, 0.5, 0.25):
+        keys = groups[multiplier]
+        if not keys:
+            continue
+        result.append(
+            {
+                "multiplier": multiplier,
+                "label": labels[multiplier],
+                "types": keys,
+                "names": [type_name(key) for key in keys],
+            }
+        )
+    return result
+
+
+def offensive_matchups(types: list[str]) -> list[dict[str, Any]]:
+    """计算本系属性作为攻击方时的克制关系。"""
+    chart = _type_chart()
+    order = list(chart)
+    result: list[dict[str, Any]] = []
+    for attacker in types:
+        strong: list[str] = []
+        resisted: list[str] = []
+        immune: list[str] = []
+        for defender, multiplier in chart.get(attacker, {}).items():
+            if multiplier >= 2:
+                strong.append(defender)
+            elif multiplier == 0:
+                immune.append(defender)
+            elif multiplier < 1:
+                resisted.append(defender)
+
+        def sort_key(key: str) -> int:
+            return order.index(key) if key in order else 99
+
+        result.append(
+            {
+                "type": attacker,
+                "name": type_name(attacker),
+                "strong": sorted(strong, key=sort_key),
+                "strong_names": [type_name(key) for key in sorted(strong, key=sort_key)],
+                "resisted": sorted(resisted, key=sort_key),
+                "resisted_names": [type_name(key) for key in sorted(resisted, key=sort_key)],
+                "immune": sorted(immune, key=sort_key),
+                "immune_names": [type_name(key) for key in sorted(immune, key=sort_key)],
+            }
+        )
+    return result
+
+
+def _condition_name(key: str) -> str:
+    if key.startswith("quest:"):
+        return "任务"
+    return CONDITION_NAMES.get(key, key)
+
+
+def _condition_sort(name: str) -> int:
+    return CONDITION_ORDER.index(name) if name in CONDITION_ORDER else 99
+
+
+def _method_name(key: str) -> str:
+    return METHOD_NAMES.get(key.strip(), key.strip())
+
+
+def _strip_area(value: str) -> str:
+    return value.split(":", 1)[-1].strip() if ":" in value else value.strip()
+
+
+def _region_of_area(area: str) -> str:
+    """按区域前缀推断栖息地所属地区。"""
+    value = area.strip()
+    if not value or value == "species":
+        return "特殊"
+    prefix, _, rest = value.partition(":")
+    if prefix == "gsc":
+        return "关都" if rest.startswith("kanto") else "城都"
+    if prefix == "rse":
+        return "丰缘"
+    if prefix == "dppt":
+        return "神奥"
+    if prefix in {"bw", "b2w2"}:
+        return "合众"
+    if prefix == "xy":
+        return "卡洛斯"
+    if prefix == "kanto" or value.startswith("kanto"):
+        return "关都"
+    return "关都"
+
+
+@lru_cache(maxsize=1)
+def _area_chapter() -> dict[str, tuple[int, str, str]]:
+    """把遭遇区域映射到最早出现的章节，以及该章节或后续道馆的徽章。"""
+    chapters = _chapters()
+    translations = _translations()
+    names = [translations.get(str(chapter.get("name") or ""), str(chapter.get("name") or "")) for chapter in chapters]
+    gyms = [
+        any(str(step.get("kind")) == "gym" and step.get("badge") for step in chapter.get("steps") or [])
+        for chapter in chapters
+    ]
+    next_badge = [""] * len(chapters)
+    current = ""
+    for index in range(len(chapters) - 1, -1, -1):
+        if gyms[index]:
+            current = names[index]
+        next_badge[index] = current
+
+    mapping: dict[str, tuple[int, str, str]] = {}
+    for index, chapter in enumerate(chapters):
+        for step in chapter.get("steps") or []:
+            for area in step.get("areas") or []:
+                mapping.setdefault(_strip_area(str(area)), (index, names[index], next_badge[index]))
+    return mapping
+
+
+@lru_cache(maxsize=1)
+def _capture_index() -> dict[int, list[dict[str, Any]]]:
+    raw = _load()[0]
+    habitats = raw.get("habitats") or {}
+    encounters = raw.get("encounters") or {}
+    translations = _translations()
+    species_places: dict[int, dict[str, dict[str, Any]]] = {}
+    order = 0
+    for key, tables in habitats.items():
+        if not isinstance(tables, dict):
+            continue
+        place_raw, _, area_text = str(key).partition("|")
+        place_key = place_raw[3:].strip() if place_raw.startswith("k2:") else place_raw
+        place = translations.get(place_key, place_key) or "未知地点"
+        special_region = SPECIAL_PLACE_REGIONS.get(place_key, "城都") if place_raw.startswith("k2:") else ""
+        raw_areas = [part.strip() for part in area_text.split("+") if part.strip()]
+        areas = [_strip_area(part) for part in raw_areas]
+        for condition, entries in tables.items():
+            if not isinstance(entries, dict):
+                continue
+            for species_text, weight in entries.items():
+                try:
+                    species_id = int(species_text)
+                    numeric_weight = float(weight)
+                except (TypeError, ValueError):
+                    continue
+                if numeric_weight <= 0 or str(species_id) not in _species():
+                    continue
+                bucket = species_places.setdefault(species_id, {})
+                info = bucket.get(place)
+                if info is None:
+                    info = {
+                        "place": place,
+                        "conditions": set(),
+                        "areas": set(),
+                        "regions": set(),
+                        "special_chapter": _special_chapter(place_key) if special_region else "",
+                        "order": order,
+                    }
+                    bucket[place] = info
+                    order += 1
+                info["conditions"].add(_condition_name(str(condition)))
+                info["areas"].update(areas)
+                info["regions"].update(_region_of_area(area) for area in raw_areas)
+                if special_region:
+                    info["regions"].add(special_region)
+
+    result: dict[int, list[dict[str, Any]]] = {}
+    for species_id, places in species_places.items():
+        rows: list[dict[str, Any]] = []
+        for info in places.values():
+            min_level: int | None = None
+            max_level: int | None = None
+            methods: set[str] = set()
+            for area in info["areas"]:
+                for row in encounters.get(area, []):
+                    if not isinstance(row, list) or len(row) < 5:
+                        continue
+                    if str(row[0]) != str(species_id):
+                        continue
+                    try:
+                        low, high = int(row[1]), int(row[2])
+                    except (TypeError, ValueError):
+                        continue
+                    min_level = low if min_level is None else min(min_level, low)
+                    max_level = high if max_level is None else max(max_level, high)
+                    for method in str(row[4]).split("|"):
+                        if method.strip():
+                            methods.add(_method_name(method))
+            regions = [region for region in REGION_ORDER if region in info["regions"]]
+            chapter_index: int | None = None
+            chapter_name = str(info.get("special_chapter") or "")
+            badge_name = ""
+            mapped = [item for item in (_area_chapter().get(area) for area in info["areas"]) if item]
+            if mapped:
+                chapter_index, chapter_name, badge_name = min(mapped, key=lambda item: item[0])
+            rows.append(
+                {
+                    "place": info["place"],
+                    "region": regions[0] if regions else "特殊",
+                    "chapter": chapter_name,
+                    "chapter_index": chapter_index,
+                    "badge": badge_name,
+                    "conditions": sorted(info["conditions"], key=_condition_sort),
+                    "min_level": min_level,
+                    "max_level": max_level,
+                    "methods": sorted(methods),
+                    "order": info["order"],
+                }
+            )
+        rows.sort(key=lambda item: (item["min_level"] is None, item["order"]))
+        result[species_id] = rows
+    return result
+
+
+def _badge_label(key: Any) -> str:
+    if not key:
+        return ""
+    translations = _translations()
+    label = translations.get(f"Badge {key}") or translations.get(str(key), str(key))
+    if label and "徽章" not in label and "冠军" not in label and "联盟" not in label:
+        label += "徽章"
+    return label
+
+
+def _condition_text(condition: Any) -> str:
+    """把特殊地点的前置条件翻译成简短中文。"""
+    if not isinstance(condition, dict):
+        return ""
+    kind = str(condition.get("kind") or "")
+    if kind == "type":
+        return f"需{type_name(str(condition.get('type') or ''))}属性"
+    if kind == "types":
+        names = [type_name(str(item)) for item in condition.get("types") or []]
+        return "需" + "/".join(names) + "属性"
+    if kind == "league":
+        return f"通关{_region_key_name(str(condition.get('region') or ''))}联盟"
+    if kind == "dex":
+        return "需完成图鉴条件"
+    if kind == "owns":
+        text = str(condition.get("text") or "")
+        if text:
+            return text
+        names = [species_name(int(item)) for item in condition.get("ids") or []]
+        return "需拥有" + "、".join(names)
+    if kind == "door":
+        return "需完成前置机关"
+    if kind == "count":
+        return f"图鉴数量≥{condition.get('need')}"
+    if kind == "tally":
+        text = str(condition.get("text") or "")
+        if text:
+            return text.replace("{n}", str(condition.get("need") or ""))
+        return f"{condition.get('field')}≥{condition.get('need')}"
+    if kind == "all":
+        parts = [_condition_text(item) for item in condition.get("list") or []]
+        return " 且 ".join(part for part in parts if part)
+    if kind == "item":
+        text = str(condition.get("text") or "")
+        if text:
+            return text
+        return f"需{_item_names().get(str(condition.get('item') or ''), condition.get('item'))}"
+    if kind == "elite":
+        zone = int(condition.get("zone") or 0)
+        return f"精英 {species_name(zone)} 第{condition.get('tier')}层"
+    return kind
+
+
+def _money_label(price: Any) -> str:
+    try:
+        value = float(price)
+    except (TypeError, ValueError):
+        return ""
+    if value >= 10000:
+        man = value / 10000
+        text = str(int(man)) if man.is_integer() else f"{man:g}"
+        return f"{text}万金币"
+    return f"{int(value)}金币"
+
+
+def item_name(key: str) -> str:
+    return _item_names().get(str(key), str(key))
+
+
+def item_sources(item_key: str) -> str:
+    """返回进化道具的商店/路边/精英来源。"""
+    if not item_key:
+        return ""
+    sources: list[str] = []
+    shop = _shop_items().get(item_key)
+    if shop:
+        parts = ["商店"]
+        money = _money_label(shop.get("price"))
+        if money:
+            parts.append(money)
+        region = shop.get("region")
+        if region:
+            parts.append(f"需到达{_region_key_name(str(region))}")
+        if shop.get("once"):
+            parts.append("限购1次")
+        sources.append(" ".join(parts))
+
+    translations = _translations()
+    chapters = _chapters()
+    for entry in _load()[0].get("road_item_sources") or []:
+        if str(entry.get("key")) != item_key:
+            continue
+        chapter_index = entry.get("chapter")
+        label = "路边"
+        if isinstance(chapter_index, int):
+            label = f"路边 第{chapter_index + 1}章"
+            if 0 <= chapter_index < len(chapters):
+                chapter_name = str(chapters[chapter_index].get("name") or "")
+                chapter_name = translations.get(chapter_name, chapter_name)
+                if chapter_name:
+                    label += f"（{chapter_name}）"
+        sources.append(label)
+
+    for entry in _load()[0].get("elite_item_sources") or []:
+        if str(entry.get("key")) != item_key:
+            continue
+        zone = int(entry.get("zone") or 0)
+        sources.append(f"精英 {species_name(zone)} 第{entry.get('tier')}层")
+
+    seen: set[str] = set()
+    unique = [source for source in sources if not (source in seen or seen.add(source))]
+    return "；".join(unique)
+
+
+def _drop_locations(drop: dict[str, Any]) -> list[str]:
+    translations = _translations()
+    locations: list[str] = []
+    for item in drop.get("at") or []:
+        text = str(item)
+        if ":" in text:
+            region, place = text.split(":", 1)
+            locations.append(f"{_region_key_name(region)} {translations.get(place, place)}")
+        else:
+            locations.append(translations.get(text, text))
+    return locations
+
+
+def mega_info(base_id: int) -> list[dict[str, Any]]:
+    """返回基础形态可用的 Mega 形态、所需石头和野外掉落条件。"""
+    forms = _forms()
+    gems = _mega_gems()
+    drops = _mega_drops()
+    result: list[dict[str, Any]] = []
+    for form_id, form in forms.items():
+        if int(form.get("base") or 0) != base_id or not form.get("mega"):
+            continue
+        gem = next((str(item.get("key")) for item in gems if int(item.get("mega") or 0) == int(form_id)), "")
+        drop = None
+        if gem:
+            for entry in drops:
+                values = entry.get("gem")
+                if isinstance(values, list):
+                    matched = gem in [str(value) for value in values]
+                else:
+                    matched = str(values) == gem
+                if matched:
+                    drop = entry
+                    break
+        info: dict[str, Any] = {
+            "id": int(form_id),
+            "name": str(form["name"]),
+            "gem": gem,
+            "gem_name": item_name(gem) if gem else "",
+        }
+        if drop:
+            family_ids = drop.get("fam") or []
+            family = f"{species_name(int(family_ids[0]))}家族" if family_ids else ""
+            try:
+                rate = f"{float(drop.get('rate')) * 100:g}%"
+            except (TypeError, ValueError):
+                rate = ""
+            info.update(
+                {
+                    "family": family,
+                    "locations": _drop_locations(drop),
+                    "when": WEATHER_NAMES.get(str(drop.get("when")), "") if drop.get("when") else "",
+                    "rate": rate,
+                }
+            )
+        result.append(info)
+    result.sort(key=lambda item: item["id"])
+    return result
+
+
+def capture_locations(species_id: int) -> list[dict[str, Any]]:
+    """返回野生捕捉地、固定神兽地点、漫游信息和天气/时间条件。"""
+    rows = [dict(item) for item in _capture_index().get(species_id, [])]
+    forms = _forms()
+
+    for zone in _special_zones():
+        try:
+            zone_id = int(zone.get("id"))
+        except (TypeError, ValueError):
+            continue
+        form = forms.get(str(zone_id))
+        base_id = int(form["base"]) if form else zone_id
+        if base_id != species_id:
+            continue
+        level = zone.get("level")
+        conditions: list[str] = [f"定点 Lv{level}" if level else "定点"]
+        condition_text = _condition_text(zone.get("condition"))
+        if condition_text:
+            conditions.append(condition_text)
+        rows.append(
+            {
+                "place": str(zone.get("zone") or "特殊地点"),
+                "region": _region_key_name(str(zone.get("region") or "")),
+                "chapter": _badge_label(zone.get("badge")) or "特殊",
+                "chapter_index": None,
+                "badge": "",
+                "conditions": conditions,
+                "min_level": level,
+                "max_level": level,
+                "methods": ["定点"],
+                "order": -1000,
+            }
+        )
+
+    translations = _translations()
+    for group in _roaming_groups():
+        ids = [int(item) for item in group.get("ids") or []]
+        if species_id not in ids:
+            continue
+        regions = group.get("regions") or []
+        unlock = str(group.get("unlock") or "")
+        rows.append(
+            {
+                "place": "漫游",
+                "region": _region_key_name(str(regions[0])) if regions else "特殊",
+                "chapter": translations.get(unlock, unlock) or "特殊",
+                "chapter_index": None,
+                "badge": "",
+                "conditions": ["漫游神兽"],
+                "min_level": None,
+                "max_level": None,
+                "methods": [],
+                "order": -999,
+            }
+        )
+
+    rows.sort(key=lambda item: (item.get("min_level") is None, item.get("order", 0)))
+    return rows
+
+
+@lru_cache(maxsize=1)
+def _stat_rankings() -> tuple[dict[tuple[str, int], int], int]:
+    entries: list[tuple[int, tuple[str, int]]] = []
+    for species_id, raw in _species().items():
+        values = [int(value) for value in raw.get("s") or []]
+        entries.append((sum(values), ("base", int(species_id))))
+    for form_id, form in _forms().items():
+        values = form.get("stats")
+        if not values:
+            base = _species().get(str(form.get("base"))) or {}
+            values = base.get("s") or []
+        entries.append((sum(int(value) for value in values), ("form", int(form_id))))
+    entries.sort(key=lambda item: (-item[0], item[1]))
+    return {key: index + 1 for index, (_total, key) in enumerate(entries)}, len(entries)
+
+
+def _rarity(raw: dict[str, Any]) -> str:
+    if raw.get("g"):
+        return "传说"
+    if raw.get("m"):
+        return "幻兽"
+    capture_rate = raw.get("cr")
+    if isinstance(capture_rate, (int, float)):
+        if capture_rate <= 45:
+            return "稀有"
+        if capture_rate <= 120:
+            return "少见"
+    return "常见"
+
+
+def species_info(species_id: int, shiny: bool = False) -> dict[str, Any]:
+    """组装图鉴卡片需要的全部信息；形态使用基础种族的图鉴/进化/捕捉数据。"""
+    form = _forms().get(str(species_id))
+    base_id = int(form["base"]) if form else species_id
+    raw = _species()[str(base_id)]
+    entry = _name_map().get(str(base_id)) or []
+    base_name = str(entry[0]) if entry else species_name(base_id)
+    name = str(form["name"]) if form else base_name
+    genus = str(entry[1]) if len(entry) > 1 else ""
+    flavor = str(entry[2]) if len(entry) > 2 else ""
+    types = [str(item) for item in (form.get("types") if form else raw.get("t")) or []]
+    stats = form.get("stats") if form else raw.get("s")
+    stats = [int(value) for value in (stats or [0] * 6)][:6]
+    while len(stats) < 6:
+        stats.append(0)
+    height = form.get("h") if form and form.get("h") is not None else raw.get("h")
+    weight = form.get("w") if form and form.get("w") is not None else raw.get("w")
+    rank_key = ("form", species_id) if form else ("base", species_id)
+    ranks, rank_count = _stat_rankings()
+    return {
+        "id": species_id,
+        "dex_id": base_id,
+        "sprite_id": species_id,
+        "name": name,
+        "base_name": base_name,
+        "genus": genus,
+        "flavor": flavor,
+        "types": types,
+        "type_names": [type_name(item) for item in types],
+        "stats": list(zip(STAT_LABELS, stats, strict=True)),
+        "stat_values": stats,
+        "total": sum(stats),
+        "height": height,
+        "weight": weight,
+        "capture_rate": raw.get("cr"),
+        "rarity": _rarity(raw),
+        "stat_rank": ranks.get(rank_key),
+        "stat_total_count": rank_count,
+        "legendary": bool(raw.get("g")),
+        "mythical": bool(raw.get("m")),
+        "is_form": bool(form),
+        "form_mega": bool(form and form.get("mega")),
+        "shiny": shiny,
+        "evolution": evolution_chain(base_id),
+        "defense": defensive_matchups(types),
+        "offense": offensive_matchups(types),
+        "capture": capture_locations(base_id),
+        "build": data_build(),
+    }
