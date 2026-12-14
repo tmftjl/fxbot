@@ -18,6 +18,7 @@ from .core.scheduler import Job, Interval, Scheduler
 from .runtime.malloc import enabled as malloc_tuning_enabled, configure as configure_malloc, trim_async
 from .membership.gate import MembershipGate
 from .runtime.bot_ops import BotOpsStore
+from .runtime.db_migration import migrate_legacy_databases
 from .runtime.browser import install as install_browser_renderer
 from .membership.guard import membership_guard
 from .membership.tasks import MembershipMaintenance
@@ -68,6 +69,7 @@ def create_runtime(settings: Settings) -> Runtime:
         _dependencies_checked = True
     application = Application()
     settings_state = SettingsState(settings)
+    migrate_legacy_databases()
     bot_ops = BotOpsStore()
     history = HistoryStore()
     message_stats = MessageStats()

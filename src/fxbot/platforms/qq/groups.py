@@ -6,11 +6,8 @@ import time
 from typing import Any
 from pathlib import Path
 
-from ...utils.paths import data_dir
+from ...utils.paths import database_path
 from ...db.resources import SQLiteDatabase
-
-DATABASE_NAME = "qq_groups.db"
-"""群目录与业务库分离；控制台只读取这里的结果。"""
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS qq_groups (
@@ -29,7 +26,7 @@ class QQGroupDirectory:
 
     def __init__(self, bot_id: str, path: Path | None = None) -> None:
         self.bot_id = bot_id
-        self.database = SQLiteDatabase(path or (data_dir("db") / DATABASE_NAME))
+        self.database = SQLiteDatabase(path or database_path())
         self.database.initialize(SCHEMA)
 
     def rows(self) -> list[dict[str, Any]]:

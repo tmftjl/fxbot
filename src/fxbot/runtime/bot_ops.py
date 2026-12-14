@@ -11,11 +11,8 @@ from pathlib import Path
 from loguru import logger
 
 from ..core import Event
-from ..utils.paths import data_dir
+from ..utils.paths import database_path
 from ..db.resources import SQLiteDatabase
-
-DATABASE_NAME = "bot_ops.db"
-"""会话目标与置顶；消息正文不在这个库。"""
 
 TARGET_WRITE_INTERVAL = 60.0
 """同一目标最多每分钟写一次 SQLite，避免每条消息都落库。"""
@@ -38,7 +35,7 @@ class BotOpsStore:
     """只维护会话元数据；消息的写入、读取和清理都由核心历史服务负责。"""
 
     def __init__(self, path: Path | None = None) -> None:
-        self.path = path or (data_dir("db") / DATABASE_NAME)
+        self.path = path or database_path()
         self.database = SQLiteDatabase(self.path)
         self._queue: asyncio.Queue[Event] | None = None
         self._writer: asyncio.Task | None = None
