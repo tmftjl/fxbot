@@ -408,10 +408,11 @@ def _section_title(draw: ImageDraw.ImageDraw, y: float, title: str) -> float:
 
 def _draw_header(draw: ImageDraw.ImageDraw, info: dict[str, Any], y: float) -> float:
     _draw_text(draw, (CONTENT_LEFT, y + 8), "POKEDEX", font=F_TINY, fill=MUTED, anchor="lm")
+    dex_label = info.get("dex_label") or f"{info['dex_id']:04d}"
     _draw_text(
         draw,
         (CONTENT_LEFT + CONTENT_WIDTH, y + 8),
-        f"No.{info['dex_id']:04d}",
+        f"No.{dex_label}",
         font=F_NO,
         fill=MUTED,
         anchor="rm",
@@ -723,6 +724,12 @@ def _draw_evolution(
 def _draw_capture(draw: ImageDraw.ImageDraw, info: dict[str, Any], y: float) -> float:
     locations = info.get("capture") or []
     y = _section_title(draw, y, "捕捉地")
+    hint = str(info.get("form_hint") or "")
+    if not locations and hint:
+        for line in _wrap_text("获取：" + hint, F_TINY, CONTENT_WIDTH - 4):
+            _draw_text(draw, (CONTENT_LEFT, y), line, font=F_TINY, fill=MUTED, anchor="la")
+            y += 24
+        return y + 6
 
     prepared: list[tuple[dict[str, Any], list[str], list[str], int]] = []
     total_height = 42
@@ -913,7 +920,10 @@ def _draw_special_forms(
     variant_rows: list[tuple[dict[str, Any], list[str], int]] = []
     for variant in info.get("variants") or []:
         condition = str(variant.get("condition") or "")
-        condition_lines = _wrap_text(condition, F_SMALL, row_width - 116) if condition else []
+        condition_lines: list[str] = []
+        for part in condition.split(chr(10)):
+            if part:
+                condition_lines.extend(_wrap_text(part, F_SMALL, row_width - 116))
         variant_rows.append((variant, condition_lines, 100 + len(condition_lines) * 24))
     variants_height = (header_height + sum(height + 12 for _, _, height in variant_rows) + 2) if variant_rows else 0
 
@@ -1067,7 +1077,7 @@ def _draw_footer(draw: ImageDraw.ImageDraw, y: float, build: str) -> float:
 
 
 def _draw_card(info: dict[str, Any], sprites: dict[int, Image.Image]) -> bytes:
-    overlay_height = max(4800, 1800 + len(info.get("capture") or []) * 34 + len(info.get("variants") or []) * 120)
+    overlay_height = max(6200, 1800 + len(info.get("capture") or []) * 34 + len(info.get("variants") or []) * 200)
     overlay = Image.new("RGBA", (WIDTH, overlay_height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
     y = CARD_TOP + PAD + VERTICAL_MARGIN

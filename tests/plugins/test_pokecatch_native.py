@@ -24,6 +24,18 @@ class LookupTests(unittest.TestCase):
 
     def test_dex_number(self) -> None:
         self.assertEqual(data.find_species("25").species_id, 25)
+        self.assertEqual(data.find_species("172").species_id, 172)
+        self.assertEqual(data.find_species("025").species_id, 25)
+        self.assertEqual(data.find_species("172a").species_id, 17201)
+        self.assertEqual(data.find_species("172-A").species_id, 17201)
+        self.assertEqual(data.find_species("006-MX").species_id, 70061)
+        self.assertEqual(data.find_species("6my").species_id, 70062)
+        self.assertEqual(data.species_info(17201)["dex_label"], "0172-A")
+        self.assertEqual(data.find_species("479e").species_id, 47905)
+        self.assertEqual(data.find_species("666s").species_id, 66619)
+        self.assertEqual(data.find_species("493p").species_id, 49316)
+        self.assertEqual(data.find_species("382p").species_id, 73821)
+        self.assertIsNone(data.find_species("172b").species_id)
 
     def test_spaces_and_brackets(self) -> None:
         self.assertEqual(data.find_species(" 快龙 ").species_id, 149)

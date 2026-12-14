@@ -25,7 +25,7 @@ __plugin_meta__ = PluginMetadata(
     description="Poke'Catch 宝可梦资料查询：属性、种族值、进化条件、属性克制与地区道馆。",
     usage="pk图鉴名字或首字母"
     + chr(10)
-    + "例如：pk图鉴喷火龙、pk图鉴phl"
+    + "例如：pk图鉴喷火龙、pk图鉴phl、pk图鉴172"
     + chr(10)
     + "pk道馆关都 / pk道馆gd"
     + chr(10)
@@ -62,7 +62,7 @@ gym_query = on_regex(
     block=True,
 )
 
-USAGE = "用法：pk图鉴名字或首字母" + chr(10) + "例如：pk图鉴喷火龙、pk图鉴phl"
+USAGE = "用法：pk图鉴名字或首字母" + chr(10) + "例如：pk图鉴喷火龙、pk图鉴phl、pk图鉴172"
 GYM_USAGE = (
     "用法：pk道馆地区或首字母"
     + chr(10)
@@ -74,8 +74,9 @@ GYM_USAGE = (
 
 def _format_text(info: dict) -> str:
     """图片渲染失败时的文字兜底。"""
+    dex_label = info.get("dex_label") or f"{info['dex_id']:04d}"
     lines = [
-        f"{info.get('display_name') or info['name']}（No.{info['dex_id']:04d}）",
+        f"{info.get('display_name') or info['name']}（No.{dex_label}）",
         f"属性：{' / '.join(info['type_names'])}",
         "种族值：" + "  ".join(f"{label}{value}" for label, value in info["stats"]) + f"  合计{info['total']}",
     ]

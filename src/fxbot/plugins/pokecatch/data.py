@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import json
 import difflib
 from typing import Any
@@ -617,6 +618,46 @@ def _form_index() -> dict[str, int]:
     return index
 
 
+@lru_cache(maxsize=1)
+def _form_suffixes() -> dict[int, str]:
+    """复现游戏的形态编号后缀：有 tag 用 tag，否则按顺序排 A/B/C。"""
+    counters: dict[int, int] = {}
+    result: dict[int, str] = {}
+    for form_id, form in _forms().items():
+        try:
+            base_id = int(form.get("base") or 0)
+        except (TypeError, ValueError):
+            continue
+        tag = str(form.get("tag") or "").strip().upper()
+        if tag:
+            suffix = tag
+        else:
+            index = counters.get(base_id, 0)
+            suffix = chr(ord("A") + index)
+            counters[base_id] = index + 1
+        result[int(form_id)] = suffix
+    return result
+
+
+def form_suffix(form_id: int) -> str:
+    return _form_suffixes().get(int(form_id), "")
+
+
+@lru_cache(maxsize=1)
+def _form_suffix_lookup() -> dict[tuple[int, str], int]:
+    result: dict[tuple[int, str], int] = {}
+    forms = _forms()
+    for form_id, form in forms.items():
+        try:
+            base_id = int(form.get("base") or 0)
+        except (TypeError, ValueError):
+            continue
+        suffix = form_suffix(int(form_id))
+        if suffix:
+            result[(base_id, suffix.lower())] = int(form_id)
+    return result
+
+
 def find_species(query: str) -> Lookup:
     """按中文名、编号、形态名或近似名称查找宝可梦。"""
     text = query.strip()
@@ -627,6 +668,13 @@ def find_species(query: str) -> Lookup:
         species_id = int(text)
         if str(species_id) in _species() or str(species_id) in _forms():
             return Lookup(species_id)
+
+    code = re.fullmatch(r"(\d{1,4})\s*-?\s*([A-Za-z]{1,2})", text)
+    if code:
+        base_id = int(code.group(1))
+        form_id = _form_suffix_lookup().get((base_id, code.group(2).lower()))
+        if form_id is not None:
+            return Lookup(form_id)
 
     index = _name_index()
     if text in index:
@@ -985,7 +1033,7 @@ def _capture_index() -> dict[int, list[dict[str, Any]]]:
                     numeric_weight = float(weight)
                 except (TypeError, ValueError):
                     continue
-                if numeric_weight <= 0 or str(species_id) not in _species():
+                if numeric_weight <= 0 or (str(species_id) not in _species() and str(species_id) not in _forms()):
                     continue
                 bucket = species_places.setdefault(species_id, {})
                 info = bucket.get(place)
@@ -1152,6 +1200,77 @@ def _form_zone_conditions() -> dict[int, tuple[str, ...]]:
     return {key: tuple(value) for key, value in result.items()}
 
 
+def _format_capture_lines(rows: list[dict[str, Any]]) -> list[str]:
+    lines: list[str] = []
+    for row in rows:
+        place = str(row.get("place") or "")
+        if not place:
+            continue
+        conditions = "，".join(row.get("conditions") or [])
+        region = str(row.get("region") or "")
+        badge = str(row.get("badge") or "").strip()
+        chapter = str(row.get("chapter") or "").strip()
+        marker = badge or (chapter if chapter != "—" else "")
+        prefix = f"{region} " if region and region != "特殊" else ""
+        location = f"{prefix}{place}"
+        if marker:
+            location += f" · {marker}"
+        lines.append(location + (f"（{conditions}）" if conditions else ""))
+    return lines
+
+
+def _capture_hint(form_id: int, base_id: int) -> str:
+    rows = group_capture_locations(capture_locations(base_id, form_id))
+    return chr(10).join(_format_capture_lines(rows))
+
+
+def _base_capture_hint(base_id: int) -> str:
+    rows = group_capture_locations(capture_locations(base_id))
+    return chr(10).join(_format_capture_lines(rows))
+
+
+def form_hint(form_id: int, base_id: int) -> str:
+    """形态的特殊获取方式；普通野外形态的捕捉地放在「捕捉地」里。"""
+    form = _forms().get(str(form_id)) or {}
+    plate = str(form.get("plate") or "")
+    if plate:
+        return f"使用{type_name(plate)}石板（地下探险获得）"
+    weather = [str(item) for item in form.get("weather") or []]
+    if weather:
+        names = " / ".join(WEATHER_NAMES.get(item, item) for item in weather)
+        return f"{names}天气下出现，或对应天气孵蛋"
+    season = str(form.get("season") or "")
+    if season:
+        names = {"summer": "夏天", "autumn": "秋天", "winter": "冬天"}
+        return f"{names.get(season, season)}季节出现"
+    if form.get("female"):
+        return "雌性个体"
+
+    if base_id == 172:
+        return "培育屋：皮卡丘或雷丘生蛋，1% 概率孵化"
+    if base_id == 386:
+        return "诞生之岛获得（需船票）"
+    if base_id in (412, 413):
+        return "蓑衣形态由孵化或进化时继承"
+    if base_id == 666:
+        return "花纹由设备时区的世界地区决定；可由粉蝶蛹进化或野外获得"
+    if base_id == 676:
+        return "造型由口味（最喜欢/最讨厌的味道）决定"
+    if base_id == 720:
+        return "拥有胡帕，在精英I打败胡帕获得惩戒之壶"
+    if base_id == 678:
+        return "雌性个体"
+    if base_id in (670, 671):
+        return "由对应花色的花蓓蕾进化"
+    if base_id == 681:
+        return "对战中切换为攻击形态"
+    if base_id == 555:
+        return "对战中触发达摩模式"
+    if base_id in (710, 711):
+        return "尺寸随机"
+    return ""
+
+
 @lru_cache(maxsize=1)
 def _non_mega_forms_by_base() -> dict[int, tuple[dict[str, Any], ...]]:
     """基础图鉴编号 -> 其他形态（不含 Mega），用于图鉴竖排对比。"""
@@ -1179,7 +1298,7 @@ def _non_mega_forms_by_base() -> dict[int, tuple[dict[str, Any], ...]]:
                 "type_names": [type_name(item) for item in types],
                 "stat_values": stats[:6],
                 "total": sum(stats[:6]),
-                "condition": "，".join(conditions.get(form_key, ())),
+                "condition": "，".join(conditions.get(form_key, ())) or form_hint(form_key, base_id),
             }
         )
     return {base: tuple(sorted(rows, key=lambda item: item["id"])) for base, rows in grouped.items()}
@@ -1361,13 +1480,22 @@ def group_capture_locations(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return result
 
 
+def _form_wild_fallback(form_id: int, base_id: int) -> bool:
+    """普通野外形态可以沿用基础形态的捕捉地；道具/生蛋/特殊地点形态不行。"""
+    form = _forms().get(str(form_id)) or {}
+    if form.get("plate") or base_id in (172, 720):
+        return False
+    return not bool(_form_zone_conditions().get(form_id))
+
+
 def capture_locations(species_id: int, form_id: int | None = None) -> list[dict[str, Any]]:
     """返回野生捕捉地、固定神兽地点、漫游信息和天气/时间条件。
 
-    form_id 用于形态查询：只展示该形态自己的特殊地点条件，
-    其余形态的条件交给图鉴里的「其他形态」竖排列表展示。
+    form_id 用于形态查询：优先展示该形态自己的野外/特殊地点数据。
     """
-    rows = [dict(item) for item in _capture_index().get(species_id, [])]
+    rows = [dict(item) for item in _capture_index().get(form_id if form_id is not None else species_id, [])]
+    if form_id is not None and not rows and _form_wild_fallback(form_id, species_id):
+        rows = [dict(item) for item in _capture_index().get(species_id, [])]
     forms = _forms()
 
     for zone in _special_zones():
@@ -1571,6 +1699,10 @@ def species_info(species_id: int, shiny: bool = False) -> dict[str, Any]:
     return {
         "id": species_id,
         "dex_id": base_id,
+        "dex_suffix": form_suffix(species_id) if form else "",
+        "dex_label": (
+            f"{base_id:04d}-{form_suffix(species_id)}" if form and form_suffix(species_id) else f"{base_id:04d}"
+        ),
         "sprite_id": species_id,
         "name": name,
         "display_name": _display_form_name(base_name, name) if form else name,
@@ -1597,6 +1729,7 @@ def species_info(species_id: int, shiny: bool = False) -> dict[str, Any]:
         "defense": defensive_matchups(types),
         "offense": offensive_matchups(types),
         "capture": group_capture_locations(capture_locations(base_id, species_id if form else None)),
+        "form_hint": form_hint(species_id, base_id) if form else "",
         "variants": _variants_for(base_id, species_id),
         "build": data_build(),
     }
