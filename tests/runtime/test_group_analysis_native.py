@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-import json
 import time
 import asyncio
-import tempfile
 import unittest
 from copy import deepcopy
-from pathlib import Path
 from datetime import datetime
 from unittest.mock import Mock, AsyncMock, patch
 
@@ -112,11 +109,6 @@ class ReportGenerationTests(unittest.IsolatedAsyncioTestCase):
             patch.object(report, "analyze", AsyncMock(side_effect=lambda *a, **k: empty_analysis()))
         )
         self.render = self.enterContext(patch.object(report, "render_report", AsyncMock(return_value=b"PNG")))
-        self.saved = self.enterContext(patch.object(report.GroupAnalysisReport, "upsert", AsyncMock()))
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
-        self.enterContext(patch.object(report, "data_dir", return_value=self.root))
         self.bot = OneBot11ExtendedClient("100", AsyncMock())
         self.history = self.enterContext(
             patch.object(
@@ -135,26 +127,20 @@ class ReportGenerationTests(unittest.IsolatedAsyncioTestCase):
             bot or self.bot, target, days=1, end=110000, label="测试", report_date="2026-11-13", **kwargs
         )
 
-    async def test_record_and_file_use_scoped_target_and_default_persona_session(self) -> None:
+    async def test_result_uses_scoped_target_and_default_persona_session(self) -> None:
         result = await self.generate()
         self.assertTrue(result.ok)
-        saved = self.saved.await_args.kwargs
-        self.assertEqual(saved["group_id"], FIRST.key())
-        self.assertEqual(Path(saved["image_path"]).read_bytes(), b"PNG")
-        self.assertTrue(Path(saved["image_path"]).is_relative_to(self.root))
+        self.assertEqual(result.image, b"PNG")
         self.history.assert_awaited_once_with(FIRST, start_time=23600, end_time=110000, limit=1000)
         report.resolve_persona.assert_called_once_with(FIRST.key())
 
-    async def test_same_group_id_different_bots_do_not_share_files_or_running_lock(self) -> None:
+    async def test_same_group_id_different_bots_do_not_share_running_lock(self) -> None:
         await self.generate()
         other = OneBot11ExtendedClient("101", AsyncMock())
         with patch.object(
             other, "fetch_group_history", AsyncMock(return_value=[HistoryMessage("2", 100000, "200", "成员", "正文")])
         ):
             self.assertTrue((await self.generate(other, SECOND)).ok)
-        first, second = [call.kwargs for call in self.saved.await_args_list]
-        self.assertNotEqual(first["group_id"], second["group_id"])
-        self.assertNotEqual(first["image_path"], second["image_path"])
 
     async def test_no_history_capability_returns_unsupported_without_query(self) -> None:
         bot = OneBot11Client("100", AsyncMock())
@@ -399,12 +385,3 @@ class StandaloneReportTests(unittest.TestCase):
                         ],
                     )
                     self.assertEqual(render.await_args.args[0]["stats"]["total"], 1)
-
-                    async def saved():
-                        return await report.GroupAnalysisReport.select_rows(group_id=FIRST.key())
-
-                    rows = client.portal.call(saved)
-                    self.assertTrue(rows)
-                    self.assertEqual(rows[-1].message_count, 1)
-                    self.assertEqual(Path(rows[-1].image_path).read_bytes(), b"PNG-report")
-                    self.assertEqual(json.loads(rows[-1].summary)["topics"], [])

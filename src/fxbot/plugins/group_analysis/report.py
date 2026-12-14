@@ -1,14 +1,11 @@
-"""群聊日报的拉取、分析、渲染与持久化编排。"""
+"""群聊日报的拉取、分析、渲染与发送编排。"""
 
 from __future__ import annotations
 
 import re
-import json
 import base64
 import asyncio
-import hashlib
 from io import BytesIO
-from uuid import uuid4
 from typing import Any
 from datetime import date, timedelta
 from dataclasses import dataclass
@@ -16,19 +13,16 @@ from dataclasses import dataclass
 import httpx
 from PIL import Image
 from loguru import logger
-from sqlalchemy.exc import SQLAlchemyError
 
 from fxbot.core.errors import ActionFailed
 
 from ...core import BotClient, Capability, SessionTarget, UnsupportedCapability
 from .config import get_config, is_enabled, group_allowed, resolve_persona
-from .models import GroupAnalysisReport, utc_now_naive
 from .history import HistoryWindow, build_stats, build_user_stats, collect_messages, build_analysis_messages
 from .renderer import render_report
 from .analyzers import analyze
 from ...utils.tz import now
 from ...chat.media import load_image_bytes
-from ...utils.paths import data_dir
 
 _RUNNING: set[str] = set()
 _AVATARS: dict[str, str] = {}
@@ -204,29 +198,9 @@ async def generate(
             "analysis": analysis,
         }
         image = await render_report(report, theme=basic["theme"])
-        identity = hashlib.sha256(group_id.encode("utf-8")).hexdigest()
-        path = data_dir("group_analysis") / "images" / identity / f"{report_date}.png"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_name(f"{report_date}-{uuid4().hex}.tmp")
-        try:
-            temporary.write_bytes(image)
-            temporary.replace(path)
-        finally:
-            temporary.unlink(missing_ok=True)
-        await GroupAnalysisReport.upsert(
-            group_id=group_id,
-            report_date=report_date,
-            period_start=window.start,
-            period_end=window.end,
-            message_count=stats["total"],
-            participant_count=stats["participants"],
-            summary=json.dumps(analysis, ensure_ascii=False, default=str),
-            image_path=str(path),
-            created_at=utc_now_naive(),
-        )
         logger.info(f"[group_analysis] 群 {group_id} 日报生成完成：{stats['total']} 条消息")
         return ReportResult(True, image=image)
-    except (OSError, SQLAlchemyError):
+    except OSError:
         logger.opt(exception=True).warning(f"[group_analysis] 群 {group_id} 日报生成失败")
         return ReportResult(False, reason="failed")
     finally:
