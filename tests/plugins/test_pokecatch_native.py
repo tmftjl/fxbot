@@ -172,6 +172,21 @@ class InfoTests(unittest.TestCase):
         self.assertEqual(route6["region"], "卡洛斯")
         self.assertEqual(route6["badge"], "岩壁徽章")
 
+    def test_catch_probability(self) -> None:
+        self.assertEqual(data.species_info(25)["catch_probability_text"], "44.7%")
+        self.assertEqual(data.species_info(150)["catch_probability_text"], "1.2%")
+        self.assertEqual(data.species_info(151)["catch_probability_text"], "1.2%")
+
+    def test_spawn_probability_day_night(self) -> None:
+        red = next(row for row in data.capture_locations(550) if row["place"] == "1号道路")
+        blue = next(row for row in data.capture_locations(550, 55001) if row["place"] == "1号道路")
+        self.assertIn("夜晚", red["conditions"])
+        self.assertNotIn("白天", red["conditions"])
+        self.assertIn("白天", blue["conditions"])
+        self.assertNotIn("夜晚", blue["conditions"])
+        self.assertEqual(red["chances"]["夜晚"], 37.5)
+        self.assertEqual(blue["chances"]["白天"], 37.5)
+
     def test_legendary_special_zone(self) -> None:
         rows = data.capture_locations(150)
         self.assertTrue(any(row["place"] == "华蓝洞窟" for row in rows))

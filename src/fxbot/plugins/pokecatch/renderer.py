@@ -469,32 +469,44 @@ def _draw_header(draw: ImageDraw.ImageDraw, info: dict[str, Any], y: float) -> f
     for key, _name, _width in chips:
         cursor += _draw_chip(draw, cursor, y + 86, key, height=28) + 5
 
-    facts: list[str] = []
+    fact_col1: list[str] = []
+    fact_col2: list[str] = []
+    fact_col3: list[str] = []
     height = info.get("height")
     weight = info.get("weight")
     if height is not None:
-        facts.append(f"身高 {float(height):g}m")
+        fact_col1.append(f"身高 {float(height):g}m")
     if weight is not None:
-        facts.append(f"体重 {float(weight):g}kg")
+        fact_col2.append(f"体重 {float(weight):g}kg")
     if info.get("capture_rate") is not None:
-        facts.append(f"捕获 {info['capture_rate']}")
+        probability = info.get("catch_probability_text")
+        fact_col3.append(
+            f"捕获率 {info['capture_rate']}（{probability}）" if probability else f"捕获率 {info['capture_rate']}"
+        )
     if info.get("rarity"):
-        facts.append(f"稀有度 {info['rarity']}")
+        fact_col1.append(f"稀有度 {info['rarity']}")
     if info.get("stat_rank"):
-        facts.append(f"排名 {info['stat_rank']}/{info['stat_total_count']}")
-    facts_lines: list[str] = []
-    if facts:
-        facts_lines = _wrap_text("  ".join(facts), F_TINY, CONTENT_WIDTH)
-        for index, line in enumerate(facts_lines):
-            _draw_text(
-                draw,
-                (CONTENT_LEFT, y + 126 + index * 20),
-                line,
-                font=F_TINY,
-                fill=MUTED,
-                anchor="la",
-            )
-    return y + 152 + max(0, len(facts_lines) - 1) * 20
+        fact_col2.append(f"排名 {info['stat_rank']}/{info['stat_total_count']}")
+    fact_columns: list[tuple[float, list[str]]] = []
+    column_x = CONTENT_LEFT
+    for column in (fact_col1, fact_col2, fact_col3):
+        if not column:
+            continue
+        fact_columns.append((column_x, column))
+        column_x += max(_text_width(item, F_TINY) for item in column) + 28
+    fact_rows = max((len(column) for _x, column in fact_columns), default=0)
+    for row_index in range(fact_rows):
+        for column_x, column in fact_columns:
+            if row_index < len(column):
+                _draw_text(
+                    draw,
+                    (column_x, y + 126 + row_index * 20),
+                    column[row_index],
+                    font=F_TINY,
+                    fill=MUTED,
+                    anchor="la",
+                )
+    return y + 152 + max(0, fact_rows - 1) * 20
 
 
 def _draw_stats(
@@ -735,7 +747,12 @@ def _draw_capture(draw: ImageDraw.ImageDraw, info: dict[str, Any], y: float) -> 
     total_height = 42
     for item in locations:
         place_lines = _wrap_delimited(str(item.get("place") or ""), F_TINY, 224)
-        detail = "，".join(item.get("conditions") or []) or "—"
+        chances = item.get("chances") or {}
+        detail_parts = []
+        for condition in item.get("conditions") or []:
+            percent = chances.get(condition)
+            detail_parts.append(f"{condition} {percent:g}%" if percent else str(condition))
+        detail = "，".join(detail_parts) or "—"
         detail_lines = _wrap_delimited(detail, F_TINY, 210, "，")
         row_height = max(30, max(len(place_lines) * 19, len(detail_lines) * 18) + 8)
         prepared.append((item, place_lines, detail_lines, row_height))

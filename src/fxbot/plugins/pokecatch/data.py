@@ -1024,16 +1024,34 @@ def _capture_index() -> dict[int, list[dict[str, Any]]]:
         special_region = SPECIAL_PLACE_REGIONS.get(place_key, "城都") if place_raw.startswith("k2:") else ""
         raw_areas = [part.strip() for part in area_text.split("+") if part.strip()]
         areas = [_strip_area(part) for part in raw_areas]
+        base_table = tables.get("base") if isinstance(tables.get("base"), dict) else {}
         for condition, entries in tables.items():
-            if not isinstance(entries, dict):
+            if not isinstance(entries, dict) or str(condition) == "lv":
                 continue
+            effective: dict[str, float] = {}
+            if condition != "base":
+                for species_text, weight in base_table.items():
+                    try:
+                        effective[str(species_text)] = float(weight)
+                    except (TypeError, ValueError):
+                        continue
             for species_text, weight in entries.items():
                 try:
-                    species_id = int(species_text)
-                    numeric_weight = float(weight)
+                    effective[str(species_text)] = float(weight)
                 except (TypeError, ValueError):
                     continue
-                if numeric_weight <= 0 or (str(species_id) not in _species() and str(species_id) not in _forms()):
+            total = sum(value for value in effective.values() if value > 0)
+            if total <= 0:
+                continue
+            condition_name = _condition_name(str(condition))
+            for species_text, numeric_weight in effective.items():
+                if numeric_weight <= 0:
+                    continue
+                try:
+                    species_id = int(species_text)
+                except (TypeError, ValueError):
+                    continue
+                if str(species_id) not in _species() and str(species_id) not in _forms():
                     continue
                 bucket = species_places.setdefault(species_id, {})
                 info = bucket.get(place)
@@ -1041,6 +1059,7 @@ def _capture_index() -> dict[int, list[dict[str, Any]]]:
                     info = {
                         "place": place,
                         "conditions": set(),
+                        "chances": {},
                         "areas": set(),
                         "regions": set(),
                         "special_chapter": _special_chapter(place_key) if special_region else "",
@@ -1048,7 +1067,9 @@ def _capture_index() -> dict[int, list[dict[str, Any]]]:
                     }
                     bucket[place] = info
                     order += 1
-                info["conditions"].add(_condition_name(str(condition)))
+                info["conditions"].add(condition_name)
+                percent = round(100 * numeric_weight / total, 1)
+                info["chances"][condition_name] = max(info["chances"].get(condition_name, 0.0), percent)
                 info["areas"].update(areas)
                 info["regions"].update(_region_of_area(area) for area in raw_areas)
                 if special_region:
@@ -1091,6 +1112,7 @@ def _capture_index() -> dict[int, list[dict[str, Any]]]:
                     "chapter_index": chapter_index,
                     "badge": badge_name,
                     "conditions": sorted(info["conditions"], key=_condition_sort),
+                    "chances": dict(info["chances"]),
                     "min_level": min_level,
                     "max_level": max_level,
                     "methods": sorted(methods),
@@ -1449,6 +1471,7 @@ def group_capture_locations(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 **row,
                 "places": [str(row.get("place") or "")],
                 "conditions": list(row.get("conditions") or []),
+                "chances": dict(row.get("chances") or {}),
                 "methods": list(row.get("methods") or []),
             }
             order.append(key)
@@ -1460,6 +1483,8 @@ def group_capture_locations(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         for condition in row.get("conditions") or []:
             if condition not in group["conditions"]:
                 group["conditions"].append(condition)
+        for condition, percent in (row.get("chances") or {}).items():
+            group["chances"][condition] = max(group["chances"].get(condition, 0.0), percent)
         for method in row.get("methods") or []:
             if method not in group["methods"]:
                 group["methods"].append(method)
@@ -1645,6 +1670,18 @@ def stat_leaderboard() -> tuple[dict[str, Any], ...]:
     return tuple(rows)
 
 
+def _catch_probability(raw: dict[str, Any]) -> float:
+    """无加成基础捕捉概率：传说/幻兽 3/255，其余 捕获率*0.6/255，上限 60%。"""
+    if raw.get("g") or raw.get("m"):
+        rate = 3.0
+    else:
+        try:
+            rate = float(raw.get("cr") or 0) * 0.6
+        except (TypeError, ValueError):
+            rate = 0.0
+    return min(0.6, rate / 255)
+
+
 def _variants_for(base_id: int, species_id: int) -> list[dict[str, Any]]:
     """基础形态 + 其他形态的竖排对比数据；没有其他形态时返回空列表。"""
     form_rows = _non_mega_forms_by_base().get(base_id, ())
@@ -1717,6 +1754,8 @@ def species_info(species_id: int, shiny: bool = False) -> dict[str, Any]:
         "height": height,
         "weight": weight,
         "capture_rate": raw.get("cr"),
+        "catch_probability": _catch_probability(raw),
+        "catch_probability_text": f"{_catch_probability(raw) * 100:.1f}%",
         "rarity": _rarity(raw),
         "stat_rank": ranks.get(rank_key),
         "stat_total_count": rank_count,
