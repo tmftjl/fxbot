@@ -356,6 +356,75 @@ def _team_members(step: dict[str, Any]) -> list[dict[str, Any]]:
     return team
 
 
+def _regions() -> dict[str, dict[str, Any]]:
+    return _load()[0].get("regions") or {}
+
+
+@lru_cache(maxsize=1)
+def _chapter_aces() -> dict[int, int | None]:
+    """复现游戏内的章节王牌等级（aceOf）：显式 ace 优先，否则按地区公式推算。"""
+    chapters = _chapters()
+    regions = _regions()
+    result: dict[int, int | None] = {}
+    for index, chapter in enumerate(chapters):
+        if chapter.get("ace") is not None:
+            try:
+                result[index] = int(chapter["ace"])
+            except (TypeError, ValueError):
+                result[index] = None
+            continue
+        region_key = str(chapter.get("reg") or "kanto")
+        meta = regions.get(region_key) or {}
+        ace = meta.get("ace")
+        if not ace:
+            result[index] = None
+            continue
+        prior = sum(
+            1
+            for previous in range(index)
+            if str(chapters[previous].get("reg") or "kanto") == region_key and chapters[previous].get("ace") is None
+        )
+        try:
+            result[index] = int(ace[0]) + int(ace[1]) * prior + int(chapter.get("aceUp") or 0)
+        except (TypeError, ValueError, IndexError):
+            result[index] = None
+    return result
+
+
+def _scaled_team(chapter: dict[str, Any], step: dict[str, Any]) -> list[dict[str, Any]]:
+    """按游戏规则把队伍等级缩放到该章节的王牌等级。"""
+    raw: list[tuple[int, int]] = []
+    for member in step.get("team") or []:
+        if not isinstance(member, (list, tuple)) or len(member) < 2:
+            continue
+        try:
+            raw.append((int(member[0]), int(member[1])))
+        except (TypeError, ValueError):
+            continue
+    if not raw:
+        return []
+
+    max_level = max(level for _species_id, level in raw)
+    ace = step.get("ace")
+    if ace is None:
+        chapter_ace = _chapter_aces().get(int(chapter.get("index") or 0))
+        if chapter_ace is not None:
+            ace = chapter_ace + int(step.get("aceOffset") or 0)
+
+    if ace is not None:
+        levels = [min(100, int(level * int(ace) / max_level + 0.5)) for _species_id, level in raw]
+    else:
+        region_key = str(chapter.get("reg") or "kanto")
+        offset = int((_regions().get(region_key) or {}).get("offset") or 0)
+        fixed = bool(step.get("fixed"))
+        levels = [min(100, level if fixed else level + offset) for _species_id, level in raw]
+
+    return [
+        {"id": species_id, "name": species_name(species_id), "level": level}
+        for (species_id, _level), level in zip(raw, levels, strict=True)
+    ]
+
+
 def gyms_for_region(region_key: str) -> list[dict[str, Any]]:
     """返回地区内按章节顺序排列的八个道馆。"""
     translations = _translations()
@@ -378,7 +447,7 @@ def gyms_for_region(region_key: str) -> list[dict[str, Any]]:
                     "sprite": str(step.get("sprite") or ""),
                     "type": str(step.get("type") or ""),
                     "type_name": type_name(str(step.get("type") or "")),
-                    "team": _team_members(step),
+                    "team": _scaled_team(chapter, step),
                     "ace": step.get("ace"),
                     "reward": step.get("reward"),
                 }
@@ -411,7 +480,7 @@ def challenges_for_region(region_key: str) -> list[dict[str, Any]]:
                 "sprite": str(boss.get("sprite") or ""),
                 "type": str(boss.get("type") or ""),
                 "type_name": type_name(str(boss.get("type") or "")),
-                "team": _team_members(boss),
+                "team": _scaled_team(chapter, boss),
                 "badge": _badge_label(boss.get("badge")),
                 "league": bool(chapter.get("league")),
                 "champion": bool(boss.get("champion")),

@@ -256,6 +256,14 @@ class InfoTests(unittest.TestCase):
         self.assertEqual(first["team"][0]["name"], "小拳石")
         self.assertEqual(first["sprite"], "brock")
 
+    def test_gym_level_scaling(self) -> None:
+        johto = data.gyms_for_region("johto")
+        self.assertEqual([member["level"] for member in johto[0]["team"]], [12, 16])
+        kanto = data.gyms_for_region("kanto")
+        self.assertEqual([member["level"] for member in kanto[1]["team"]], [21, 22, 24])
+        elite = next(item for item in data.challenges_for_region("johto") if item["title"].startswith("四天王：一树"))
+        self.assertEqual([member["level"] for member in elite["team"]][:2], [76, 78])
+
     def test_kanto_challenges(self) -> None:
         challenges = data.challenges_for_region("kanto")
         titles = [item["title"] for item in challenges]
