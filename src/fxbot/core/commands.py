@@ -91,6 +91,7 @@ def on_event(
     return Matcher(
         event_match(event_type),
         MatcherOptions(
+            count_command=False,
             name=name,
             display_name=display_name,
             level=level,
@@ -117,6 +118,7 @@ def on_message(
     return Matcher(
         message_match,
         MatcherOptions(
+            count_command=bool(rule.checkers) if isinstance(rule, Rule) else rule is not None,
             name=name,
             display_name=display_name,
             level=level,

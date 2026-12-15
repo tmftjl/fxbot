@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import json
 import time
 import base64
 import shutil
@@ -58,6 +59,8 @@ class Outbound:
     user_name: str = "Bot"
     msg_idx: str = ""
     media_dimensions: list[dict[str, int]] = field(default_factory=list)
+    segment_specs: list[dict[str, Any]] = field(default_factory=list)
+    """按原消息顺序保存的段模板；媒体段用 _source_index 指向落盘后的媒体引用。"""
 
 
 def _media_ext(data: bytes) -> str:
@@ -220,6 +223,11 @@ def _format_segments(segments: list[Any]) -> tuple[str, list[dict[str, str]], di
     for segment in segments:
         if segment.type == "text":
             parts.append(segment.text_value())
+        elif segment.type in {"markdown", "qq:markdown"}:
+            parts.append(str(segment.data.get("content") or ""))
+        elif segment.type == "card":
+            card = segment.data.get("content") or {}
+            parts.append(str(card.get("title") or card.get("description") or "[图文卡片]"))
         elif segment.type == "mention":
             user_id = str(segment.data.get("user_id") or "")
             if not user_id:
@@ -234,6 +242,243 @@ def _format_segments(segments: list[Any]) -> tuple[str, list[dict[str, str]], di
         elif segment.type in {"forward", "node"} or segment.type.endswith(":forward"):
             forward = True
     return "".join(parts).strip(), mentions, reply, forward
+
+
+MEDIA_SEGMENT_TYPES = frozenset({"image", "video", "voice", "file"})
+
+
+def _segment_from_media(entry: dict[str, Any]) -> dict[str, Any]:
+    """把媒体引用转成统一 MsgSeg；图片带缩略图和尺寸，其余带文件名/大小。"""
+    kind = str(entry.get("type") or "image")
+    segment: dict[str, Any] = {"type": kind, "src": str(entry.get("src") or "")}
+    if kind == "image":
+        for key in ("thumb", "width", "height"):
+            if entry.get(key) is not None:
+                segment[key] = entry[key]
+    else:
+        for key in ("name", "size"):
+            if entry.get(key) is not None:
+                segment[key] = entry[key]
+    return segment
+
+
+def _face_text(data: dict[str, Any]) -> str:
+    """表情段只保留平台给定的展示文本；缺失时退回表情 ID。"""
+    text = data.get("text") or data.get("face_text")
+    if isinstance(text, str) and text.strip():
+        return text.strip()
+    face_id = data.get("id")
+    return f"[表情:{face_id}]" if face_id not in (None, "") else "[表情]"
+
+
+def _inbound_segments(segments: list[Any]) -> tuple[list[dict[str, Any]], list[Any], int]:
+    """按原顺序把入站消息转成 segments 与媒体索引；媒体来源在此落盘或引用。"""
+    result: list[dict[str, Any]] = []
+    media: list[Any] = []
+    images = 0
+    for segment in segments:
+        kind = segment.type
+        if kind == "text":
+            result.append({"type": "text", "text": segment.text_value()})
+        elif kind in {"markdown", "qq:markdown"}:
+            result.append({"type": "markdown", "content": str(segment.data.get("content") or "")})
+        elif kind == "card":
+            result.append({"type": "card", "content": dict(segment.data["content"])})
+        elif kind == "mention":
+            user_id = str(segment.data.get("user_id") or "")
+            if user_id:
+                result.append(
+                    {"type": "mention", "user_id": user_id,
+                     "name": str(segment.data.get("name") or user_id)}
+                )
+        elif kind == "mention_all":
+            result.append(
+                {"type": "mention", "user_id": "all",
+                 "name": str(segment.data.get("name") or "全体成员")}
+            )
+        elif kind == "reply":
+            message_id = segment.data.get("message_id")
+            if message_id:
+                result.append({"type": "reply", "message_id": str(message_id)})
+        elif kind in {"forward", "node"} or kind.endswith(":forward"):
+            item: dict[str, Any] = {"type": "forward"}
+            forward_id = segment.data.get("id")
+            if isinstance(forward_id, str) and forward_id:
+                item["id"] = forward_id
+            count = segment.data.get("count")
+            if type(count) is int and count > 0:
+                item["count"] = count
+            result.append(item)
+        elif kind == "image":
+            images += 1
+            entry = _media_value(
+                segment.data.get("url") or segment.data.get("file"), "image", dimensions(segment.data)
+            )
+            if entry is not None:
+                media.append(entry)
+                result.append(_segment_from_media(entry))
+            else:
+                result.append({"type": "image", "src": ""})
+        elif kind in {"video", "voice", "audio", "record"}:
+            media_kind = "video" if kind == "video" else "voice"
+            source = segment.data.get("url") or segment.data.get("file")
+            entry = _media_value(source, media_kind) or {"type": media_kind, "src": ""}
+            media.append(entry)
+            result.append(_segment_from_media(entry))
+        elif kind == "file" or kind.rsplit(":", 1)[-1] in {"file", "onlinefile"}:
+            media_kind, entry = _file_media(segment)
+            if media_kind == "image":
+                images += 1
+            media.append(entry)
+            result.append(_segment_from_media(entry))
+        elif kind.rsplit(":", 1)[-1] == "face":
+            result.append({"type": "face", "text": _face_text(segment.data)})
+    return result, media, images
+
+
+def _apply_reply_segment(segments: list[dict[str, Any]], reply: dict[str, Any] | None) -> None:
+    """把补全后的引用摘要写入首个 reply 段；没有引用段时补在最前。"""
+    if not isinstance(reply, dict):
+        return
+    values = {
+        key: str(reply[key])
+        for key in ("message_id", "text", "user_name")
+        if reply.get(key) not in (None, "")
+    }
+    if not values:
+        return
+    for segment in segments:
+        if segment.get("type") == "reply":
+            segment.update(values)
+            return
+    segments.insert(0, {"type": "reply", **values})
+
+
+def _outbound_segment_specs(
+    segments: list[Any],
+    sources: list[tuple[str, Any]],
+    sizes: list[dict[str, int]],
+) -> tuple[list[dict[str, Any]], int]:
+    """把出站消息段转成模板；媒体段只记录来源索引，写库线程再落盘。"""
+    specs: list[dict[str, Any]] = []
+    images = 0
+    for segment in segments:
+        kind = segment.type
+        if kind == "text":
+            specs.append({"type": "text", "text": segment.text_value()})
+        elif kind in {"markdown", "qq:markdown"}:
+            specs.append({"type": "markdown", "content": str(segment.data.get("content") or "")})
+        elif kind == "card":
+            specs.append({"type": "card", "content": dict(segment.data["content"])})
+        elif kind == "mention":
+            user_id = str(segment.data.get("user_id") or "")
+            if user_id:
+                specs.append(
+                    {"type": "mention", "user_id": user_id,
+                     "name": str(segment.data.get("name") or user_id)}
+                )
+        elif kind == "mention_all":
+            specs.append({"type": "mention", "user_id": "all", "name": "全体成员"})
+        elif kind == "reply":
+            message_id = segment.data.get("message_id")
+            if message_id:
+                specs.append({"type": "reply", "message_id": str(message_id)})
+        elif kind in {"forward", "node"} or kind.endswith(":forward"):
+            item: dict[str, Any] = {"type": "forward"}
+            forward_id = segment.data.get("id")
+            if isinstance(forward_id, str) and forward_id:
+                item["id"] = forward_id
+            specs.append(item)
+        elif kind in {"image", "video", "voice", "audio", "record", "file"}:
+            if kind == "image":
+                images += 1
+            media_kind = (
+                "video" if kind == "video"
+                else "voice" if kind in {"voice", "audio", "record"}
+                else "file" if kind == "file"
+                else "image"
+            )
+            data = segment.data
+            spec: dict[str, Any] = {"type": media_kind}
+            if media_kind != "image":
+                name = data.get("name")
+                if isinstance(name, str) and name.strip():
+                    spec["name"] = name.strip()
+                size = data.get("size", data.get("file_size"))
+                if isinstance(size, str) and size.isdecimal():
+                    size = int(size)
+                if type(size) is int and size >= 0:
+                    spec["size"] = size
+            source = data.get("file") or data.get("url")
+            if isinstance(source, (bytes, str, Path)) and source:
+                spec["_source_index"] = len(sources)
+                sources.append((media_kind, source))
+                sizes.append(dimensions(data))
+            else:
+                spec["src"] = ""
+            specs.append(spec)
+        elif kind.rsplit(":", 1)[-1] == "face":
+            specs.append({"type": "face", "text": _face_text(segment.data)})
+    return specs, images
+
+
+def _compose_outbound_segments(
+    specs: list[dict[str, Any]], resolved: dict[int, dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """用落盘后的媒体引用替换模板占位，得到最终有序 segments。"""
+    result: list[dict[str, Any]] = []
+    for spec in specs:
+        index = spec.get("_source_index")
+        if type(index) is not int:
+            result.append(dict(spec))
+            continue
+        entry = resolved.get(index)
+        segment = _segment_from_media(entry) if entry is not None else {
+            "type": str(spec.get("type") or "image"), "src": ""
+        }
+        for key in ("name", "size"):
+            if key in spec and key not in segment:
+                segment[key] = spec[key]
+        result.append(segment)
+    return result
+
+
+def _linear_segments(
+    text: str,
+    mentions: list[dict[str, str]] | None,
+    reply: dict[str, str] | None,
+    media: list[Any] | None,
+    forward: bool,
+    forward_id: str = "",
+) -> list[dict[str, Any]]:
+    """旧式单层出站写入没有原始顺序时，按引用/提及/文本/媒体/转发排列。"""
+    result: list[dict[str, Any]] = []
+    if isinstance(reply, dict):
+        values = {
+            key: str(reply[key])
+            for key in ("message_id", "text", "user_name")
+            if reply.get(key) not in (None, "")
+        }
+        if values:
+            result.append({"type": "reply", **values})
+    for mention in mentions or ():
+        user_id = str(mention.get("user_id") or "")
+        if user_id:
+            result.append(
+                {"type": "mention", "user_id": user_id,
+                 "name": str(mention.get("name") or user_id)}
+            )
+    if text:
+        result.append({"type": "text", "text": text})
+    for value in media or ():
+        entry = value if isinstance(value, dict) else {"type": "image", "src": str(value)}
+        result.append(_segment_from_media(entry))
+    if forward:
+        item: dict[str, Any] = {"type": "forward"}
+        if forward_id:
+            item["id"] = forward_id
+        result.append(item)
+    return result
 
 
 _CHAT_RECORD_MARKERS = ("[群聊的聊天记录]", "[QQ用户的聊天记录]")
@@ -447,10 +692,29 @@ class HistoryStore:
         limit: int,
         before: int | None = None,
         after: int | None = None,
+        *,
+        ascending: bool = False,
     ) -> tuple[list[dict[str, Any]], int, bool]:
-        items, cursor, cached = self._db.page(key, limit, before, after)
+        items, cursor, cached = self._db.page(key, limit, before, after, ascending=ascending)
         self._enrich_replies(key, items)
         return items, cursor, cached
+
+    def summaries(self, platform: str, bot_id: str) -> dict[tuple[str, str], dict[str, Any]]:
+        """按会话汇总保留期内的消息数、最近时间和最后一条预览。"""
+        result: dict[tuple[str, str], dict[str, Any]] = {}
+        for row in self._db.summaries(platform, bot_id):
+            payload = row.get("payload")
+            try:
+                item = json.loads(payload) if isinstance(payload, str) and payload else {}
+            except ValueError:
+                item = {}
+            result[(str(row["kind"]), str(row["target_id"]))] = {
+                "last_time": int(row.get("last_seen") or 0),
+                "last_preview": self._message_preview(item) if isinstance(item, dict) else "",
+                "message_count": int(row.get("message_count") or 0),
+                "name": str(row.get("activity_name") or ""),
+            }
+        return result
 
     def changes(self, key: tuple[str, str, str, str], cursor: int, limit: int = 101) -> list[dict[str, Any]]:
         items = self._db.changes(key, cursor, limit)
@@ -596,18 +860,7 @@ class HistoryStore:
         text, mentions, reply, forward = _format_segments(message.segments)
         sources: list[tuple[str, Any]] = []
         sizes: list[dict[str, int]] = []
-        images = 0
-        for segment in message.segments:
-            if segment.type == "image":
-                images += 1
-            if segment.type not in {"image", "video", "voice", "audio", "record"}:
-                continue
-            source = segment.data.get("file") or segment.data.get("url")
-            if not (isinstance(source, (bytes, str, Path)) and source):
-                continue
-            kind = "video" if segment.type == "video" else "voice" if segment.type != "image" else "image"
-            sources.append((kind, source))
-            sizes.append(dimensions(segment.data))
+        specs, images = _outbound_segment_specs(message.segments, sources, sizes)
         item = Outbound(
             platform=bot.platform,
             bot_id=bot.bot_id,
@@ -623,6 +876,7 @@ class HistoryStore:
             user_name=user_name,
             msg_idx=_result_reply_index(result),
             media_dimensions=sizes,
+            segment_specs=specs,
         )
         queue = self._queue
         if queue is None:
@@ -670,13 +924,22 @@ class HistoryStore:
 
     def _record_send_sync(self, item: Outbound) -> None:
         media: list[Any] = []
+        resolved: dict[int, dict[str, Any]] = {}
         for index, (kind, source) in enumerate(item.sources):
             size = item.media_dimensions[index] if index < len(item.media_dimensions) else None
             value = _media_value(source, kind, size)
             if value is not None:
+                resolved[index] = value
                 media.append(value)
             elif kind != "image":
-                media.append({"type": kind, "src": ""})
+                fallback = {"type": kind, "src": ""}
+                resolved[index] = fallback
+                media.append(fallback)
+        segments = _compose_outbound_segments(item.segment_specs, resolved)
+        if not segments and (item.text or media or item.forward):
+            segments = _linear_segments(
+                item.text, item.mentions, item.reply, media, item.forward
+            )
         self._append(
             item.platform,
             item.bot_id,
@@ -693,6 +956,7 @@ class HistoryStore:
             reply=item.reply,
             forward=item.forward,
             msg_idx=item.msg_idx,
+            segments=segments,
         )
 
     @staticmethod
@@ -832,8 +1096,10 @@ class HistoryStore:
             if event.target.kind == "group" and event.to_me and event.original_message is not None:
                 segments = event.original_message.segments
             text, mentions, reply, forward = _format_segments(segments)
+            ordered, media, images = _inbound_segments(segments)
         else:
             text, mentions, reply, forward = "", [], None, False
+            ordered, media, images = [], [], 0
         if reply is None and event.reply is not None:
             reply = {"message_id": event.reply.message_id, "user_name": event.reply.user_name}
         quoted = event.metadata.get("qq_reply")
@@ -870,33 +1136,12 @@ class HistoryStore:
                     preview = self._message_preview(resolved)
                     if preview:
                         reply["text"] = preview
-        images = 0
-        media: list[Any] = []
-        for segment in event.message.segments:
-            if segment.type == "image":
-                images += 1
-                source = segment.data.get("url") or segment.data.get("file")
-                value = _media_value(source, "image", dimensions(segment.data))
-                if value is not None:
-                    media.append(value)
-                continue
-            if segment.type in {"video", "voice", "audio", "record"}:
-                media_kind = "video" if segment.type == "video" else "voice"
-                source = segment.data.get("url") or segment.data.get("file")
-                value = _media_value(source, media_kind)
-                media.append(value if value is not None else {"type": media_kind, "src": ""})
-                continue
-            # 群文件/文件消息：QQ 官方是 file，OneBot 是 onebot11:file 或 onlinefile。
-            if segment.type == "file" or segment.type.rsplit(":", 1)[-1] in {"file", "onlinefile"}:
-                media_kind, entry = _file_media(segment)
-                if media_kind == "image":
-                    images += 1
-                media.append(entry)
+        _apply_reply_segment(ordered, reply)
         chat_record = str(event.metadata.get("qq_message_type") or "") == "102"
         forward_id = next(
             (
                 str(segment.data["id"])
-                for segment in event.message.segments
+                for segment in segments
                 if segment.type == "forward" and segment.data.get("id")
             ),
             "",
@@ -922,6 +1167,7 @@ class HistoryStore:
                 forward_id=forward_id,
                 chat_record=chat_record,
                 msg_idx=_message_index(event),
+                segments=ordered,
             )
 
     def _append(
@@ -945,10 +1191,13 @@ class HistoryStore:
         forward_id: str = "",
         chat_record: bool = False,
         msg_idx: str = "",
+        segments: list[dict[str, Any]] | None = None,
     ) -> None:
         with self._write_lock:
             key = (platform, bot_id, kind, target_id)
             reply = self._reply_from_cache(key, reply)
+            if segments is not None:
+                _apply_reply_segment(segments, reply)
             with self._lock:
                 bucket = self._messages.get(key)
                 if bucket is None:
@@ -975,6 +1224,7 @@ class HistoryStore:
                     "forward_id": forward_id,
                     "chat_record": chat_record,
                     "msg_idx": msg_idx,
+                    "segments": list(segments or []),
                 }
             records = getattr(self._batch, "records", None)
             if records is not None:
@@ -1110,9 +1360,14 @@ class HistoryStore:
         mentions: list[dict[str, str]] | None = None,
         reply: dict[str, str] | None = None,
         forward: bool = False,
+        forward_id: str = "",
         msg_idx: str = "",
+        segments: list[dict[str, Any]] | None = None,
     ) -> None:
         """保存控制台出站消息，提交后推送订阅者。"""
+        stored_media = list(media or [])
+        if segments is None:
+            segments = _linear_segments(text, mentions, reply, stored_media, forward, forward_id)
         self._append(
             platform,
             bot_id,
@@ -1124,9 +1379,11 @@ class HistoryStore:
             text=text,
             images=images,
             direction="out",
-            media=list(media or []),
+            media=stored_media,
             mentions=mentions,
             reply=reply,
             forward=forward,
+            forward_id=forward_id,
             msg_idx=msg_idx,
+            segments=segments,
         )

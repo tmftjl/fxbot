@@ -5,17 +5,21 @@ from __future__ import annotations
 import asyncio
 from copy import deepcopy
 from time import perf_counter
+from uuid import uuid4
 from typing import Any
 from contextlib import AsyncExitStack
 from dataclasses import replace
 from collections.abc import AsyncGenerator
 
-from .usage import track_model_task_usage
+from loguru import logger
+
 from .manager import provider_manager
 from ...config import get_manager as get_config_manager
 from .entities import LLMRequest, TokenUsage, LLMResponse, JSONResponse, LLMResponseError
 from ..bindings import PROVIDER, get_binding
 from ..model_trace import record_model_call
+from ..trace_context import current_turn
+from ...runtime.stats_collect import record_model_usage
 
 
 def _call_argument(args: tuple[Any, ...], kwargs: dict[str, Any], name: str, index: int) -> Any:
@@ -34,6 +38,15 @@ def candidate_providers(task: str, session_id: str = "") -> list[str]:
         if primary in available:
             return [primary]
     return [""]
+
+
+def _stats_call_id(trace_key: str, *, merged: bool) -> str:
+    """每次上游尝试一个唯一 call_id；合并快照时附加随机后缀避免去重丢失。"""
+    if trace_key and not merged:
+        return trace_key
+    if trace_key:
+        return f"{trace_key}#{uuid4().hex}"
+    return uuid4().hex
 
 
 def routed_task(task: str, fallback: str = "") -> str:
@@ -75,6 +88,47 @@ class TaskProvider:
         if provider is None:
             raise AttributeError(item)
         return getattr(provider, item)
+
+    def _usage_tenant(self, context: Any) -> str:
+        """优先使用聊天会话身份，其次读取当前轮次绑定。"""
+        session_id = str(getattr(context, "session_id", "") or "") if context is not None else ""
+        if session_id:
+            return session_id
+        turn = current_turn()
+        return turn.session_id if turn is not None else ""
+
+    def _usage_model(self, model_name: str | None = None) -> str:
+        """实际模型名；读取失败时退回空串。"""
+        try:
+            return str(model_name or self._provider.get_model() or "")
+        except Exception:
+            return str(model_name or "")
+
+    def _record_upstream_usage(
+        self,
+        *,
+        response: LLMResponse | None,
+        duration_ms: float,
+        error: str,
+        call_id: str = "",
+        tenant: str = "",
+        model_name: str | None = None,
+    ) -> None:
+        """记录一次真实上游尝试；统计故障只记 debug，不影响模型调用。"""
+        try:
+            record_model_usage(
+                call_id=call_id or uuid4().hex,
+                task_name=self.task or "chat",
+                provider=str(getattr(self._provider, "provider_id", "") or self._name),
+                model=self._usage_model(model_name),
+                response=response,
+                tenant=tenant,
+                latency_ms=int(max(0.0, duration_ms)),
+                success=not error,
+                error=error,
+            )
+        except Exception:
+            logger.opt(exception=True).debug("[ModelUsage] 记录模型调用明细失败，已忽略")
 
     async def _prepare_request(self, context: Any, request: LLMRequest, hooks_enabled: bool) -> None:
         from ..hooks import dispatch
@@ -162,10 +216,9 @@ class TaskProvider:
         response: LLMResponse | None = None
         error = ""
         try:
-            async with track_model_task_usage(self.task, self._provider):
-                response = await asyncio.wait_for(
-                    self._provider.chat(*args, **kwargs), request.timeout if request is not None else None
-                )
+            response = await asyncio.wait_for(
+                self._provider.chat(*args, **kwargs), request.timeout if request is not None else None
+            )
             response.provider_data = {**(response.provider_data or {}), "_provider_id": self.name}
             actual = (
                 kwargs
@@ -192,11 +245,12 @@ class TaskProvider:
         finally:
             if response is not None:
                 self.usage.merge(response.usage)
+            duration_ms = (perf_counter() - started) * 1000
             key = self._record(
                 messages=_call_argument(args, kwargs, "messages", 0),
                 tools=_call_argument(args, kwargs, "tools", 3),
                 response=response,
-                duration_ms=(perf_counter() - started) * 1000,
+                duration_ms=duration_ms,
                 error=error,
                 workflow_purpose=workflow_purpose,
                 workflow_attempt=workflow_attempt,
@@ -206,6 +260,14 @@ class TaskProvider:
             )
             if key and response is not None:
                 response._trace_key = key
+            self._record_upstream_usage(
+                response=response,
+                duration_ms=duration_ms,
+                error=error,
+                call_id=_stats_call_id(key, merged=bool(merge_into)),
+                tenant=self._usage_tenant(context),
+                model_name=request.model if request is not None else None,
+            )
 
     async def chat_continuation(self, *args: Any, **kwargs: Any) -> LLMResponse | None:
         """续写也经过模型 hook；切换模型或 Provider 时不重放不兼容的原生状态。"""
@@ -282,8 +344,7 @@ class TaskProvider:
         response: LLMResponse | None = None
         error = ""
         try:
-            async with track_model_task_usage(self.task, self._provider):
-                response = await asyncio.wait_for(self._provider.chat_continuation(**call), request.timeout)
+            response = await asyncio.wait_for(self._provider.chat_continuation(**call), request.timeout)
             if response is not None:
                 response.provider_data = {**(response.provider_data or {}), "_provider_id": self.name}
                 response.request = self._request_snapshot(request, call)
@@ -300,23 +361,33 @@ class TaskProvider:
         finally:
             if response is not None:
                 self.usage.merge(response.usage)
+            duration_ms = (perf_counter() - started) * 1000
+            previous_key = str(getattr(previous, "_trace_key", "") or "")
+            key = ""
             if response is not None or error:
                 replay = (getattr(previous, "provider_data", None) or {}).get("output_items") or []
-                merge_into = str(getattr(previous, "_trace_key", "") or "")
                 key = self._record(
                     messages=[*call["messages"], *replay],
                     tools=None,
                     response=response,
-                    duration_ms=(perf_counter() - started) * 1000,
+                    duration_ms=duration_ms,
                     error=error,
-                    workflow_purpose="replyer.reasoning_continuation" if merge_into else "",
+                    workflow_purpose="replyer.reasoning_continuation" if previous_key else "",
                     workflow_attempt=0,
-                    merge_into=merge_into,
-                    previous_purpose="replyer.reasoning_initial" if merge_into else "",
+                    merge_into=previous_key,
+                    previous_purpose="replyer.reasoning_initial" if previous_key else "",
                     model_name=request.model,
                 )
                 if key and response is not None:
                     response._trace_key = key
+            self._record_upstream_usage(
+                response=response,
+                duration_ms=duration_ms,
+                error=error,
+                call_id=_stats_call_id(key or previous_key, merged=bool(previous_key)),
+                tenant=self._usage_tenant(context),
+                model_name=request.model,
+            )
 
     async def chat_json(self, *args: Any, **kwargs: Any) -> JSONResponse:
         """使用选定 Provider 生成结构化内容。"""
@@ -324,9 +395,8 @@ class TaskProvider:
         response: LLMResponse | None = None
         error = ""
         try:
-            async with track_model_task_usage(self.task, self._provider):
-                result = await self._provider.chat_json(*args, **kwargs)
-                response = result.response
+            result = await self._provider.chat_json(*args, **kwargs)
+            response = result.response
             return result
         except (Exception, asyncio.CancelledError) as exc:
             if isinstance(exc, LLMResponseError):
@@ -336,12 +406,20 @@ class TaskProvider:
         finally:
             if response is not None:
                 self.usage.merge(response.usage)
-            self._record(
+            duration_ms = (perf_counter() - started) * 1000
+            key = self._record(
                 messages=_call_argument(args, kwargs, "messages", 0),
                 tools=None,
                 response=response,
-                duration_ms=(perf_counter() - started) * 1000,
+                duration_ms=duration_ms,
                 error=error,
+            )
+            self._record_upstream_usage(
+                response=response,
+                duration_ms=duration_ms,
+                error=error,
+                call_id=_stats_call_id(key, merged=False),
+                tenant=self._usage_tenant(None),
             )
 
     async def chat_stream(self, *args: Any, **kwargs: Any) -> AsyncGenerator[LLMResponse, None]:
@@ -384,30 +462,29 @@ class TaskProvider:
         timeout = request.timeout if request is not None else None
         deadline = asyncio.get_running_loop().time() + timeout if timeout is not None else None
         try:
-            async with track_model_task_usage(self.task, self._provider):
-                stream = self._provider.chat_stream(*args, **kwargs)
-                try:
-                    while True:
+            stream = self._provider.chat_stream(*args, **kwargs)
+            try:
+                while True:
+                    if context is not None and request is not None:
+                        await context.ensure_current()
+                    remaining = (
+                        max(0, deadline - asyncio.get_running_loop().time()) if deadline is not None else None
+                    )
+                    try:
+                        response = await asyncio.wait_for(anext(stream), remaining)
+                    except StopAsyncIteration:
+                        break
+                    if response.is_stream_chunk:
+                        chunks.append(str(response.content or ""))
+                        reasoning.append(response.reasoning_content or "")
                         if context is not None and request is not None:
                             await context.ensure_current()
-                        remaining = (
-                            max(0, deadline - asyncio.get_running_loop().time()) if deadline is not None else None
-                        )
-                        try:
-                            response = await asyncio.wait_for(anext(stream), remaining)
-                        except StopAsyncIteration:
-                            break
-                        if response.is_stream_chunk:
-                            chunks.append(str(response.content or ""))
-                            reasoning.append(response.reasoning_content or "")
-                            if context is not None and request is not None:
-                                await context.ensure_current()
-                            yield response
-                        else:
-                            final = response
-                            break
-                finally:
-                    await stream.aclose()
+                        yield response
+                    else:
+                        final = response
+                        break
+            finally:
+                await stream.aclose()
             final = final or LLMResponse(content="".join(chunks), reasoning_content="".join(reasoning))
             actual = (
                 kwargs
@@ -438,16 +515,25 @@ class TaskProvider:
         finally:
             response = final or LLMResponse(content="".join(chunks))
             self.usage.merge(response.usage)
+            duration_ms = (perf_counter() - started) * 1000
             key = self._record(
                 messages=_call_argument(args, kwargs, "messages", 0),
                 tools=_call_argument(args, kwargs, "tools", 3),
                 response=response,
-                duration_ms=(perf_counter() - started) * 1000,
+                duration_ms=duration_ms,
                 error=error,
                 model_name=request.model if request is not None else None,
             )
             if key:
                 response._trace_key = key
+            self._record_upstream_usage(
+                response=response,
+                duration_ms=duration_ms,
+                error=error,
+                call_id=_stats_call_id(key, merged=False),
+                tenant=self._usage_tenant(context),
+                model_name=request.model if request is not None else None,
+            )
 
     def _record(
         self,

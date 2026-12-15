@@ -1,8 +1,9 @@
-"""AI Provider 配置路由。"""
+"""AI 模型配置路由：厂商（vendors）与模型（models）两级管理。"""
 
 from __future__ import annotations
 
 import re
+from copy import deepcopy
 from typing import Any
 
 from loguru import logger
@@ -11,6 +12,7 @@ from fastapi import Depends, APIRouter
 from ..auth import bearer_auth
 from ...config import SYSTEM_DEFAULTS, get_manager
 from ...chat.providers import list_providers
+from ...chat.providers.layout import migrate_chat_layout, resolve_provider_configs
 
 router = APIRouter(prefix="/ai_chat", tags=["fxbot-ai-providers"], dependencies=[Depends(bearer_auth)])
 
@@ -20,6 +22,13 @@ _DEFAULT_TIMEOUT = 60
 _DEFAULT_EMBEDDING_DIM = 1536
 _DEFAULT_EMBED_BATCH_LIMIT = 25
 _DEFAULT_TTS_VOICE = "alloy"
+_MASK_CHARS = frozenset("*•·")
+
+
+def _is_masked_secret(value: str) -> bool:
+    """全为掩码字符的值视为未提交，避免把脱敏占位写回配置。"""
+    stripped = str(value or "").strip()
+    return bool(stripped) and set(stripped) <= _MASK_CHARS
 
 
 def _ok(data: Any = None) -> dict[str, Any]:
@@ -70,9 +79,39 @@ def _type_options() -> list[dict[str, Any]]:
     return options
 
 
+def _vendor_type_options() -> list[dict[str, Any]]:
+    """返回厂商可选的接口协议类型（跨能力去重）。"""
+    seen: dict[str, dict[str, Any]] = {}
+    for item in _type_options():
+        api_type = str(item["type"])
+        if api_type in seen:
+            continue
+        seen[api_type] = {
+            "type": api_type,
+            "label": str(item["label"]),
+            "default_base_url": str(item["default_base_url"]),
+            "default_timeout": item["default_timeout"],
+        }
+    return [seen[key] for key in sorted(seen)]
+
+
+def _vendor_types() -> dict[str, dict[str, Any]]:
+    return {item["type"]: item for item in _vendor_type_options()}
+
+
+def _supports(vendor_type: str, capability: str) -> bool:
+    return any(
+        item["type"] == vendor_type and item["provider_type"] == capability
+        for item in _type_options()
+    )
+
+
 def _type_labels() -> dict[tuple[str, str], str]:
     """返回接口类型到展示名的映射。"""
-    return {(str(item["type"]), str(item["provider_type"])): str(item["label"]) for item in _type_options()}
+    return {
+        (str(item["type"]), str(item["provider_type"])): str(item["label"])
+        for item in _type_options()
+    }
 
 
 def _chat_config() -> dict[str, Any]:
@@ -80,12 +119,20 @@ def _chat_config() -> dict[str, Any]:
     return get_manager().get_system()["chat"]
 
 
+def _ensure_layout(chat: dict[str, Any]) -> None:
+    """确保配置使用 vendors + models 结构（就地迁移旧 providers）。"""
+    migrate_chat_layout(chat)
+    if not isinstance(chat.get("vendors"), dict):
+        chat["vendors"] = {}
+    if not isinstance(chat.get("models"), dict):
+        chat["models"] = {}
+    if not isinstance(chat.get("providers"), dict):
+        chat["providers"] = {}
+
+
 def _provider_configs(chat: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """提取合法的 Provider 配置映射。"""
-    raw = chat.get("providers")
-    if not isinstance(raw, dict):
-        return {}
-    return {str(name): config for name, config in raw.items() if isinstance(config, dict)}
+    """返回运行时有效的模型配置表（兼容旧 providers）。"""
+    return resolve_provider_configs(chat)
 
 
 def _save_chat(chat: dict[str, Any]) -> None:
@@ -96,20 +143,20 @@ def _save_chat(chat: dict[str, Any]) -> None:
 
 
 def _first_chat_provider(configs: dict[str, dict[str, Any]]) -> str:
-    """返回第一个对话 Provider 名称。"""
+    """返回第一个对话模型名称。"""
     for name in sorted(configs):
         if str(configs[name].get("provider_type") or "") == "chat":
             return name
     return ""
 
 
-def _parse_name(raw: Any) -> str:
-    """校验 Provider 名称。"""
+def _parse_name(raw: Any, label: str = "名称") -> str:
+    """校验厂商/模型名称。"""
     name = str(raw or "").strip()
     if not name:
-        raise ValueError("请输入 Provider 名称")
+        raise ValueError(f"请输入{label}")
     if _NAME_PATTERN.fullmatch(name) is None:
-        raise ValueError("名称支持中英文、数字、下划线、点和短横线（1-64 字符）")
+        raise ValueError(f"{label}支持中英文、数字、下划线、点和短横线（1-64 字符）")
     return name
 
 
@@ -124,19 +171,13 @@ def _parse_float(raw: Any, label: str, *, maximum: float) -> float:
     return value
 
 
-def _parse_provider(payload: dict[str, Any], *, existing: dict[str, Any] | None) -> dict[str, Any]:
-    """校验并构造 Provider 配置；更新时保留未识别的扩展字段。"""
-    capability = str(payload.get("provider_type") or "").strip()
-    if capability not in _CAPABILITIES:
-        raise ValueError("请选择 Provider 能力")
-
-    api_type = str(payload.get("type") or "").strip()
-    option = next(
-        (item for item in _type_options() if item["type"] == api_type and item["provider_type"] == capability),
-        None,
-    )
+def _parse_vendor(payload: dict[str, Any], *, existing: dict[str, Any] | None) -> dict[str, Any]:
+    """校验并构造厂商配置；更新时保留未识别的扩展字段。"""
+    vendor_types = _vendor_types()
+    api_type = str(payload.get("type") or (existing or {}).get("type") or "").strip()
+    option = vendor_types.get(api_type)
     if option is None:
-        raise ValueError("请选择可用的接口类型")
+        raise ValueError("请选择可用的厂商接口类型")
 
     base_url = str(payload.get("base_url") or option["default_base_url"] or "").strip().rstrip("/")
     if not base_url:
@@ -146,7 +187,47 @@ def _parse_provider(payload: dict[str, Any], *, existing: dict[str, Any] | None)
     if re.match(r"^https?://", base_url, re.IGNORECASE) is None:
         raise ValueError("Base URL 需以 http:// 或 https:// 开头")
 
-    model = str(payload.get("model") or "").strip()
+    raw_key = str(payload.get("api_key") or "").strip()
+    if raw_key and not _is_masked_secret(raw_key):
+        api_key = raw_key
+    else:
+        api_key = str((existing or {}).get("api_key") or "").strip()
+        if not api_key:
+            raise ValueError("请输入 API Key")
+
+    config: dict[str, Any] = {"type": api_type, "base_url": base_url, "api_key": api_key}
+    if existing is None:
+        return config
+    return {**existing, **config}
+
+
+def _parse_model(
+    payload: dict[str, Any],
+    *,
+    existing: dict[str, Any] | None,
+    vendors: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """校验并构造模型配置（引用厂商，不含密钥与地址）。"""
+    vendor_name = str(payload.get("vendor") or (existing or {}).get("vendor") or "").strip()
+    vendor = vendors.get(vendor_name)
+    if not isinstance(vendor, dict):
+        raise ValueError("请选择厂商")
+
+    capability = str(payload.get("provider_type") or (existing or {}).get("provider_type") or "").strip()
+    if capability not in _CAPABILITIES:
+        raise ValueError("请选择模型能力")
+    vendor_type = str(vendor.get("type") or "")
+    if not _supports(vendor_type, capability):
+        raise ValueError("当前厂商接口类型不支持该模型能力")
+
+    option = next(
+        (item for item in _type_options() if item["type"] == vendor_type and item["provider_type"] == capability),
+        None,
+    )
+    if option is None:
+        raise ValueError("请选择可用的接口类型")
+
+    model = str(payload.get("model") or (existing or {}).get("model") or "").strip()
     if not model:
         raise ValueError("请输入模型名称")
     if len(model) > 200:
@@ -154,12 +235,11 @@ def _parse_provider(payload: dict[str, Any], *, existing: dict[str, Any] | None)
 
     raw_timeout = payload.get("timeout")
     if raw_timeout in (None, ""):
-        raw_timeout = option["default_timeout"] or _DEFAULT_TIMEOUT
+        raw_timeout = (existing or {}).get("timeout") or option["default_timeout"] or _DEFAULT_TIMEOUT
     timeout = _parse_float(raw_timeout, "超时时间", maximum=600)
     config: dict[str, Any] = {
-        "type": api_type,
+        "vendor": vendor_name,
         "provider_type": capability,
-        "base_url": base_url,
         "model": model,
         "timeout": timeout,
     }
@@ -167,7 +247,7 @@ def _parse_provider(payload: dict[str, Any], *, existing: dict[str, Any] | None)
     if capability == "embedding":
         raw_dim = payload.get("embedding_dim")
         if raw_dim in (None, ""):
-            raw_dim = option["default_embedding_dim"] or _DEFAULT_EMBEDDING_DIM
+            raw_dim = (existing or {}).get("embedding_dim") or option["default_embedding_dim"] or _DEFAULT_EMBEDDING_DIM
         try:
             embedding_dim = int(raw_dim)
         except (TypeError, ValueError) as exc:
@@ -178,7 +258,11 @@ def _parse_provider(payload: dict[str, Any], *, existing: dict[str, Any] | None)
 
         raw_limit = payload.get("embed_batch_limit")
         if raw_limit in (None, ""):
-            raw_limit = option.get("default_embed_batch_limit") or _DEFAULT_EMBED_BATCH_LIMIT
+            raw_limit = (
+                (existing or {}).get("embed_batch_limit")
+                or option.get("default_embed_batch_limit")
+                or _DEFAULT_EMBED_BATCH_LIMIT
+            )
         try:
             embed_batch_limit = int(raw_limit)
         except (TypeError, ValueError) as exc:
@@ -190,20 +274,12 @@ def _parse_provider(payload: dict[str, Any], *, existing: dict[str, Any] | None)
         config.pop("embedding_dim", None)
 
     if capability == "tts":
-        voice = str(payload.get("voice") or option["default_voice"] or _DEFAULT_TTS_VOICE).strip()
+        voice = str(payload.get("voice") or (existing or {}).get("voice") or option["default_voice"] or _DEFAULT_TTS_VOICE).strip()
         if len(voice) > 64:
             raise ValueError("音色名称过长")
         config["voice"] = voice
     else:
         config.pop("voice", None)
-
-    api_key = str(payload.get("api_key") or "").strip()
-    if api_key:
-        config["api_key"] = api_key
-    else:
-        config["api_key"] = str((existing or {}).get("api_key") or "").strip()
-        if not config["api_key"]:
-            raise ValueError("请输入 API Key")
 
     if existing is None:
         return config
@@ -218,9 +294,11 @@ def _parse_provider(payload: dict[str, Any], *, existing: dict[str, Any] | None)
 
 @router.get("/providers")
 async def get_ai_providers() -> dict[str, Any]:
-    """列出 Provider 配置和可用接口类型。"""
+    """列出厂商、模型配置、可用接口类型与默认对话模型。"""
     chat = _chat_config()
-    configs = _provider_configs(chat)
+    view = deepcopy(chat)
+    _ensure_layout(view)
+    configs = _provider_configs(view)
     default_name = str(chat.get("provider") or "")
     labels = _type_labels()
     providers: list[dict[str, Any]] = []
@@ -231,6 +309,7 @@ async def get_ai_providers() -> dict[str, Any]:
         providers.append(
             {
                 "name": name,
+                "vendor": str(config.get("vendor") or ""),
                 "type": api_type,
                 "type_label": labels.get((api_type, capability), api_type),
                 "provider_type": capability,
@@ -240,110 +319,212 @@ async def get_ai_providers() -> dict[str, Any]:
                 "embedding_dim": config.get("embedding_dim"),
                 "embed_batch_limit": config.get("embed_batch_limit"),
                 "voice": config.get("voice"),
-                "api_key": str(config.get("api_key") or ""),
                 "has_api_key": bool(str(config.get("api_key") or "").strip()),
                 "is_default": name == default_name,
+            }
+        )
+    vendors_view = view.get("vendors") if isinstance(view.get("vendors"), dict) else {}
+    models_view = view.get("models") if isinstance(view.get("models"), dict) else {}
+    vendor_types = _vendor_types()
+    vendors: list[dict[str, Any]] = []
+    for name in sorted(vendors_view):
+        vendor = vendors_view[name]
+        if not isinstance(vendor, dict):
+            continue
+        api_type = str(vendor.get("type") or "")
+        vendors.append(
+            {
+                "name": name,
+                "type": api_type,
+                "type_label": str(vendor_types.get(api_type, {}).get("label") or api_type),
+                "base_url": str(vendor.get("base_url") or ""),
+                "has_api_key": bool(str(vendor.get("api_key") or "").strip()),
+                "model_count": sum(
+                    1 for model in models_view.values()
+                    if isinstance(model, dict) and str(model.get("vendor") or "") == name
+                ),
             }
         )
     return _ok(
         {
             "providers": providers,
+            "vendors": vendors,
             "types": _type_options(),
+            "vendor_types": _vendor_type_options(),
             "default_provider": default_name,
         }
     )
 
 
-@router.post("/provider")
-async def create_ai_provider(payload: dict[str, Any]) -> dict[str, Any]:
-    """新增 Provider。"""
+@router.post("/vendor")
+async def create_ai_vendor(payload: dict[str, Any]) -> dict[str, Any]:
+    """新增厂商。"""
     try:
-        name = _parse_name(payload.get("name"))
+        name = _parse_name(payload.get("name"), "厂商名称")
     except ValueError as exc:
         return _fail(str(exc))
-
     chat = _chat_config()
-    configs = _provider_configs(chat)
-    if name in configs:
-        return _fail("已存在同名 Provider")
+    _ensure_layout(chat)
+    vendors = chat["vendors"]
+    if name in vendors:
+        return _fail("已存在同名厂商")
     try:
-        config = _parse_provider(payload, existing=None)
+        vendors[name] = _parse_vendor(payload, existing=None)
     except ValueError as exc:
         return _fail(str(exc))
+    try:
+        _save_chat(chat)
+    except ValueError as exc:
+        return _fail(str(exc))
+    except Exception:
+        logger.opt(exception=True).error(f"[Console] 新增厂商失败: name={name}")
+        return _fail("保存失败，请稍后再试")
+    return _ok()
 
-    configs[name] = config
-    chat["providers"] = configs
-    if not str(chat.get("provider") or "").strip() and config["provider_type"] == "chat":
+
+@router.put("/vendor/{name}")
+async def update_ai_vendor(name: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """更新厂商，名称不可修改。"""
+    chat = _chat_config()
+    _ensure_layout(chat)
+    vendors = chat["vendors"]
+    existing = vendors.get(name)
+    if not isinstance(existing, dict):
+        return _fail("厂商不存在")
+    try:
+        config = _parse_vendor(payload, existing=existing)
+    except ValueError as exc:
+        return _fail(str(exc))
+    new_type = str(config.get("type") or "")
+    for model_name, model in chat["models"].items():
+        if isinstance(model, dict) and str(model.get("vendor") or "") == name:
+            capability = str(model.get("provider_type") or "")
+            if not _supports(new_type, capability):
+                return _fail(f"厂商类型不支持现有模型「{model_name}」的能力")
+    vendors[name] = config
+    try:
+        _save_chat(chat)
+    except ValueError as exc:
+        return _fail(str(exc))
+    except Exception:
+        logger.opt(exception=True).error(f"[Console] 更新厂商失败: name={name}")
+        return _fail("保存失败，请稍后再试")
+    return _ok()
+
+
+@router.delete("/vendor/{name}")
+async def delete_ai_vendor(name: str) -> dict[str, Any]:
+    """删除厂商及其下全部模型。"""
+    chat = _chat_config()
+    _ensure_layout(chat)
+    vendors = chat["vendors"]
+    if not isinstance(vendors.get(name), dict):
+        return _fail("厂商不存在")
+    removed = {
+        model_name
+        for model_name, model in chat["models"].items()
+        if isinstance(model, dict) and str(model.get("vendor") or "") == name
+    }
+    vendors.pop(name, None)
+    for model_name in removed:
+        chat["models"].pop(model_name, None)
+    if str(chat.get("provider") or "") in removed:
+        chat["provider"] = _first_chat_provider(_provider_configs(chat))
+    try:
+        _save_chat(chat)
+    except ValueError as exc:
+        return _fail(str(exc))
+    except Exception:
+        logger.opt(exception=True).error(f"[Console] 删除厂商失败: name={name}")
+        return _fail("删除失败，请稍后再试")
+    return _ok()
+
+
+@router.post("/model")
+async def create_ai_model(payload: dict[str, Any]) -> dict[str, Any]:
+    """新增模型配置。"""
+    try:
+        name = _parse_name(payload.get("name"), "模型名称")
+    except ValueError as exc:
+        return _fail(str(exc))
+    chat = _chat_config()
+    _ensure_layout(chat)
+    models = chat["models"]
+    if name in models or name in chat["providers"]:
+        return _fail("已存在同名模型配置")
+    try:
+        models[name] = _parse_model(payload, existing=None, vendors=chat["vendors"])
+    except ValueError as exc:
+        return _fail(str(exc))
+    if not str(chat.get("provider") or "").strip() and models[name].get("provider_type") == "chat":
         chat["provider"] = name
     try:
         _save_chat(chat)
     except ValueError as exc:
         return _fail(str(exc))
     except Exception:
-        logger.opt(exception=True).error(f"[Console] 新增 Provider 失败: name={name}")
+        logger.opt(exception=True).error(f"[Console] 新增模型失败: name={name}")
         return _fail("保存失败，请稍后再试")
     return _ok()
 
 
-@router.put("/provider/{name}")
-async def update_ai_provider(name: str, payload: dict[str, Any]) -> dict[str, Any]:
-    """更新 Provider，名称不可修改。"""
+@router.put("/model/{name}")
+async def update_ai_model(name: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """更新模型配置，名称不可修改。"""
     chat = _chat_config()
-    configs = _provider_configs(chat)
-    existing = configs.get(name)
-    if existing is None:
-        return _fail("Provider 不存在")
+    _ensure_layout(chat)
+    models = chat["models"]
+    existing = models.get(name)
+    if not isinstance(existing, dict):
+        return _fail("模型配置不存在")
     try:
-        config = _parse_provider(payload, existing=existing)
+        config = _parse_model(payload, existing=existing, vendors=chat["vendors"])
     except ValueError as exc:
         return _fail(str(exc))
-
-    configs[name] = config
-    chat["providers"] = configs
-    if str(chat.get("provider") or "") == name and config["provider_type"] != "chat":
-        chat["provider"] = _first_chat_provider(configs)
+    models[name] = config
+    if str(chat.get("provider") or "") == name and config.get("provider_type") != "chat":
+        chat["provider"] = _first_chat_provider(_provider_configs(chat))
     try:
         _save_chat(chat)
     except ValueError as exc:
         return _fail(str(exc))
     except Exception:
-        logger.opt(exception=True).error(f"[Console] 更新 Provider 失败: name={name}")
+        logger.opt(exception=True).error(f"[Console] 更新模型失败: name={name}")
         return _fail("保存失败，请稍后再试")
     return _ok()
 
 
-@router.delete("/provider/{name}")
-async def delete_ai_provider(name: str) -> dict[str, Any]:
-    """删除 Provider；若它正被设为默认则自动切换。"""
+@router.delete("/model/{name}")
+async def delete_ai_model(name: str) -> dict[str, Any]:
+    """删除模型配置；若它正被设为默认则自动切换。"""
     chat = _chat_config()
-    configs = _provider_configs(chat)
-    if name not in configs:
-        return _fail("Provider 不存在")
-
-    configs.pop(name, None)
-    chat["providers"] = configs
+    _ensure_layout(chat)
+    models = chat["models"]
+    if not isinstance(models.get(name), dict):
+        return _fail("模型配置不存在")
+    models.pop(name, None)
     if str(chat.get("provider") or "") == name:
-        chat["provider"] = _first_chat_provider(configs)
+        chat["provider"] = _first_chat_provider(_provider_configs(chat))
     try:
         _save_chat(chat)
     except ValueError as exc:
         return _fail(str(exc))
     except Exception:
-        logger.opt(exception=True).error(f"[Console] 删除 Provider 失败: name={name}")
+        logger.opt(exception=True).error(f"[Console] 删除模型失败: name={name}")
         return _fail("删除失败，请稍后再试")
     return _ok()
 
 
-@router.post("/provider/{name}/default")
-async def set_default_ai_provider(name: str) -> dict[str, Any]:
-    """把对话 Provider 设为默认。"""
+@router.post("/model/{name}/default")
+async def set_default_ai_model(name: str) -> dict[str, Any]:
+    """把对话模型设为默认。"""
     chat = _chat_config()
     configs = _provider_configs(chat)
     config = configs.get(name)
     if config is None:
-        return _fail("Provider 不存在")
+        return _fail("模型配置不存在")
     if str(config.get("provider_type") or "") != "chat":
-        return _fail("只有对话 Provider 可以设为默认")
+        return _fail("只有对话模型可以设为默认")
 
     chat["provider"] = name
     try:
@@ -351,7 +532,7 @@ async def set_default_ai_provider(name: str) -> dict[str, Any]:
     except ValueError as exc:
         return _fail(str(exc))
     except Exception:
-        logger.opt(exception=True).error(f"[Console] 设置默认 Provider 失败: name={name}")
+        logger.opt(exception=True).error(f"[Console] 设置默认模型失败: name={name}")
         return _fail("保存失败，请稍后再试")
     return _ok()
 
@@ -416,7 +597,7 @@ def _web_services(chat: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _routing_map(chat: dict[str, Any]) -> dict[str, str]:
-    """读取任务到 Provider 名称的映射。"""
+    """读取任务到模型名称的映射。"""
     raw = chat.get("model_routing")
     if not isinstance(raw, dict):
         return {}
@@ -425,7 +606,7 @@ def _routing_map(chat: dict[str, Any]) -> dict[str, str]:
 
 @router.get("/routing")
 async def get_model_routing() -> dict[str, Any]:
-    """返回任务模型分配与可选对话 Provider。"""
+    """返回任务模型分配与可选对话模型。"""
     chat = _chat_config()
     configs = _provider_configs(chat)
     routing = _routing_map(chat)
@@ -433,6 +614,7 @@ async def get_model_routing() -> dict[str, Any]:
     providers = [
         {
             "name": name,
+            "vendor": str(config.get("vendor") or ""),
             "model": str(config.get("model") or ""),
             "type_label": labels.get(
                 (str(config.get("type") or ""), str(config.get("provider_type") or "")),
@@ -476,7 +658,7 @@ async def get_model_routing() -> dict[str, Any]:
 
 @router.put("/routing/{task}")
 async def update_model_routing(task: str, payload: dict[str, Any]) -> dict[str, Any]:
-    """把单个任务绑定到对话 Provider；留空表示跟随默认。"""
+    """把单个任务绑定到对话模型；留空表示跟随默认。"""
     known = {item[0] for item in _ROUTING_TASKS}
     if task not in known:
         return _fail("未知的模型任务")
@@ -488,10 +670,10 @@ async def update_model_routing(task: str, payload: dict[str, Any]) -> dict[str, 
     elif provider:
         config = _provider_configs(chat).get(provider)
         if config is None:
-            return _fail("Provider 不存在")
+            return _fail("模型配置不存在")
         capability = _task_capability(task)
         if str(config.get("provider_type") or "") != capability:
-            return _fail(_CAPABILITY_MESSAGES.get(capability, "只有对话 Provider 可以分配给任务"))
+            return _fail(_CAPABILITY_MESSAGES.get(capability, "只有对话模型可以分配给任务"))
     routing = chat.get("model_routing")
     if not isinstance(routing, dict):
         routing = {}

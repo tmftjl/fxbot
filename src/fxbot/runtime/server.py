@@ -29,6 +29,7 @@ from ..console.routes import (
     system,
     adapters,
     amemorix,
+    database,
     personas,
     local_chat,
     membership,
@@ -189,6 +190,7 @@ def create_app(settings: Settings, services: Runtime | None = None) -> FastAPI:
             cache.router,
             stats.router,
             system.router,
+            database.router,
             meta.router,
         ),
     )

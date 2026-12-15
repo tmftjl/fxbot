@@ -33,6 +33,7 @@ class MatcherOptions:
     block: bool = True
     rule: Rule = Rule()
     permission: Permission = Permission()
+    count_command: bool = True
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or ":" in self.name:
@@ -43,6 +44,8 @@ class MatcherOptions:
             raise ValueError("未知权限等级")
         if type(self.priority) is not int or type(self.block) is not bool:
             raise TypeError("优先级必须为整数，阻断设置必须为布尔值")
+        if type(self.count_command) is not bool:
+            raise TypeError("命令统计标记必须为布尔值")
 
 
 @dataclass(slots=True)
@@ -191,6 +194,7 @@ def bind_matchers(
             block=item.block,
             scope=scope,
             app_services=app_services,
+            count_command=item.matcher.options.count_command,
         )
     application.command_metadata.setdefault(namespace, {}).update(
         {item.name: item.display_name for item in definitions}

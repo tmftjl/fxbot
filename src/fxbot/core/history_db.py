@@ -123,6 +123,25 @@ class HistoryDatabase:
             ).fetchall()
         return [dict(row) for row in rows]
 
+    def summaries(self, platform: str, bot_id: str) -> list[dict[str, Any]]:
+        """按会话汇总当前 Bot 的保留期消息数和最后一条消息负载。"""
+        cutoff = int(time.time()) - HISTORY_DAYS * 86400
+        with self.database.read() as connection:
+            rows = connection.execute(
+                """
+                SELECT a.kind AS kind, a.target_id AS target_id, a.last_seen AS last_seen,
+                       a.name AS activity_name, h.payload AS payload,
+                       (SELECT COUNT(*) FROM history c
+                        WHERE c.platform=a.platform AND c.bot_id=a.bot_id AND c.kind=a.kind
+                          AND c.target_id=a.target_id AND c.created_at>=?) AS message_count
+                FROM history_activity a
+                LEFT JOIN history h ON h.id=a.activity_id
+                WHERE a.platform=? AND a.bot_id=? AND a.last_seen>=?
+                """,
+                (cutoff, platform, bot_id, cutoff),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def append(self, key: Key, item: dict[str, Any]) -> bool:
         return bool(self.append_many([(key, item)]))
 
@@ -205,18 +224,40 @@ class HistoryDatabase:
     @staticmethod
     def _expire_media(items: list[dict[str, Any]], cutoff: int | None) -> list[dict[str, Any]]:
         for item in items:
-            if cutoff is not None and item["id"] < cutoff:
-                item["media_expired"] = bool(
-                    item.get("media") or item.get("images") or item.get("chat_record") or item.get("forward")
-                )
-                item["media"] = []
+            if cutoff is None or item["id"] >= cutoff:
+                continue
+            segments = item.get("segments")
+            has_segment_media = isinstance(segments, list) and any(
+                isinstance(segment, dict) and segment.get("type") in {"image", "video", "voice", "file"}
+                for segment in segments
+            )
+            item["media_expired"] = bool(
+                item.get("media") or item.get("images") or item.get("chat_record")
+                or item.get("forward") or has_segment_media
+            )
+            item["media"] = []
+            if isinstance(segments, list):
+                # 过期媒体保留段位置但清空来源，前端显示失效占位。
+                item["segments"] = [
+                    ({key: value for key, value in segment.items() if key not in {"src", "thumb"}} | {"src": ""}
+                     if isinstance(segment, dict)
+                     and segment.get("type") in {"image", "video", "voice", "file"}
+                     else segment)
+                    for segment in segments
+                ]
         return items
 
     def page(
-        self, key: Key, limit: int, before: int | None = None, after: int | None = None
+        self,
+        key: Key,
+        limit: int,
+        before: int | None = None,
+        after: int | None = None,
+        *,
+        ascending: bool = False,
     ) -> tuple[list[dict[str, Any]], int, bool]:
         cutoff_time = int(time.time()) - HISTORY_DAYS * 86400
-        latest = before is None and after is None
+        latest = before is None and after is None and not ascending
         pending = _PendingPage()
         with self._cache_lock:
             cached = self._recent.get(key) if latest else None
@@ -230,7 +271,7 @@ class HistoryDatabase:
                 self._loading.setdefault(key, set()).add(pending)
         try:
             count = max(101, limit) if latest else limit
-            items, cursor = self._read_page(key, count, before, after, cutoff_time)
+            items, cursor = self._read_page(key, count, before, after, cutoff_time, ascending=ascending)
             if latest:
                 with self._cache_lock:
                     if pending.valid:
@@ -248,7 +289,14 @@ class HistoryDatabase:
                         del self._loading[key]
 
     def _read_page(
-        self, key: Key, count: int, before: int | None, after: int | None, cutoff_time: int
+        self,
+        key: Key,
+        count: int,
+        before: int | None,
+        after: int | None,
+        cutoff_time: int,
+        *,
+        ascending: bool = False,
     ) -> tuple[list[dict[str, Any]], int]:
         where = "platform=? AND bot_id=? AND kind=? AND target_id=? AND created_at>=?"
         params: list[Any] = [*key, cutoff_time]
@@ -258,6 +306,7 @@ class HistoryDatabase:
         if after is not None:
             where += " AND id>?"
             params.append(after)
+        order = "ASC" if ascending else "DESC"
         with self.database.read() as connection:
             cursor_row = connection.execute(
                 "SELECT revision FROM history_activity WHERE platform=? AND bot_id=? AND kind=? AND target_id=?",
@@ -265,7 +314,7 @@ class HistoryDatabase:
             ).fetchone()
             cursor = int(cursor_row[0]) if cursor_row else 0
             rows = connection.execute(
-                f"SELECT payload FROM history WHERE {where} ORDER BY id DESC LIMIT ?",
+                f"SELECT payload FROM history WHERE {where} ORDER BY id {order} LIMIT ?",
                 (*params, count),
             ).fetchall()
             cutoff = connection.execute(

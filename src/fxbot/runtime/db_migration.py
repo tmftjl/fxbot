@@ -103,6 +103,30 @@ def _copy_qq_groups(source: Path, connection: sqlite3.Connection) -> int:
         read.close()
 
 
+def drop_legacy_model_usage(target: Path | None = None) -> None:
+    """删除已废弃的 model_task_usage 分钟聚合表。"""
+    path = target or database_path()
+    if not path.exists():
+        return
+    connection = sqlite3.connect(path)
+    try:
+        exists = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_task_usage'"
+        ).fetchone()
+        if exists is not None:
+            connection.execute("DROP TABLE model_task_usage")
+            connection.commit()
+            logger.info("[DB] 已删除旧版模型统计表 model_task_usage")
+        model_table = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_usage'"
+        ).fetchone()
+        if model_table is not None:
+            connection.execute("DELETE FROM model_usage WHERE source = 'legacy'")
+            connection.commit()
+    finally:
+        connection.close()
+
+
 def migrate_legacy_databases(target: Path | None = None) -> dict[str, int]:
     """把 bot_ops.db / qq_groups.db 合并进 fxbot.db；返回各表新增行数。"""
     target = target or database_path()

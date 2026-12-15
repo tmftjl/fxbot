@@ -186,6 +186,8 @@ class QQClient:
         for part in message.segments:
             if part.type == "text":
                 text_parts.append(part.text_value())
+            elif part.type == "markdown":
+                text_parts.append(str(part.data["content"]))
             elif part.type == "mention":
                 text_parts.append(f'<qqbot-at-user id="{part.data["user_id"]}" />')
             elif part.type == "reply":
@@ -207,6 +209,26 @@ class QQClient:
         message: Message,
         event: Event | None,
     ) -> dict:
+        attachments = [part for part in message.segments if part.type in _FILE_TYPES]
+        has_advanced = any(part.type in {"markdown", "card", "qq:markdown", "qq:ark"} for part in message.segments)
+        if len(attachments) > 1 or (attachments and has_advanced):
+            # 官方一次只能上传并发送一个媒体，不能用 dict 覆盖掉同类附件。
+            # Markdown/Card 与附件分开提交，避免高级消息优先级导致媒体静默丢失。
+            header = [part for part in message.segments if part.type not in _FILE_TYPES]
+            references = [part for part in header if part.type in {"reply", "qq:passive"}]
+            messages = ([Message(header)] if any(part.type not in {"reply", "qq:passive"} for part in header) else [])
+            messages.extend(Message([*references, part]) for part in attachments)
+            result: dict = {}
+            sent = 0
+            try:
+                for item in messages:
+                    result = await self._dispatch(target, route, target_id, item, event)
+                    sent += 1
+            except Exception as error:
+                if sent:
+                    raise RuntimeError(f"已有 {sent} 条内容提交成功，其余内容结果未知，请核对历史，勿直接重发") from error
+                raise
+            return result
         content, advanced = [], {}
         media = {}
         reference = passive = None
@@ -214,6 +236,15 @@ class QQClient:
             if part.type == "text":
                 text = part.text_value()
                 content.append(html.escape(text, quote=False) if route in {"channels", "dms"} else text)
+            elif part.type == "markdown":
+                advanced["markdown"] = {"content": part.data["content"]}
+            elif part.type == "card":
+                fields = part.data["content"]
+                values = {"#TITLE#": fields.get("title"), "#METADESC#": fields.get("description"),
+                          "#IMG#": fields.get("pic_url"), "#LINK#": fields.get("url")}
+                advanced["ark"] = {"template_id": 24, "kv": [
+                    {"key": key, "value": value} for key, value in values.items() if value
+                ]}
             elif part.type == "mention":
                 content.append(f"<@{part.data['user_id']}>")
             elif part.type == "mention_all":

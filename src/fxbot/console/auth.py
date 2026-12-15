@@ -40,10 +40,10 @@ def rotate_console_token() -> str:
 
 
 def _check_token(token: str) -> None:
-    """比对 token，不匹配时抛 403。"""
+    """比对 token，缺失或失效的认证统一返回 401。"""
     # compare_digest 遇到含非 ASCII 的 str 会抛 TypeError（变成 500），统一编码成 bytes 比对
     if not secrets.compare_digest(token.encode(), get_console_token().encode()):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="认证 token 无效")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="认证 token 无效")
 
 
 def verify_bearer_token(request: Request) -> None:

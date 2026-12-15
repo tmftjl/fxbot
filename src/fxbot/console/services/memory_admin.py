@@ -43,7 +43,6 @@ from ..queries.memory import (
 from ..services.errors import Download, AdminFailure, MemoryAdminError
 from ...core.application import Application
 from ...chat.amemorix.runtime import amemorix_runtime
-from ...chat.amemorix._host.host_config import save_amemorix_config
 
 
 def _unavailable() -> MemoryAdminError:
@@ -1360,13 +1359,3 @@ async def get_config() -> dict[str, Any]:
     return {"config": await _config_payload()}
 
 
-async def update_config(payload: dict[str, Any]) -> dict[str, Any]:
-    """校验并保存配置；内核重启后生效。"""
-    raw = payload.get("config") if isinstance(payload.get("config"), dict) else payload
-    if not isinstance(raw, dict):
-        raise MemoryAdminError(kind=AdminFailure.INVALID_INPUT, detail="config 必须是对象")
-    try:
-        config = save_amemorix_config(raw)
-    except (ValueError, OSError) as exc:
-        raise MemoryAdminError(kind=AdminFailure.INVALID_INPUT, detail=f"配置校验失败: {exc}") from exc
-    return {"config": config.model_dump(), "restart_required": True}

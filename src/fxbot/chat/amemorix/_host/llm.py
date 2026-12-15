@@ -99,9 +99,9 @@ def _chat_config() -> Dict[str, Any]:
 
 
 def _chat_providers() -> Dict[str, Dict[str, Any]]:
-    raw = _chat_config().get("providers")
-    if not isinstance(raw, dict):
-        return {}
+    from ...providers.layout import resolve_provider_configs
+
+    raw = resolve_provider_configs(_chat_config())
     return {
         str(name): value
         for name, value in raw.items()
@@ -247,8 +247,9 @@ class EmbeddingResult:
 
 def embedding_provider_name(task: str = "embedding") -> str:
     """返回任务指定的嵌入 Provider，留空或无效时取第一个；未配置时抛错让上层降级。"""
-    raw = _chat_config().get("providers")
-    providers = raw if isinstance(raw, dict) else {}
+    from ...providers.layout import resolve_provider_configs
+
+    providers = resolve_provider_configs(_chat_config())
     configured = _route_task(task)
     if configured and str((providers.get(configured) or {}).get("provider_type") or "") == "embedding":
         return configured

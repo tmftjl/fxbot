@@ -1,0 +1,245 @@
+{
+  "plugin": {
+    "enabled": false
+  },
+  "image_memory": {
+    "task_name": "image_embedding",
+    "similarity_threshold": 0.72,
+    "probe_retry_seconds": 60,
+    "candidate_limit": 8,
+    "job_max_retries": 5,
+    "max_bytes": 10485760,
+    "job_enqueue_batch_size": 200,
+    "min_train_threshold": 40,
+    "job_batch_size": 4,
+    "max_pixels": 40000000,
+    "job_lease_seconds": 120,
+    "job_poll_interval_seconds": 2,
+    "enabled": true,
+    "preprocess_version": "identity_v1"
+  },
+  "web": {
+    "import_config": {
+      "max_paste_chars": 200000,
+      "default_narrative_overlap": 400,
+      "default_factual_target_size": 1200,
+      "timeout": {
+        "llm_call_seconds": 240
+      },
+      "default_narrative_window_size": 1600,
+      "max_files_per_task": 200,
+      "max_file_size_mb": 20,
+      "max_chunk_chars": 3200,
+      "default_chunk_concurrency": 4,
+      "enabled": true,
+      "max_queue_size": 20,
+      "default_file_concurrency": 2
+    },
+    "tuning": {
+      "default_sample_size": 24,
+      "default_intensity": "standard",
+      "default_objective": "precision_priority",
+      "poll_interval_ms": 1200,
+      "default_top_k_eval": 20,
+      "enabled": true,
+      "max_queue_size": 8
+    }
+  },
+  "embedding": {
+    "dimension_request_mode": "explicit",
+    "runtime_train_threshold": 256,
+    "dimension": 1024,
+    "quantization_type": "int8",
+    "enable_cache": false,
+    "paragraph_vector_backfill": {
+      "batch_size": 64,
+      "max_retry": 5,
+      "enabled": true,
+      "interval_seconds": 60
+    },
+    "fallback": {
+      "allow_metadata_only_write": true,
+      "probe_interval_seconds": 180,
+      "enabled": true
+    },
+    "batch_size": 32,
+    "model_name": "auto",
+    "max_concurrent": 5
+  },
+  "advanced": {
+    "debug": false,
+    "auto_save_interval_minutes": 5,
+    "enable_auto_save": true
+  },
+  "global_memory_sharing_enabled": false,
+  "person_profile": {
+    "evidence_classification_max_tokens": 1200,
+    "refresh_debounce_seconds": 120,
+    "max_retry": 3,
+    "top_k_evidence": 12,
+    "refresh_retry_backoff_seconds": 300,
+    "max_refresh_per_cycle": 50,
+    "active_window_hours": 72,
+    "refresh_interval_minutes": 30,
+    "refresh_queue_batch_size": 10,
+    "enabled": true,
+    "refresh_queue_interval_seconds": 60
+  },
+  "threshold": {
+    "min_results": 4,
+    "percentile": 75,
+    "max_threshold": 0.95,
+    "min_threshold": 0.29
+  },
+  "episode": {
+    "source_max_wait_seconds": 60,
+    "source_lease_seconds": 1800,
+    "source_max_retry": 3,
+    "source_time_window_hours": 24,
+    "source_poll_interval_seconds": 1,
+    "disabled_source_types": [
+      "person_fact"
+    ],
+    "max_paragraphs_per_call": 20,
+    "generation_enabled": true,
+    "segmentation_model": "auto",
+    "max_chars_per_call": 6000,
+    "enabled": true,
+    "source_batch_size": 20
+  },
+  "filter": {
+    "chats": [],
+    "enabled": true,
+    "retrieval": {
+      "episode": {
+        "chats": [],
+        "enabled": false,
+        "mode": "blacklist"
+      },
+      "chat_stream": {
+        "chats": [],
+        "enabled": false,
+        "mode": "blacklist"
+      },
+      "chat_summary": {
+        "chats": [],
+        "enabled": false,
+        "mode": "blacklist"
+      }
+    },
+    "mode": "blacklist"
+  },
+  "storage": {
+    "data_dir": "a-memorix"
+  },
+  "memory": {
+    "revive_threshold": 0.15,
+    "access_reinforcement_cooldown_minutes": 60,
+    "lifecycle_batch_size": 1000,
+    "half_life_hours": 24,
+    "prune_threshold": 0.1,
+    "freeze_duration_hours": 24,
+    "explicit_reinforcement_alpha": 0.5,
+    "weaken_alpha": 0.5,
+    "access_reinforcement_alpha": 0.05,
+    "enabled": true
+  },
+  "integration": {
+    "feedback_correction_episode_query_block_enabled": true,
+    "chat_summary_writeback_enabled": true,
+    "feedback_correction_batch_size": 20,
+    "enable_person_profile_injection": true,
+    "feedback_correction_check_interval_minutes": 30,
+    "heuristic_memory_recall_enabled": false,
+    "memory_query_default_limit": 5,
+    "heuristic_memory_recall_window_size": 20,
+    "chat_summary_writeback_message_threshold": 36,
+    "feedback_correction_enabled": false,
+    "feedback_correction_paragraph_hard_filter_enabled": true,
+    "chat_summary_writeback_context_length": 36,
+    "feedback_correction_reconcile_batch_size": 20,
+    "heuristic_memory_recall_limit": 3,
+    "fuzzy_modify_max_targets": 5,
+    "heuristic_memory_group_to_private_enabled": false,
+    "fuzzy_modify_candidate_limit": 20,
+    "heuristic_memory_private_to_group_enabled": false,
+    "heuristic_memory_recall_cache_ttl_seconds": 300,
+    "feedback_correction_max_feedback_messages": 30,
+    "enable_person_profile_query_tool": true,
+    "heuristic_memory_recall_min_new_messages": 60,
+    "person_fact_writeback_enabled": true,
+    "feedback_correction_profile_refresh_enabled": true,
+    "fuzzy_modify_auto_execute_enabled": false,
+    "feedback_correction_window_hours": 12,
+    "feedback_correction_paragraph_mark_enabled": true,
+    "heuristic_memory_cross_chat_enabled": false,
+    "enable_memory_query_tool": true,
+    "person_profile_injection_max_profiles": 3,
+    "feedback_correction_prefilter_enabled": true,
+    "fuzzy_modify_enabled": true,
+    "fuzzy_modify_allow_global_scope": false,
+    "feedback_correction_profile_force_refresh_on_read": true,
+    "heuristic_memory_recall_min_interval_seconds": 180,
+    "feedback_correction_reconcile_interval_minutes": 5,
+    "fuzzy_modify_confirm_threshold": 0.85,
+    "heuristic_memory_recall_max_chars": 900,
+    "feedback_correction_auto_apply_threshold": 0.85,
+    "feedback_correction_episode_rebuild_enabled": true
+  },
+  "shared_memory_groups": [],
+  "retrieval": {
+    "fusion": {
+      "method": "weighted_rrf",
+      "vector_weight": 0.7,
+      "rrf_k": 60,
+      "bm25_weight": 0.3
+    },
+    "search": {
+      "smart_fallback": {
+        "enabled": true
+      }
+    },
+    "ppr_timeout_seconds": 1.5,
+    "ppr_concurrency_limit": 4,
+    "top_k_relations": 10,
+    "relation_vectorization": {
+      "write_on_import": true,
+      "enabled": false,
+      "backfill_enabled": false
+    },
+    "ppr_alpha": 0.85,
+    "alpha": 0.5,
+    "sparse": {
+      "backend": "fts5",
+      "candidate_k": 80,
+      "tokenizer_mode": "jieba",
+      "relation_candidate_k": 60,
+      "enabled": true,
+      "mode": "auto"
+    },
+    "vector_pools": {
+      "relation_evidence_weight": 1,
+      "graph_weight": 0.15,
+      "entity_evidence_weight": 0.55,
+      "semantic_weight": 0.65,
+      "graph_expand_paragraph_k": 80,
+      "paragraph_top_k": 20,
+      "entity_expand_per_hit": 8,
+      "relation_intent": {
+        "semantic_weight": 0.45,
+        "graph_weight": 0.4,
+        "graph_top_k": 80,
+        "return_relation_items": false,
+        "sparse_weight": 0.15
+      },
+      "relation_expand_per_hit": 5,
+      "graph_top_k": 40,
+      "sparse_weight": 0.2,
+      "mode": "dual"
+    },
+    "top_k_paragraphs": 20,
+    "top_k_final": 10,
+    "enable_parallel": true,
+    "enable_ppr": true
+  }
+}

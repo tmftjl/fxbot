@@ -26,8 +26,8 @@ from ..core.matcher import bind_matchers
 from ..core.commands import on_regex
 from ..core.permission import Permission
 from ..core.application import Application
-from ..permission.identity import is_superuser_event
 from ..permission.storage import get_storage
+from ..permission.identity import is_superuser_event
 
 _FLAG_FILE = data_dir("system") / "restart_flag.json"
 _FLAG_TTL_SECONDS = 600
@@ -129,6 +129,12 @@ def reexec_if_pending() -> None:
 def _request_exit() -> None:
     """投递 SIGINT，让 uvicorn 走完整的优雅关闭流程。"""
     signal.raise_signal(signal.SIGINT)
+
+
+def request_restart() -> None:
+    """控制台调用：安排退出后在当前进程原地重新拉起。"""
+    _set_pending_restart()
+    _request_exit()
 
 
 def _save_restart_target(event: Event, message: str) -> None:

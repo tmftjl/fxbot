@@ -1,53 +1,20 @@
-﻿import { defineConfig } from 'vite'
-import vue from '@vitejs/plugin-vue'
-import { resolve } from 'path'
-import Components from 'unplugin-vue-components/vite'
-import { ElementPlusResolver } from 'unplugin-vue-components/resolvers'
+import { defineConfig } from 'vite'
+import react from '@vitejs/plugin-react-swc'
+import path from 'node:path'
 
-export default defineConfig({
-  plugins: [vue(), Components({
-    dirs: [],
-    dts: false,
-    resolvers: [ElementPlusResolver()],
-  })],
-  resolve: {
-    alias: {
-      '@': resolve(__dirname, 'src')
-    }
-  },
+export default defineConfig(({ command, isPreview }) => ({
+  base: command === 'serve' && !isPreview ? '/' : '/fxbot/',
+  plugins: [react()],
+  resolve: { alias: { '@': path.resolve(__dirname, 'src') } },
+  build: { outDir: 'dist', emptyOutDir: true },
   server: {
-    port: 3000,
+    port: 5174,
     proxy: {
       '/fxbot': {
-        target: 'http://localhost:8080',
+        target: 'http://127.0.0.1:8683',
         changeOrigin: true,
         ws: true,
-      }
-    }
-  },
-  build: {
-    outDir: 'dist',
-    assetsDir: 'assets',
-    cssCodeSplit: false,
-    rollupOptions: {
-      output: {
-        onlyExplicitManualChunks: true,
-        manualChunks(id) {
-          const path = id.replace(/\\/g, '/')
-          if (path.startsWith('\0commonjs') || path.startsWith('\0vite/')) return 'vendor'
-          if (path.startsWith('\0plugin-vue:')) return 'shared'
-          if (path.includes('/node_modules/')) return 'vendor'
-          if (path.includes('/src/api/') || path.includes('/src/composables/') || path.includes('/src/utils/')) {
-            return 'shared'
-          }
-          if (path.includes('/views/BotOpsView.vue') || path.includes('/components/BotOpsMessageRow.vue')) {
-            return 'bot-ops'
-          }
-          if (path.includes('/views/LoginView.vue') || path.includes('/components/PasswordDialog.vue')) return
-          if (path.includes('/src/views/') || path.includes('/src/components/')) return 'pages'
-        },
       },
     },
   },
-  base: '/fxbot/'
-})
+}))

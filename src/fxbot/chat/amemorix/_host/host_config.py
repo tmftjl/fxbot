@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
@@ -69,8 +70,9 @@ class ModelConfigView:
     """把 FxBot 的 Provider 配置映射成 MaiBot 的模型配置视图。"""
 
     def __init__(self) -> None:
-        chat = _chat_config()
-        providers = chat.get("providers") if isinstance(chat.get("providers"), dict) else {}
+        from ...providers.layout import resolve_provider_configs
+
+        providers = resolve_provider_configs(_chat_config())
         models: list[ModelInfo] = []
         api_providers: list[APIProvider] = []
         embedding_models: list[str] = []
@@ -144,8 +146,15 @@ def _chat_config() -> dict[str, Any]:
         return {}
 
 
+_BUNDLED_DEFAULT_CONFIG = Path(__file__).with_name("default_config.json")
+
+
 def _default_config() -> dict[str, Any]:
-    data = AMemorixConfig().model_dump()
+    """项目自带默认配置；文件缺失时退回 AMemorixConfig 字段默认值。"""
+    if _BUNDLED_DEFAULT_CONFIG.is_file():
+        data = json.loads(_BUNDLED_DEFAULT_CONFIG.read_text(encoding="utf-8"))
+    else:
+        data = AMemorixConfig().model_dump()
     data.setdefault("storage", {})["data_dir"] = "a-memorix"
     return data
 
@@ -173,13 +182,6 @@ def load_amemorix_config() -> AMemorixConfig:
         _cache = (mtime, AMemorixConfig(**proxy.load()))
     return _cache[1]
 
-
-def save_amemorix_config(raw: dict[str, Any]) -> AMemorixConfig:
-    """校验并保存配置；保存后通知内核重建配置视图。"""
-    config = AMemorixConfig(**raw)
-    _proxy().save(config.model_dump())
-    notify_reload_callbacks()
-    return load_amemorix_config()
 
 
 def get_config_path() -> Path:

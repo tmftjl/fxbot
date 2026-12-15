@@ -14,6 +14,7 @@ from loguru import logger
 from .base import STTProvider, TTSProvider, BaseProvider, ChatProvider, EmbeddingProvider
 from ...config import ConfigManager, get_manager
 from .register import provider_registry, get_provider_class
+from .layout import resolve_provider_configs
 
 
 @dataclass(slots=True)
@@ -52,7 +53,8 @@ class ProviderManager:
 
     def _configs(self) -> dict[str, dict[str, Any]]:
         """读取当前有效配置，不保留业务配置快照。"""
-        return self.configuration.get_system()["chat"]["providers"]
+        chat = self.configuration.get_system()["chat"]
+        return resolve_provider_configs(chat)
 
     def _resolve_config(self, name: str, capability: str) -> tuple[str, dict[str, Any]]:
         """显式指定的名称不存在时直接失败，不偷偷换用别的模型。"""

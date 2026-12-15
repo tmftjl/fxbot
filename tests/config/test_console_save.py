@@ -36,12 +36,19 @@ class ConsoleConfigSaveTests(unittest.IsolatedAsyncioTestCase):
         self.valid = deepcopy(SYSTEM_DEFAULTS)
         self.valid["chat"].update(
             provider="main",
-            providers={
-                "main": {"provider_type": "chat"},
-                "backup": {"provider_type": "chat"},
-                "stt": {"provider_type": "stt"},
-                "tts": {"provider_type": "tts"},
-                "embed": {"provider_type": "embedding"},
+            vendors={
+                "main-vendor": {
+                    "type": "openai",
+                    "base_url": "https://api.example.com/v1",
+                    "api_key": "sk-test",
+                }
+            },
+            models={
+                "main": {"vendor": "main-vendor", "provider_type": "chat", "model": "gpt-test"},
+                "backup": {"vendor": "main-vendor", "provider_type": "chat", "model": "gpt-backup"},
+                "stt": {"vendor": "main-vendor", "provider_type": "stt", "model": "whisper-test"},
+                "tts": {"vendor": "main-vendor", "provider_type": "tts", "model": "tts-test"},
+                "embed": {"vendor": "main-vendor", "provider_type": "embedding", "model": "embed-test"},
             },
         )
         self.valid["chat"]["model_routing"].update(
@@ -215,7 +222,7 @@ class ConsoleConfigSaveTests(unittest.IsolatedAsyncioTestCase):
 
     def test_empty_references_and_web_service_routing_remain_valid(self) -> None:
         updated = deepcopy(self.valid)
-        updated["chat"].update(provider="", providers={})
+        updated["chat"].update(provider="", providers={}, vendors={}, models={})
         updated["chat"]["model_routing"] = {"reply": "", "web_search": "search"}
         updated["chat"]["web"]["services"] = [{"name": "search", "adapter": "deepseek"}]
         self.manager.save_console_configs({"system": updated})
@@ -311,7 +318,7 @@ class ConsoleConfigSaveTests(unittest.IsolatedAsyncioTestCase):
     async def test_provider_delete_rejects_dangling_task_reference(self) -> None:
         before = self._snapshot()
         with patch.object(ai_providers, "get_manager", return_value=self.manager):
-            result = await ai_providers.delete_ai_provider("main")
+            result = await ai_providers.delete_ai_model("main")
         self.assertFalse(result["success"])
         self.assertIn("chat.model_routing.reply", result["message"])
         self.assertEqual(self._snapshot(), before)

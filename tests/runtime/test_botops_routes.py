@@ -8,7 +8,7 @@ import unittest
 from types import SimpleNamespace
 from pathlib import Path
 
-from fxbot.core import SessionTarget
+from fxbot.core import Capability, Capabilities, SessionTarget
 from fxbot.core.history import HistoryStore
 from fxbot.console.routes import botops
 from fxbot.runtime.bot_ops import BotOpsStore
@@ -68,6 +68,17 @@ class FakeQQBot(FakeBot):
 class FakeQQGroupsBot(FakeQQBot):
     async def get_groups(self):
         return [{"group_id": "G1", "group_name": "适配器群名"}]
+
+
+class FakeFileBot(FakeBot):
+    def __init__(self) -> None:
+        super().__init__()
+        self.capabilities = Capabilities().provide(Capability.FILE, self)
+        self.file_calls: list[tuple] = []
+
+    async def send_file(self, target, path, name):
+        self.file_calls.append((target, path.read_bytes(), name, path))
+        return {"message_id": "file-1"}
 
 
 class FakeNamedBot(FakeBot):
@@ -351,3 +362,230 @@ class BotOpsRouteTests(unittest.IsolatedAsyncioTestCase):
                 {"platform": "onebot11", "bot_id": "100", "action": "nope", "group_id": "300"},
             )
         self.assertEqual(raised.exception.status_code, 400)
+
+    def test_bot_file_capability_comes_from_platform_capability(self) -> None:
+        self.assertFalse(botops._capabilities(FakeBot())["file"])
+        self.assertTrue(botops._capabilities(FakeFileBot())["file"])
+
+    async def test_send_file_uses_capability_and_cleans_temp_file(self) -> None:
+        bot = FakeFileBot()
+        result = await botops.send_message(
+            request_for(bot, self.store, self.history),
+            {
+                "platform": "onebot11",
+                "bot_id": "100",
+                "target_type": "group",
+                "target_id": "300",
+                "files": [{"data": base64.b64encode(b"hello").decode(), "name": "a.txt"}],
+            },
+        )
+        self.assertEqual(result, {"ok": True, "message_id": "file-1"})
+        target, content, name, path = bot.file_calls[0]
+        self.assertEqual(target, SessionTarget("onebot11", "100", "group", "300"))
+        self.assertEqual(content, b"hello")
+        self.assertEqual(name, "a.txt")
+        self.assertFalse(path.exists())
+
+    async def test_send_file_requires_capability(self) -> None:
+        from fastapi import HTTPException
+
+        with self.assertRaises(HTTPException) as raised:
+            await botops.send_message(
+                request_for(FakeBot(), self.store, self.history),
+                {
+                    "platform": "onebot11",
+                    "bot_id": "100",
+                    "target_type": "group",
+                    "target_id": "300",
+                    "files": [{"data": base64.b64encode(b"x").decode(), "name": "a.txt"}],
+                },
+            )
+        self.assertEqual(raised.exception.status_code, 409)
+
+    async def test_send_file_validates_names_count_and_base64(self) -> None:
+        from fastapi import HTTPException
+
+        request = request_for(FakeFileBot(), self.store, self.history)
+        base = {"platform": "onebot11", "bot_id": "100", "target_type": "group", "target_id": "300"}
+        cases = (
+            {"files": [{"data": base64.b64encode(b"x").decode(), "name": "../a.txt"}]},
+            {"files": [{"data": base64.b64encode(b"x").decode(), "name": "a/b.txt"}]},
+            {"files": [{"data": base64.b64encode(b"x").decode(), "name": ""}]},
+            {"files": [{"data": "not base64!?", "name": "a.txt"}]},
+            {"files": [
+                {"data": base64.b64encode(b"a").decode(), "name": "a.txt"},
+                {"data": base64.b64encode(b"b").decode(), "name": "b.txt"},
+            ]},
+            {"files": [{"data": base64.b64encode(b"x").decode(), "name": "a.txt"}], "text": "混发"},
+        )
+        for payload in cases:
+            with self.subTest(payload=payload), self.assertRaises(HTTPException) as raised:
+                await botops.send_message(request, {**base, **payload})
+            self.assertEqual(raised.exception.status_code, 400)
+
+    def test_send_file_size_limit_is_enforced_by_decoder(self) -> None:
+        from fastapi import HTTPException
+
+        data = base64.b64encode(b"12345").decode()
+        with self.assertRaises(HTTPException) as raised:
+            botops._decode_upload_files([{"data": data, "name": "a.bin"}], 1, 4, "文件")
+        self.assertEqual(raised.exception.status_code, 400)
+
+    async def test_list_messages_paging_semantics_and_segments(self) -> None:
+        from fastapi import HTTPException
+
+        bot = FakeQQBot()
+        request = request_for(bot, self.store, self.history)
+        for index in range(3):
+            self.history.record_outbound(
+                "qq", "102445077", "G", message_id=f"m{index}", text=f"第{index}条"
+            )
+        response = SimpleNamespace(headers={})
+        latest = await botops.list_messages(
+            request, response, "qq", "102445077", "G", kind="group", limit=2
+        )
+        self.assertEqual([item["message_id"] for item in latest["items"]], ["m2", "m1"])
+        self.assertTrue(latest["has_more"])
+        self.assertEqual(latest["next_before"], latest["items"][-1]["id"])
+        self.assertEqual(
+            [segment["type"] for segment in latest["items"][0]["segments"]], ["text"]
+        )
+        self.assertTrue(latest["items"][0]["can_recall"])
+        self.assertEqual(latest["items"][0]["timestamp"], latest["items"][0]["created_at"])
+
+        older = await botops.list_messages(
+            request, response, "qq", "102445077", "G",
+            kind="group", limit=2, before_id=latest["next_before"],
+        )
+        self.assertEqual([item["message_id"] for item in older["items"]], ["m0"])
+        self.assertFalse(older["has_more"])
+        self.assertIsNone(older["next_before"])
+
+        after = await botops.list_messages(
+            request, response, "qq", "102445077", "G", kind="group", limit=1, after_id=older["items"][0]["id"],
+        )
+        self.assertEqual([item["message_id"] for item in after["items"]], ["m1"])
+        self.assertTrue(after["has_more"])
+        self.assertIsNone(after["next_before"])
+
+        with self.assertRaises(HTTPException) as raised:
+            await botops.list_messages(
+                request, response, "qq", "102445077", "G",
+                kind="group", limit=1, before_id=1, after_id=2,
+            )
+        self.assertEqual(raised.exception.status_code, 400)
+
+    def test_legacy_history_is_converted_at_response_boundary(self) -> None:
+        item = {
+            "id": 7,
+            "revision": 7,
+            "message_id": "",
+            "created_at": 123,
+            "direction": "in",
+            "text": "旧消息",
+            "images": 1,
+            "media": [{"type": "image", "src": "local:a.png"}],
+            "mentions": [{"user_id": "1", "name": "甲"}],
+            "reply": {"message_id": "m0", "text": "被引用"},
+            "forward": True,
+            "forward_id": "f1",
+            "recalled": 0,
+        }
+        data = botops._client_message(item, None, "tok")
+        self.assertEqual(
+            [segment["type"] for segment in data["segments"]],
+            ["reply", "mention", "text", "image", "forward"],
+        )
+        self.assertEqual(data["segments"][0]["text"], "被引用")
+        self.assertEqual(data["segments"][1], {"type": "mention", "user_id": "1", "name": "甲"})
+        self.assertTrue(data["segments"][3]["src"].startswith("/fxbot/botops/media/a.png?token=tok"))
+        self.assertEqual(data["segments"][4], {"type": "forward", "id": "f1"})
+        self.assertIsNone(data["message_id"])
+        self.assertEqual(data["timestamp"], 123)
+
+    def test_new_segments_use_protected_media_urls(self) -> None:
+        item = {
+            "id": 8,
+            "revision": 8,
+            "message_id": "m8",
+            "created_at": 456,
+            "direction": "out",
+            "text": "",
+            "media": [{"type": "image", "src": "local:a.png"}],
+            "segments": [
+                {"type": "text", "text": "看图"},
+                {"type": "image", "src": "local:a.png"},
+            ],
+            "recalled": 0,
+        }
+        data = botops._client_message(item, None, "tok")
+        self.assertEqual([segment["type"] for segment in data["segments"]], ["text", "image"])
+        self.assertTrue(data["segments"][1]["src"].startswith("/fxbot/botops/media/a.png?token=tok"))
+        self.assertEqual(len(data["media"]), 1)
+
+    async def test_sessions_paginate_filter_and_bind_cursor(self) -> None:
+        from fastapi import HTTPException
+
+        bot = FakeBot()
+        request = request_for(bot, self.store, self.history)
+        self.store.touch_group("onebot11", "100", "300")
+        self.store.touch_group("onebot11", "100", "400")
+        self.store.touch_target("onebot11", "100", "private", "1", name="小明")
+        self.store.set_group_name("onebot11", "100", "300", "测试群")
+        self.store.set_pinned("onebot11", "100", "group", "400", True)
+        self.history.record_outbound("onebot11", "100", "300", message_id="s1", text="最新消息")
+
+        first = await botops.list_sessions(
+            request, "onebot11", "100", kind="all", q="", limit=2, cursor=""
+        )
+        self.assertEqual(first["total"], 3)
+        self.assertEqual(len(first["items"]), 2)
+        self.assertTrue(first["has_more"])
+        self.assertEqual(first["items"][0]["target_id"], "400")
+        self.assertTrue(first["items"][0]["pinned"])
+        self.assertIsInstance(first["next_cursor"], str)
+        self.assertEqual(first["items"][0]["key"].split(":")[0], "onebot11")
+
+        second = await botops.list_sessions(
+            request, "onebot11", "100", kind="all", q="", limit=2, cursor=first["next_cursor"]
+        )
+        self.assertFalse(second["has_more"])
+        self.assertIsNone(second["next_cursor"])
+        self.assertEqual(
+            {item["target_id"] for item in first["items"] + second["items"]}, {"300", "400", "1"}
+        )
+        group = next(item for item in first["items"] + second["items"] if item["target_id"] == "300")
+        self.assertEqual(group["name"], "测试群")
+        self.assertEqual(group["last_preview"], "最新消息")
+        self.assertEqual(group["message_count"], 1)
+
+        filtered = await botops.list_sessions(
+            request, "onebot11", "100", kind="all", q="测试", limit=30, cursor=""
+        )
+        self.assertEqual(filtered["total"], 1)
+        self.assertEqual(filtered["items"][0]["target_id"], "300")
+
+        with self.assertRaises(HTTPException) as raised:
+            await botops.list_sessions(
+                request, "onebot11", "100", kind="all", q="", limit=2, cursor="broken"
+            )
+        self.assertEqual(raised.exception.status_code, 409)
+        with self.assertRaises(HTTPException) as mismatch:
+            await botops.list_sessions(
+                request, "onebot11", "100", kind="all", q="测试", limit=2, cursor=first["next_cursor"]
+            )
+        self.assertEqual(mismatch.exception.status_code, 409)
+
+    async def test_sessions_include_qq_directory_without_activity(self) -> None:
+        bot = FakeQQGroupsBot()
+        data = await botops.list_sessions(
+            request_for(bot, self.store, self.history), "qq", "102445077",
+            kind="group", q="", limit=30, cursor="",
+        )
+        self.assertEqual(data["total"], 1)
+        item = data["items"][0]
+        self.assertEqual(item["target_id"], "G1")
+        self.assertEqual(item["name"], "适配器群名")
+        self.assertEqual(item["last_time"], 0)
+        self.assertEqual(item["message_count"], 0)
+        self.assertEqual(item["avatar"], "")

@@ -21,7 +21,7 @@ def mount_console(app: FastAPI, features: Sequence[APIRouter]) -> None:
         """公开的控制台健康检查不返回身份和配置。"""
         return {"ok": True}
 
-    assets = Path(__file__).parent / "web/dist"
+    assets = Path(__file__).parent / "web" / "dist"
     index_file = assets / "index.html"
 
     @router.get("")

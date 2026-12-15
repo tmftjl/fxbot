@@ -10,12 +10,14 @@ from fxbot.chat.personas import load_personas
 
 def _chat_choices() -> tuple[list[dict[str, str]], list[dict[str, str]]]:
     """返回已有的人格和对话 Provider，供配置页下拉选择。"""
+    from ...chat.providers.layout import resolve_provider_configs
+
     chat = get_manager().get_system()["chat"]
     personas = [{"label": name, "value": name} for name in sorted(load_personas())]
-    providers = chat.get("providers")
+    providers = resolve_provider_configs(chat)
     names = sorted(
         str(name)
-        for name, value in (providers.items() if isinstance(providers, dict) else ())
+        for name, value in providers.items()
         if isinstance(value, dict) and str(value.get("provider_type") or "") == "chat"
     )
     return personas, [{"label": name, "value": name} for name in names]

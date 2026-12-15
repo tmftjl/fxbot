@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import asyncio
 import tempfile
 import unittest
+from types import SimpleNamespace
 from hashlib import sha256
 from pathlib import Path
 from datetime import datetime, timezone
@@ -232,6 +234,53 @@ class HistoryStoreTests(unittest.TestCase):
         self.assertEqual(item["reply"], {"message_id": "m1"})
         self.assertTrue(item["forward"])
         self.assertEqual(item["forward_id"], "fwd-1")
+
+    def test_inbound_segments_keep_original_order_and_media(self) -> None:
+        event = group_event("mseg", text="")
+        event.message.segments = [
+            MessageSegment.reply("m0"),
+            MessageSegment.mention("42", "小明"),
+            MessageSegment.text("看图"),
+            MessageSegment("image", {"url": "https://example.com/a.png"}),
+            MessageSegment("onebot11:face", {"id": "14"}),
+            MessageSegment("forward", {"id": "fwd-9"}),
+        ]
+        self.store._record(event)
+        item = self.store.messages("onebot11", "100", "300")[0]
+        self.assertEqual(
+            [segment["type"] for segment in item["segments"]],
+            ["reply", "mention", "text", "image", "face", "forward"],
+        )
+        self.assertEqual(item["segments"][0]["message_id"], "m0")
+        self.assertEqual(item["segments"][1], {"type": "mention", "user_id": "42", "name": "小明"})
+        self.assertEqual(item["segments"][2], {"type": "text", "text": "看图"})
+        self.assertEqual(item["segments"][3]["src"], "https://example.com/a.png")
+        self.assertTrue(item["segments"][3]["thumb"].startswith("local:"))
+        self.assertEqual(item["segments"][4], {"type": "face", "text": "[表情:14]"})
+        self.assertEqual(item["segments"][5], {"type": "forward", "id": "fwd-9"})
+        self.assertEqual([entry["type"] for entry in item["media"]], ["image"])
+
+    def test_outbound_segments_keep_original_order_after_media_resolution(self) -> None:
+        bot = SimpleNamespace(platform="onebot11", bot_id="100")
+        target = SessionTarget("onebot11", "100", "group", "300")
+        message = Message(
+            [
+                MessageSegment.text("附件"),
+                MessageSegment.image(b"\x89PNG\r\n"),
+                MessageSegment("voice", {"file": b"OggS\x00\x02", "name": "a.ogg"}),
+                MessageSegment("file", {"file": b"%PDF-1.7", "name": "a.pdf"}),
+            ]
+        )
+        asyncio.run(self.store.record_send(bot, target, message, {"message_id": "out-seg"}))
+        item = self.store.messages("onebot11", "100", "300")[0]
+        self.assertEqual(
+            [segment["type"] for segment in item["segments"]],
+            ["text", "image", "voice", "file"],
+        )
+        self.assertTrue(item["segments"][1]["src"].startswith("local:"))
+        self.assertEqual(item["segments"][2]["name"], "a.ogg")
+        self.assertEqual(item["segments"][3]["name"], "a.pdf")
+        self.assertEqual([entry["type"] for entry in item["media"]], ["image", "voice", "file"])
 
     def test_outbound_mention_and_reply_are_recorded(self) -> None:
         self.store._record_send_sync(

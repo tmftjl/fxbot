@@ -156,6 +156,7 @@ ContextCheck = Callable[[HandlerContext], Awaitable[bool]]
 
 
 class RouteOptions(TypedDict, total=False):
+    count_command: bool
     permission: ContextCheck | None
     rule: ContextCheck | None
     priority: int
@@ -188,6 +189,24 @@ class _Route:
     block: bool
     scope: ServiceScope | None
     app_services: ApplicationServices | None
+    count_command: bool
+
+
+def _record_stats_event(event: Event, result: DispatchResult | None = None,
+                        command_routes: frozenset[str] = frozenset()) -> None:
+    """把 Router 边界事件交给统计采集；统计故障不能影响消息分发。"""
+    try:
+        from ..runtime.stats_collect import record_received, record_group_event, record_route_result
+
+        if result is None:
+            if event.is_message:
+                record_received(event)
+            else:
+                record_group_event(event)
+        else:
+            record_route_result(event, result, command_routes=command_routes)
+    except Exception:
+        logger.opt(exception=True).debug("记录统计事件失败，已忽略")
 
 
 class Router:
@@ -220,6 +239,7 @@ class Router:
         block: bool = True,
         scope: ServiceScope | None = None,
         app_services: ApplicationServices | None = None,
+        count_command: bool = True,
     ) -> None:
         """注册显式匹配函数，无权限函数表示公开路由。"""
         if not isinstance(name, str) or not name or any(route.name == name for route in self._routes):
@@ -228,7 +248,7 @@ class Router:
             raise ValueError("路由优先级必须为整数")
         if not isinstance(block, bool):
             raise ValueError("路由阻断设置必须为布尔值")
-        self._routes.append(_Route(name, handler, match, permission, rule, priority, block, scope, app_services))
+        self._routes.append(_Route(name, handler, match, permission, rule, priority, block, scope, app_services, count_command))
         self._groups = tuple(
             tuple(group)
             for _, group in groupby(
@@ -240,13 +260,19 @@ class Router:
         self.add(name, handler, match=command_match(command, prefixes=("",)), **options)
 
     def message(self, name: str, handler: Handler, **options: Unpack[RouteOptions]) -> None:
+        options.setdefault("count_command", options.get("rule") is not None)
         self.add(name, handler, match=message_match, **options)
 
     def regex(self, name: str, pattern: str, handler: Handler, **options: Unpack[RouteOptions]) -> None:
         self.add(name, handler, match=regex_match(pattern, strip=False), **options)
 
     def event(self, name: str, event_type: str, handler: Handler, **options: Unpack[RouteOptions]) -> None:
+        options.setdefault("count_command", False)
         self.add(name, handler, match=event_match(event_type), **options)
+
+    def command_routes(self) -> frozenset[str]:
+        """只投影可计数的路由身份，权限/规则是否通过仍由分发结果决定。"""
+        return frozenset(route.name for route in self._routes if route.count_command)
 
     async def dispatch(self, bot: BotClient, event: Event) -> DispatchResult:
         """分发单条事件，异常闭锁、取消传播，并在全部退出路径恢复上下文。"""
@@ -258,24 +284,35 @@ class Router:
         failed: list[str] = []
         groups = self._groups
         preprocessors = tuple(self._preprocessors)
+        result: DispatchResult | None = None
+        admitted = False
         try:
             for guard in preprocessors:
                 try:
                     if await guard(event) is not True:
-                        return DispatchResult(blocked=True, rejected=True)
+                        result = DispatchResult(blocked=True, rejected=True)
+                        return result
                 except Exception:
                     logger.exception("事件准入检查失败: {}", _event_log_text(event))
-                    return DispatchResult(failed=("preprocessor",), blocked=True, rejected=True)
+                    result = DispatchResult(failed=("preprocessor",), blocked=True, rejected=True)
+                    return result
+            # 暂停/停用账号等准入拦截后不产生统计事件。
+            _record_stats_event(event)
+            admitted = True
             for group in groups:
                 results = await run_concurrently(self._dispatch_route(route, bot, event) for route in group)
-                for result in results:
-                    handled.extend(result.handled)
-                    denied.extend(result.denied)
-                    failed.extend(result.failed)
-                if any(result.blocked for result in results):
-                    return DispatchResult(tuple(handled), tuple(denied), tuple(failed), blocked=True)
-            return DispatchResult(tuple(handled), tuple(denied))
+                for item in results:
+                    handled.extend(item.handled)
+                    denied.extend(item.denied)
+                    failed.extend(item.failed)
+                if any(item.blocked for item in results):
+                    result = DispatchResult(tuple(handled), tuple(denied), tuple(failed), blocked=True)
+                    return result
+            result = DispatchResult(tuple(handled), tuple(denied))
+            return result
         finally:
+            if admitted and result is not None:
+                _record_stats_event(event, result, self.command_routes())
             reset_event(token)
 
     async def _dispatch_route(self, route: _Route, bot: BotClient, event: Event) -> DispatchResult:

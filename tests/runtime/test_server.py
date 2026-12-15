@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import unittest
 from types import MappingProxyType
 
@@ -19,6 +20,18 @@ HEADERS = MappingProxyType({"authorization": "Bearer test-only", "x-self-id": "1
 
 class ServerTests(unittest.TestCase):
     """只使用进程内模拟连接，不访问真实平台。"""
+
+    def test_console_bundle_is_served_under_fxbot(self) -> None:
+        app = create_app(Settings())
+        with TestClient(app) as client:
+            response = client.get("/fxbot")
+            self.assertEqual(response.status_code, 200)
+            self.assertIn("FxBot 控制台", response.text)
+            match = re.search(r'src="([^"]+\.js)"', response.text)
+            self.assertIsNotNone(match)
+            asset_url = match.group(1)
+            self.assertTrue(asset_url.startswith("/fxbot/assets/"))
+            self.assertEqual(client.get(asset_url).status_code, 200)
 
     def test_v12_has_independent_platform_namespace_and_action_identity(self) -> None:
         app = create_app(Settings("test-only"))

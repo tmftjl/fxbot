@@ -36,6 +36,8 @@ SYSTEM_DEFAULTS = {
         "persona": "小鱼",
         "provider": "",
         "providers": {},
+        "vendors": {},
+        "models": {},
         "max_context_size": 30,
         "max_private_context_size": 60,
         "message_receive": {
@@ -575,6 +577,51 @@ def validate_system_config(data: dict[str, Any]) -> None:
     providers = chat.get("providers", {})
     if not isinstance(providers, dict) or any(not isinstance(value, dict) for value in providers.values()):
         raise ValueError("chat.providers 必须是 Provider 配置对象映射")
+
+    vendors = chat.get("vendors", {})
+    if not isinstance(vendors, dict) or any(not isinstance(value, dict) for value in vendors.values()):
+        raise ValueError("chat.vendors 必须是厂商配置对象映射")
+    for vendor_name, vendor in vendors.items():
+        for key in ("type", "base_url", "api_key"):
+            if key in vendor and not isinstance(vendor[key], str):
+                raise ValueError(f"chat.vendors.{vendor_name}.{key} 必须是字符串")
+
+    models = chat.get("models", {})
+    if not isinstance(models, dict) or any(not isinstance(value, dict) for value in models.values()):
+        raise ValueError("chat.models 必须是模型配置对象映射")
+    for model_name, model in models.items():
+        vendor_name = model.get("vendor")
+        if not isinstance(vendor_name, str) or vendor_name not in vendors:
+            raise ValueError(f"chat.models.{model_name}.vendor 引用了不存在的厂商：{vendor_name}")
+        if not isinstance(model.get("model"), str) or not model["model"].strip():
+            raise ValueError(f"chat.models.{model_name}.model 不能为空")
+        capability = model.get("provider_type")
+        if capability not in {"chat", "embedding", "stt", "tts"}:
+            raise ValueError(f"chat.models.{model_name}.provider_type 必须是 chat、embedding、stt 或 tts")
+        timeout = model.get("timeout", 60)
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout <= 600:
+            raise ValueError(f"chat.models.{model_name}.timeout 需在 0-600 之间")
+        if capability == "embedding":
+            if "embedding_dim" in model and (
+                isinstance(model["embedding_dim"], bool)
+                or not isinstance(model["embedding_dim"], int)
+                or not 1 <= model["embedding_dim"] <= 65536
+            ):
+                raise ValueError(f"chat.models.{model_name}.embedding_dim 需在 1-65536 之间")
+            if "embed_batch_limit" in model and (
+                isinstance(model["embed_batch_limit"], bool)
+                or not isinstance(model["embed_batch_limit"], int)
+                or not 1 <= model["embed_batch_limit"] <= 2048
+            ):
+                raise ValueError(f"chat.models.{model_name}.embed_batch_limit 需在 1-2048 之间")
+        if capability == "tts" and "voice" in model and not isinstance(model["voice"], str):
+            raise ValueError(f"chat.models.{model_name}.voice 必须是字符串")
+
+    from ..chat.providers.layout import resolve_provider_configs
+
+    providers = resolve_provider_configs(
+        {"providers": providers, "vendors": vendors, "models": models}
+    )
 
     def validate_provider(name: Any, field: str, capability: str) -> None:
         """校验非空引用存在且能力匹配，空值保留自动选择语义。"""

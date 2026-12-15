@@ -245,7 +245,3 @@ async def runtime_self_check() -> dict[str, Any]:
 async def get_config() -> dict[str, Any]:
     return await _respond(memory_admin.get_config())
 
-
-@router.put("/config")
-async def update_config(payload: dict[str, Any]) -> dict[str, Any]:
-    return await _respond(memory_admin.update_config(payload=payload))

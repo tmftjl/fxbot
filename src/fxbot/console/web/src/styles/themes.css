@@ -1,0 +1,846 @@
+/* Dashboard surfaces adapted from gsuid_hub (GPL-3.0). */
+.glass-card-grid { margin-block: -12px; padding-block: 12px; }
+.glass-card-flat {
+  position: relative;
+  isolation: isolate;
+  min-width: 0;
+  border: 1px solid hsl(var(--border) / 0.4);
+  border-radius: var(--radius);
+  background: hsl(var(--card) / 0.6);
+}
+.tab-segment-row {
+  box-shadow: 0 2px 6px hsl(0 0% 0% / 0.04), 0 8px 20px -4px hsl(0 0% 0% / 0.1);
+}
+[data-style='solid'] .glass-card-flat { background: hsl(var(--card)); }
+[data-style='glassmorphism'] .glass-card-flat { backdrop-filter: blur(9px); }
+[data-style='luminous'] .glass-card-flat { backdrop-filter: blur(14px) saturate(190%); }
+[data-style='liquid'] .glass-card-flat { backdrop-filter: blur(12px) saturate(180%); }
+
+[data-style] .glass-card,
+[data-style] .glass-sidebar {
+  --lg-refract: initial;
+}
+
+[data-style='solid'] .app-background {
+  background: hsl(var(--background));
+  background-image: var(--theme-wallpaper, none);
+}
+
+[data-style] .app-background {
+  background-size: cover;
+  background-position: center;
+}
+
+[data-style='solid'] :is(.glass-card, .glass-sidebar) {
+  background: hsl(var(--card));
+  border-color: hsl(var(--border));
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  box-shadow: 0 1px 3px hsl(0 0% 0% / 0.08);
+}
+
+[data-style='glassmorphism'] .app-background {
+  background-image: var(--theme-wallpaper, none), linear-gradient(135deg, hsl(var(--primary) / 0.12), hsl(var(--background)));
+}
+
+[data-style='glassmorphism'] :is(.glass-card, .glass-sidebar) {
+  background: hsl(var(--card) / 0.7);
+  backdrop-filter: blur(18px) saturate(150%);
+  -webkit-backdrop-filter: blur(18px) saturate(150%);
+}
+
+[data-style='luminous'] .app-background {
+  background-image: var(--theme-wallpaper, none),
+    radial-gradient(ellipse at 12% 15%, hsl(var(--primary) / 0.16), transparent 55%),
+    radial-gradient(ellipse at 88% 85%, hsl(var(--accent) / 0.14), transparent 50%),
+    radial-gradient(circle at 50% 45%, hsl(var(--chart-2) / 0.08), transparent 65%);
+}
+
+[data-style='luminous'] :is(.glass-card, .glass-sidebar) {
+  background: hsl(var(--card) / 0.45);
+  border-color: hsl(0 0% 100% / 0.6);
+  backdrop-filter: blur(15px) saturate(190%) contrast(106%) brightness(105%);
+  -webkit-backdrop-filter: blur(15px) saturate(190%) contrast(106%) brightness(105%);
+  box-shadow: inset 0 1.5px 1.5px hsl(0 0% 100% / 0.7),
+    inset 1px 0 1.5px hsl(0 0% 100% / 0.25),
+    0 14px 38px -6px hsl(0 0% 0% / 0.14);
+}
+
+[data-style='luminous'] .glass-card::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  background: linear-gradient(125deg, hsl(0 0% 100% / 0.18), transparent 50%);
+  filter: url(#luminous-glass-refraction);
+}
+
+[data-style='liquid'] .app-background {
+  background-image: var(--theme-wallpaper, none),
+    radial-gradient(ellipse 85% 70% at 15% 10%, hsl(var(--primary) / 0.38), transparent 65%),
+    radial-gradient(ellipse 75% 60% at 88% 18%, rgb(0 210 255 / 0.3), transparent 62%),
+    radial-gradient(ellipse 90% 70% at 80% 85%, rgb(255 60 160 / 0.26), transparent 62%),
+    radial-gradient(ellipse 60% 55% at 28% 78%, rgb(255 190 70 / 0.24), transparent 65%);
+}
+
+[data-style='liquid'] :is(.glass-card, .glass-sidebar) {
+  background: hsl(var(--card) / 0.38);
+  border-color: hsl(0 0% 100% / 0.5);
+  backdrop-filter: var(--lg-refract,) blur(12px) saturate(180%);
+  -webkit-backdrop-filter: var(--lg-refract,) blur(12px) saturate(180%);
+  box-shadow: inset 0 1px 1px hsl(0 0% 100% / 0.85),
+    inset 0 -1px 1px hsl(0 0% 100% / 0.18),
+    inset 1px 0 2px rgb(255 100 180 / 0.18),
+    inset -1px 0 2px rgb(100 200 255 / 0.22),
+    0 8px 32px -8px hsl(0 0% 0% / 0.2);
+}
+
+.dark[data-style='luminous'] :is(.glass-card, .glass-sidebar),
+.dark[data-style='liquid'] :is(.glass-card, .glass-sidebar) {
+  background: hsl(var(--card) / 0.65);
+  border-color: hsl(0 0% 100% / 0.18);
+}
+
+/* ==========================================================================
+ * TabButtonGroup / 分段切换器（移植自 gsuid_hub index.css）
+ * 包含滑动选中胶囊、四套主题样式与液态玻璃 WebGL2 透镜层。
+ * ========================================================================== */
+:root {
+  --shadow-strength: 0.55;
+  --card-opacity: 0.25;
+  --blur-intensity: 12px;
+}
+
+[data-style='liquid'] {
+  --liquid-blur: calc(var(--blur-intensity, 12px) * var(--card-opacity, 0.55));
+  --lg-rim: linear-gradient(
+    to bottom right,
+    rgba(255, 255, 255, 0.95) 0%,
+    rgba(255, 255, 255, 0.28) 18%,
+    rgba(255, 255, 255, 0.05) 45%,
+    rgba(255, 255, 255, 0.05) 60%,
+    rgba(255, 255, 255, 0.3) 85%,
+    rgba(255, 255, 255, 0.75) 100%
+  );
+  --lg-blur-fn: blur(var(--liquid-blur, 8px));
+  --lg-vibrancy: saturate(1.8) brightness(1.05);
+  --lg-filter: var(--lg-blur-fn) var(--lg-vibrancy);
+  --lg-edge: 0 0 0 0.5px hsl(0 0% 0% / 0.07);
+  --lg-shadow:
+    var(--lg-edge), 0 1px 3px hsl(0 0% 0% / calc(0.05 * var(--shadow-strength))),
+    0 10px 30px -10px hsl(0 0% 0% / calc(0.16 * var(--shadow-strength)));
+  --lg-inner:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.35), inset 0 0 0 0.5px rgba(255, 255, 255, 0.08);
+  --lg-sheen: linear-gradient(180deg, rgba(255, 255, 255, 0.1) 0%, rgba(255, 255, 255, 0) 38%);
+  --lg-fringe: linear-gradient(
+    to bottom right,
+    rgba(110, 190, 255, 0.5) 0%,
+    rgba(110, 190, 255, 0) 40%,
+    rgba(255, 130, 180, 0) 60%,
+    rgba(255, 130, 180, 0.4) 100%
+  );
+}
+
+.dark[data-style='liquid'],
+.dark [data-style='liquid'],
+[data-style='liquid'] .dark {
+  --lg-fringe: linear-gradient(
+    to bottom right,
+    rgba(110, 190, 255, 0.28) 0%,
+    rgba(110, 190, 255, 0) 40%,
+    rgba(255, 130, 180, 0) 60%,
+    rgba(255, 130, 180, 0.22) 100%
+  );
+  --lg-rim: linear-gradient(
+    to bottom right,
+    rgba(255, 255, 255, 0.45) 0%,
+    rgba(255, 255, 255, 0.16) 18%,
+    rgba(255, 255, 255, 0.03) 45%,
+    rgba(255, 255, 255, 0.03) 60%,
+    rgba(255, 255, 255, 0.14) 85%,
+    rgba(255, 255, 255, 0.35) 100%
+  );
+  --lg-vibrancy: saturate(1.6) brightness(0.95);
+  --lg-edge: 0 0 0 0.5px hsl(0 0% 0% / 0.45);
+  --lg-shadow:
+    var(--lg-edge), 0 1px 3px hsl(0 0% 0% / calc(0.3 * var(--shadow-strength))),
+    0 12px 34px -10px hsl(0 0% 0% / calc(0.5 * var(--shadow-strength)));
+  --lg-inner:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.16), inset 0 0 0 0.5px rgba(255, 255, 255, 0.05);
+  --lg-sheen: linear-gradient(180deg, rgba(255, 255, 255, 0.05) 0%, rgba(255, 255, 255, 0) 38%);
+}
+
+[data-style='liquid'] * {
+  --lg-refract: initial;
+}
+
+:where(.glass-card-flat, .tab-segment-row) {
+  position: relative;
+  z-index: 0;
+}
+
+.tab-segment-row::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  pointer-events: none;
+}
+
+/* ---- 主题外壳 ---- */
+[data-style='glassmorphism'] .tab-segment-row {
+  background: transparent !important;
+  border: 1px solid hsl(var(--border) / 0.4);
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+.dark[data-style='glassmorphism'] .tab-segment-row,
+.dark [data-style='glassmorphism'] .tab-segment-row,
+[data-style='glassmorphism'] .dark .tab-segment-row {
+  border-color: hsl(var(--border) / 0.3);
+}
+
+[data-style='glassmorphism'] .tab-segment-row::before {
+  background: hsl(var(--card) / var(--card-opacity, 0.25));
+  backdrop-filter: blur(var(--blur-intensity, 12px));
+  -webkit-backdrop-filter: blur(var(--blur-intensity, 12px));
+}
+
+.dark[data-style='glassmorphism'] .tab-segment-row::before,
+.dark [data-style='glassmorphism'] .tab-segment-row::before,
+[data-style='glassmorphism'] .dark .tab-segment-row::before {
+  background: hsl(var(--card) / var(--card-opacity, 0.2));
+}
+
+[data-style='glassmorphism']
+  :is(.glass-card, [role='dialog'], [role='alertdialog'])
+  .tab-segment-row::before {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+[data-style='luminous'] .tab-segment-row {
+  z-index: 0;
+  background: transparent !important;
+  border: 1px solid rgba(255, 255, 255, 0.45) !important;
+  box-shadow:
+    var(--tw-ring-offset-shadow, 0 0 #0000),
+    var(--tw-ring-shadow, 0 0 #0000),
+    inset 0 1.5px 1px 0 rgba(255, 255, 255, 0.65),
+    inset 1px 0 1.5px 0 rgba(255, 255, 255, 0.25),
+    inset -1px 0 1.5px 0 rgba(255, 255, 255, 0.15),
+    inset 0 -1.5px 1.5px 0 rgba(255, 255, 255, 0.12),
+    0 3px 12px -2px hsl(var(--primary) / calc(0.08 * var(--shadow-strength))),
+    0 14px 38px -6px hsl(0 0% 0% / calc(0.14 * var(--shadow-strength))) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+.dark[data-style='luminous'] .tab-segment-row,
+.dark [data-style='luminous'] .tab-segment-row,
+[data-style='luminous'] .dark .tab-segment-row {
+  border: 1px solid rgba(255, 255, 255, 0.16) !important;
+  box-shadow:
+    var(--tw-ring-offset-shadow, 0 0 #0000),
+    var(--tw-ring-shadow, 0 0 #0000),
+    inset 0 1.5px 1px 0 rgba(255, 255, 255, 0.35),
+    inset 1px 0 1.5px 0 rgba(255, 255, 255, 0.12),
+    inset -1px 0 1.5px 0 rgba(255, 255, 255, 0.08),
+    inset 0 -1.5px 1.5px 0 rgba(255, 255, 255, 0.06),
+    0 4px 18px -2px hsl(var(--primary) / calc(0.18 * var(--shadow-strength))),
+    0 16px 44px -8px hsl(0 0% 0% / calc(0.38 * var(--shadow-strength))) !important;
+}
+
+[data-style='luminous'] .tab-segment-row::before {
+  background: hsl(var(--card) / var(--card-opacity, 0.22)) !important;
+  backdrop-filter: blur(calc(var(--blur-intensity, 12px) * 1.2)) saturate(190%) contrast(106%)
+    brightness(105%) !important;
+  -webkit-backdrop-filter: blur(calc(var(--blur-intensity, 12px) * 1.2)) saturate(190%)
+    contrast(106%) brightness(105%) !important;
+}
+
+.dark[data-style='luminous'] .tab-segment-row::before,
+.dark [data-style='luminous'] .tab-segment-row::before,
+[data-style='luminous'] .dark .tab-segment-row::before {
+  background: hsl(var(--card) / var(--card-opacity, 0.22)) !important;
+  backdrop-filter: blur(calc(var(--blur-intensity, 12px) * 1.25)) saturate(180%) contrast(108%)
+    brightness(112%) !important;
+  -webkit-backdrop-filter: blur(calc(var(--blur-intensity, 12px) * 1.25)) saturate(180%)
+    contrast(108%) brightness(112%) !important;
+}
+
+[data-style='luminous'] .tab-segment-row::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  pointer-events: none;
+  background:
+    radial-gradient(circle at 20% 15%, hsl(var(--primary) / 0.08) 0%, transparent 45%),
+    linear-gradient(
+      135deg,
+      rgba(255, 255, 255, 0.08) 0%,
+      transparent 35%,
+      rgba(255, 255, 255, 0.02) 65%,
+      rgba(255, 255, 255, 0.06) 100%
+    );
+  opacity: 0.85;
+}
+
+html[data-style='liquid'] .tab-segment-row {
+  z-index: 0;
+  background: transparent !important;
+  border: 1px solid transparent !important;
+  box-shadow:
+    var(--tw-ring-offset-shadow, 0 0 #0000),
+    var(--tw-ring-shadow, 0 0 #0000),
+    var(--lg-inner),
+    var(--lg-shadow) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+html[data-style='liquid'] .tab-segment-row::before,
+html.dark[data-style='liquid'] .tab-segment-row::before,
+html .dark [data-style='liquid'] .tab-segment-row::before,
+html [data-style='liquid'] .dark .tab-segment-row::before {
+  background: var(--lg-sheen), hsl(var(--card) / var(--card-opacity, 0.25)) !important;
+  backdrop-filter: var(--lg-refract,) var(--lg-blur-fn) var(--lg-vibrancy) !important;
+  -webkit-backdrop-filter: var(--lg-refract,) var(--lg-blur-fn) var(--lg-vibrancy) !important;
+}
+
+[data-style='solid'] .tab-segment-row {
+  background: transparent !important;
+  border: 1px solid hsl(var(--border));
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+[data-style='solid'] .tab-segment-row::before {
+  background: hsl(var(--card) / var(--card-opacity, 1)) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* 液态主题下外壳不能挂 backdrop-filter，否则里面的透镜采样不到页面 */
+[data-style='liquid'] .tab-segment-row,
+.dark[data-style='liquid'] .tab-segment-row,
+.dark [data-style='liquid'] .tab-segment-row {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+[data-style='liquid'] .tab-segment-row > button,
+[data-style='liquid'] .tab-segment-row > div,
+[data-style='luminous'] .tab-segment-row > button,
+[data-style='luminous'] .tab-segment-row > div,
+[data-style='glassmorphism'] .tab-segment-row > button,
+[data-style='glassmorphism'] .tab-segment-row > div,
+[data-style='solid'] .tab-segment-row > button,
+[data-style='solid'] .tab-segment-row > div {
+  position: relative;
+  z-index: 1;
+}
+
+/* ---- 滑动选中胶囊 ---- */
+.liquid-segment-thumb {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 0;
+  pointer-events: none;
+  transform-origin: center center;
+  border-radius: calc(var(--radius) - 2px);
+  background: rgba(255, 255, 255, 0.22);
+  border: 1px solid rgba(255, 255, 255, 0.72);
+  box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.9);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+[data-style='luminous'] .liquid-segment-thumb {
+  background: hsl(var(--primary) / 0.18);
+  border: 1px solid rgba(255, 255, 255, 0.78);
+  box-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.92),
+    0 6px 16px -6px hsl(var(--primary) / 0.45);
+}
+
+.dark[data-style='luminous'] .liquid-segment-thumb,
+.dark [data-style='luminous'] .liquid-segment-thumb {
+  background: hsl(var(--primary) / 0.32);
+  border-color: rgba(255, 255, 255, 0.34);
+  box-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.4),
+    0 6px 16px -6px hsl(0 0% 0% / 0.35);
+}
+
+.dark .liquid-segment-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-color: rgba(255, 255, 255, 0.32);
+  box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.45);
+}
+
+[data-style='glassmorphism'] .tab-segment-row button.bg-primary,
+[data-style='glassmorphism'] .tab-segment-row div.bg-primary,
+[data-style='solid'] .tab-segment-row button.bg-primary,
+[data-style='solid'] .tab-segment-row div.bg-primary,
+[data-style='luminous'] .tab-segment-row button.bg-primary,
+[data-style='luminous'] .tab-segment-row div.bg-primary {
+  background: transparent !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+}
+
+[data-style='glassmorphism'] .tab-segment-row button.bg-primary,
+[data-style='glassmorphism'] .tab-segment-row div.bg-primary,
+[data-style='glassmorphism'] .tab-segment-row button.bg-primary *,
+[data-style='glassmorphism'] .tab-segment-row div.bg-primary *,
+.dark[data-style='glassmorphism'] .tab-segment-row button.bg-primary,
+.dark [data-style='glassmorphism'] .tab-segment-row button.bg-primary,
+.dark[data-style='glassmorphism'] .tab-segment-row div.bg-primary,
+.dark [data-style='glassmorphism'] .tab-segment-row div.bg-primary,
+.dark[data-style='glassmorphism'] .tab-segment-row button.bg-primary *,
+.dark [data-style='glassmorphism'] .tab-segment-row button.bg-primary *,
+.dark[data-style='glassmorphism'] .tab-segment-row div.bg-primary *,
+.dark [data-style='glassmorphism'] .tab-segment-row div.bg-primary * {
+  color: hsl(var(--primary-foreground)) !important;
+  font-weight: 500 !important;
+  text-shadow: none !important;
+}
+
+[data-style='solid'] .tab-segment-row button.bg-primary,
+[data-style='solid'] .tab-segment-row div.bg-primary,
+[data-style='solid'] .tab-segment-row button.bg-primary *,
+[data-style='solid'] .tab-segment-row div.bg-primary * {
+  color: hsl(var(--primary-foreground)) !important;
+}
+
+:is([data-style='liquid'], [data-style='luminous']) .tab-segment-row button.bg-primary,
+:is([data-style='liquid'], [data-style='luminous']) .tab-segment-row div.bg-primary,
+:is([data-style='liquid'], [data-style='luminous']) .tab-segment-row button.bg-primary *,
+:is([data-style='liquid'], [data-style='luminous']) .tab-segment-row div.bg-primary * {
+  color: #000000 !important;
+  font-weight: 600 !important;
+  text-shadow: 0 1px 0 rgba(255, 255, 255, 0.75) !important;
+}
+
+:is(.dark[data-style='liquid'], .dark[data-style='luminous'])
+  .tab-segment-row
+  button.bg-primary,
+:is(.dark[data-style='liquid'], .dark[data-style='luminous'])
+  .tab-segment-row
+  div.bg-primary,
+:is(.dark[data-style='liquid'], .dark[data-style='luminous'])
+  .tab-segment-row
+  button.bg-primary
+  *,
+:is(.dark[data-style='liquid'], .dark[data-style='luminous'])
+  .tab-segment-row
+  div.bg-primary
+  *,
+.dark :is([data-style='liquid'], [data-style='luminous']) .tab-segment-row button.bg-primary,
+.dark :is([data-style='liquid'], [data-style='luminous']) .tab-segment-row div.bg-primary,
+.dark :is([data-style='liquid'], [data-style='luminous']) .tab-segment-row button.bg-primary *,
+.dark :is([data-style='liquid'], [data-style='luminous']) .tab-segment-row div.bg-primary * {
+  color: #ffffff !important;
+  font-weight: 600 !important;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8) !important;
+}
+
+/* 毛玻璃主题选中胶囊 */
+[data-style='glassmorphism'] .tab-segment-row > .liquid-segment-thumb {
+  background: hsl(var(--primary)) !important;
+  border: 1px solid rgba(255, 255, 255, 0.35) !important;
+  box-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.45),
+    0 4px 14px -2px hsl(var(--primary) / calc(0.32 * var(--shadow-strength, 1))) !important;
+  backdrop-filter: blur(var(--blur-intensity, 16px)) saturate(160%) !important;
+  -webkit-backdrop-filter: blur(var(--blur-intensity, 16px)) saturate(160%) !important;
+}
+
+.dark[data-style='glassmorphism'] .tab-segment-row > .liquid-segment-thumb,
+.dark [data-style='glassmorphism'] .tab-segment-row > .liquid-segment-thumb {
+  background: hsl(var(--primary)) !important;
+  border: 1px solid rgba(255, 255, 255, 0.7) !important;
+  box-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.9),
+    0 2px 10px 0 rgba(0, 0, 0, 0.25),
+    0 0 18px -2px hsl(var(--primary) / 0.45) !important;
+  backdrop-filter: blur(var(--blur-intensity, 16px)) saturate(160%) !important;
+  -webkit-backdrop-filter: blur(var(--blur-intensity, 16px)) !important;
+}
+
+/* 光感玻璃选中胶囊 */
+[data-style='luminous'] .tab-segment-row > .liquid-segment-thumb {
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.75) 0%,
+    hsl(var(--primary) / 0.12) 50%,
+    rgba(255, 255, 255, 0.15) 100%
+  ) !important;
+  border: 1px solid rgba(255, 255, 255, 0.75) !important;
+  box-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.65),
+    0 0 20px 2px hsl(var(--primary) / 0.28),
+    0 4px 14px -2px rgba(0, 0, 0, 0.1),
+    inset 0 1.5px 1px 0 rgba(255, 255, 255, 0.95),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.5),
+    inset 0 -1.5px 1px 0 rgba(255, 255, 255, 0.4),
+    inset 0 0 16px 2px hsl(var(--primary) / 0.18) !important;
+  backdrop-filter: blur(16px) saturate(180%) contrast(115%) brightness(1.05) !important;
+  -webkit-backdrop-filter: blur(16px) saturate(180%) contrast(115%) brightness(1.05) !important;
+}
+
+.dark[data-style='luminous'] .tab-segment-row > .liquid-segment-thumb,
+.dark [data-style='luminous'] .tab-segment-row > .liquid-segment-thumb {
+  background: linear-gradient(
+    180deg,
+    hsl(var(--primary) / 0.32) 0%,
+    hsl(var(--primary) / 0.12) 60%,
+    rgba(255, 255, 255, 0.02) 100%
+  ) !important;
+  border: 1px solid rgba(255, 255, 255, 0.38) !important;
+  box-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.32),
+    0 0 24px 3px hsl(var(--primary) / 0.45),
+    0 8px 24px -2px rgba(0, 0, 0, 0.5),
+    inset 0 1.5px 1px 0 rgba(255, 255, 255, 0.95),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.28),
+    inset 0 -1.5px 1px 0 rgba(255, 255, 255, 0.25),
+    inset 0 0 20px 2px hsl(var(--primary) / 0.28) !important;
+  backdrop-filter: blur(16px) saturate(190%) contrast(115%) brightness(1.08) !important;
+  -webkit-backdrop-filter: blur(16px) saturate(190%) contrast(115%) brightness(1.08) !important;
+}
+
+/* 液态玻璃选中胶囊：静息、抬起、暗色 */
+[data-style='liquid'] :is(.tab-segment-row, .mobile-floating-tabbar) > .liquid-segment-thumb {
+  background: rgba(255, 255, 255, 0.55) !important;
+  border: 1px solid transparent !important;
+  box-shadow:
+    var(--lg-edge),
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.5),
+    0 1px 3px rgba(0, 0, 0, 0.06),
+    0 4px 12px -4px rgba(0, 0, 0, 0.1) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  transition:
+    background 0.2s ease,
+    box-shadow 0.2s ease !important;
+}
+
+[data-style='liquid'] :is(.tab-segment-row, .mobile-floating-tabbar) > .liquid-segment-thumb::after {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  z-index: -1;
+  padding: 1px;
+  border-radius: inherit;
+  background: var(--lg-fringe), var(--lg-rim);
+  pointer-events: none;
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  mask-composite: exclude;
+}
+
+.dark[data-style='liquid'] :is(.tab-segment-row, .mobile-floating-tabbar) > .liquid-segment-thumb,
+.dark [data-style='liquid'] :is(.tab-segment-row, .mobile-floating-tabbar) > .liquid-segment-thumb {
+  background: rgba(255, 255, 255, 0.14) !important;
+  box-shadow:
+    var(--lg-edge),
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.24),
+    0 1px 3px rgba(0, 0, 0, 0.25),
+    0 4px 14px -4px rgba(0, 0, 0, 0.4) !important;
+}
+
+[data-style='liquid']
+  :is(.tab-segment-row, .mobile-floating-tabbar)
+  > .liquid-segment-thumb[data-lifted='true'] {
+  background: rgba(255, 255, 255, 0.08) !important;
+  box-shadow:
+    var(--lg-edge),
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.6),
+    0 4px 10px rgba(0, 0, 0, 0.1),
+    0 10px 24px -6px rgba(0, 0, 0, 0.16) !important;
+  backdrop-filter: blur(1px) saturate(1.6) brightness(1.08) !important;
+  -webkit-backdrop-filter: blur(1px) saturate(1.6) brightness(1.08) !important;
+}
+
+[data-style='liquid']
+  :is(.tab-segment-row, .mobile-floating-tabbar)
+  > .liquid-segment-thumb[data-lifted='true']::after {
+  filter: brightness(1.35);
+}
+
+.dark[data-style='liquid']
+  :is(.tab-segment-row, .mobile-floating-tabbar)
+  > .liquid-segment-thumb[data-lifted='true'],
+.dark
+  [data-style='liquid']
+  :is(.tab-segment-row, .mobile-floating-tabbar)
+  > .liquid-segment-thumb[data-lifted='true'] {
+  background: rgba(255, 255, 255, 0.04) !important;
+  box-shadow:
+    var(--lg-edge),
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.32),
+    0 4px 12px rgba(0, 0, 0, 0.3),
+    0 12px 28px -6px rgba(0, 0, 0, 0.5) !important;
+}
+
+[data-style='solid'] .tab-segment-row > .liquid-segment-thumb {
+  background: hsl(var(--primary)) !important;
+  border: 1px solid hsl(var(--primary)) !important;
+  box-shadow: 0 1px 3px 0 hsl(0 0% 0% / calc(0.12 * var(--shadow-strength, 1))) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* 分段外框改用内描边，避免 1px border 把内部选中块整体顶出空白边 */
+:is([data-style='solid'], [data-style='glassmorphism'], [data-style='luminous'])
+  .tab-segment-row {
+  border: 0 !important;
+  outline: 1px solid hsl(var(--border) / 0.45);
+  outline-offset: -1px;
+}
+
+/* 选中胶囊直接填满分段框，不保留圆角/内边距造成的外圈空白（外框负责裁切圆角） */
+:is([data-style='solid'], [data-style='glassmorphism'], [data-style='luminous'])
+  .tab-segment-row
+  > .liquid-segment-thumb {
+  border-radius: 0 !important;
+  border-width: 0 !important;
+}
+
+.dark[data-style='solid'] .tab-segment-row > .liquid-segment-thumb,
+.dark [data-style='solid'] .tab-segment-row > .liquid-segment-thumb {
+  background: hsl(var(--primary)) !important;
+  border: 1px solid hsl(var(--primary)) !important;
+  box-shadow: 0 4px 14px -2px hsl(var(--primary) / 0.35) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* ---- 液态玻璃 WebGL2 透镜层 ---- */
+html[data-style='liquid']
+  :is(.tab-segment-row, .mobile-floating-tabbar)[data-glass-lens-host] {
+  overflow: visible !important;
+  isolation: isolate;
+}
+
+html[data-style='liquid']
+  :is(.tab-segment-row, .mobile-floating-tabbar)
+  > .liquid-segment-thumb.liquid-glass-lens-layer,
+html.dark[data-style='liquid']
+  :is(.tab-segment-row, .mobile-floating-tabbar)
+  > .liquid-segment-thumb.liquid-glass-lens-layer {
+  inset: 0 !important;
+  width: auto !important;
+  height: auto !important;
+  z-index: auto !important;
+  background: transparent !important;
+  border: 0 !important;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  pointer-events: none !important;
+}
+
+html[data-style='liquid']
+  :is(.tab-segment-row, .mobile-floating-tabbar)
+  > .liquid-segment-thumb.liquid-glass-lens-layer::after {
+  display: none !important;
+}
+
+html[data-style='liquid'] .liquid-segment-thumb-pill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 0;
+  opacity: 0;
+  pointer-events: none;
+  border-radius: calc(var(--radius) - 2px);
+  background: rgba(255, 255, 255, 0.55);
+  border: 1px solid transparent;
+  box-shadow:
+    var(--lg-edge),
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.5),
+    0 1px 3px rgba(0, 0, 0, 0.06),
+    0 4px 12px -4px rgba(0, 0, 0, 0.1);
+}
+
+html[data-style='liquid'] .liquid-segment-thumb-pill::after {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  z-index: -1;
+  padding: 1px;
+  border-radius: inherit;
+  background: var(--lg-fringe), var(--lg-rim);
+  pointer-events: none;
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  mask-composite: exclude;
+}
+
+html.dark[data-style='liquid'] .liquid-segment-thumb-pill {
+  background: rgba(255, 255, 255, 0.16);
+  box-shadow:
+    var(--lg-edge),
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.28),
+    0 1px 3px rgba(0, 0, 0, 0.25),
+    0 4px 14px -4px rgba(0, 0, 0, 0.4);
+}
+
+html[data-style='liquid']
+  :is(.tab-segment-row, .mobile-floating-tabbar)[data-glass-traveling]
+  :is(button, div):is([data-segment-active='true'], [data-active='true']),
+html[data-style='liquid']
+  :is(.tab-segment-row, .mobile-floating-tabbar)[data-glass-traveling]
+  :is(button, div):is([data-segment-active='true'], [data-active='true'])
+  *:not(.text-white):not([class*='text-white']),
+html.dark[data-style='liquid']
+  :is(.tab-segment-row, .mobile-floating-tabbar)[data-glass-traveling]
+  :is(button, div):is([data-segment-active='true'], [data-active='true']),
+html.dark[data-style='liquid']
+  :is(.tab-segment-row, .mobile-floating-tabbar)[data-glass-traveling]
+  :is(button, div):is([data-segment-active='true'], [data-active='true'])
+  *:not(.text-white):not([class*='text-white']) {
+  color: hsl(var(--muted-foreground)) !important;
+  text-shadow: none !important;
+  transition: none !important;
+}
+
+/* ---- 分段组窄屏填充与自身滚动 ---- */
+@media (max-width: 767px) {
+  .tab-segment-fill {
+    display: flex;
+    width: 100%;
+    max-width: 100%;
+  }
+
+  :has(> .tab-segment-fill):not(:has(> :not(.tab-segment-fill))) {
+    width: 100%;
+    max-width: 100%;
+  }
+
+  .tab-segment-fill > .tab-segment-row {
+    display: flex;
+    width: 100%;
+    max-width: 100%;
+  }
+
+  .tab-segment-fill
+    > .tab-segment-row:not(.tab-segment-single-row):has(> :nth-child(5))
+    > *:not(.liquid-segment-thumb) {
+    flex: 1 1 calc(50% - 0.25rem);
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .tab-segment-fill > .tab-segment-row:not(.tab-segment-single-row):not(:has(> :nth-child(5))) {
+    flex-wrap: nowrap;
+  }
+
+  .tab-segment-fill
+    > .tab-segment-row:not(.tab-segment-single-row):not(:has(> :nth-child(5)))
+    > *:not(.liquid-segment-thumb) {
+    flex: 1 1 auto;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .tab-segment-fill > .tab-segment-row > button,
+  .tab-segment-fill > .tab-segment-row > div {
+    flex: 1 1 auto;
+    width: auto;
+    max-width: 100%;
+    min-width: min(100%, max-content);
+    justify-content: center;
+  }
+}
+
+@media (max-width: 1023px) {
+  .tab-segment-fill-lg {
+    display: flex;
+    width: 100%;
+    max-width: 100%;
+  }
+
+  :has(> .tab-segment-fill-lg):not(:has(> :not(.tab-segment-fill-lg))) {
+    width: 100%;
+    max-width: 100%;
+  }
+
+  .tab-segment-fill-lg > .tab-segment-row {
+    display: flex;
+    width: 100%;
+    max-width: 100%;
+  }
+}
+
+@media (max-width: 1279px) {
+  .tab-segment-fill-xl {
+    display: flex;
+    width: 100%;
+    max-width: 100%;
+  }
+
+  :has(> .tab-segment-fill-xl):not(:has(> :not(.tab-segment-fill-xl))) {
+    width: 100%;
+    max-width: 100%;
+  }
+
+  .tab-segment-fill-xl > .tab-segment-row {
+    display: flex;
+    width: 100%;
+    max-width: 100%;
+  }
+}
+
+/* 弹层兜底（gsuid_hub 的 glass-float） */
+.glass-float {
+  position: relative;
+  background: hsl(var(--popover) / 0.96);
+  border: 1px solid hsl(var(--border) / 0.6);
+  border-radius: var(--radius);
+  box-shadow: 0 12px 32px -8px hsl(0 0% 0% / 0.22);
+  backdrop-filter: blur(16px) saturate(150%);
+  -webkit-backdrop-filter: blur(16px) saturate(150%);
+}
+
+.dark .glass-float {
+  background: hsl(var(--popover) / 0.94);
+  box-shadow: 0 16px 40px -8px hsl(0 0% 0% / 0.55);
+}
+
+/* 液态主题：选中/悬停按钮底交给滑动胶囊，按钮本身保持透明 */
+[data-style='liquid'] .tab-segment-row button:not(.bg-primary):hover {
+  background: rgba(255, 255, 255, 0.12) !important;
+  color: hsl(var(--foreground)) !important;
+}
+
+.dark[data-style='liquid'] .tab-segment-row button:not(.bg-primary):hover,
+.dark [data-style='liquid'] .tab-segment-row button:not(.bg-primary):hover {
+  background: rgba(255, 255, 255, 0.07) !important;
+}
+
+[data-style='liquid'] .tab-segment-row button.bg-primary,
+[data-style='liquid'] .tab-segment-row div.bg-primary {
+  background: transparent !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+}

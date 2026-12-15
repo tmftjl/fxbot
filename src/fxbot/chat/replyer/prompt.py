@@ -18,6 +18,7 @@ from ..work_schedule import work_life_prompt
 from ..group_identity import group_identity_prompt
 from ..context_summary import SUMMARY_HEADER
 from ..message_context import render_message, message_metadata
+from ..persona_knowledge import persona_knowledge_block
 from ..message_receive.reactions import reaction_block
 
 MAX_CURRENT_CHARS = 4000
@@ -346,6 +347,10 @@ def build_persona_text(
         persona_text = f"{persona_text}\n\n{routine}"
     if identity := group_identity_prompt(request):
         persona_text = f"{persona_text}\n\n{identity}"
+    # 知识库只注入回复提示词，规划器仍保持精简。检索失败返回空串，不阻断聊天。
+    if not (request.metadata.get("planner_loop") and not request.metadata.get("planner_reply")):
+        if request.text and (knowledge := persona_knowledge_block(effective_persona, request.text)):
+            persona_text = f"{persona_text}\n\n{knowledge}"
     scene = (
         f"当前是群聊，群 ID：{request.group_id}。按消息来源区分发言人。"
         if request.is_group

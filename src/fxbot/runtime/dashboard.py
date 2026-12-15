@@ -1,0 +1,120 @@
+"""消息看板查询：按 gsuid_hub Dashboard 的指标和序列契约提供真实数据。"""
+
+from __future__ import annotations
+
+from datetime import date, timedelta
+from urllib.parse import quote, unquote
+
+from .stats_store import StatsStore, day_bounds, day_of
+from ..utils.tz import today_str
+
+
+def bot_key(platform: str, bot_id: str) -> str:
+    return f"{quote(platform, safe='')}:{quote(bot_id, safe='')}"
+
+
+def _scope(bot_id: str) -> tuple[str, list[str]]:
+    if bot_id == "all":
+        return "", []
+    parts = bot_id.split(":")
+    if len(parts) != 2 or not all(parts):
+        raise ValueError("Bot 标识无效")
+    return " AND platform=? AND bot_id=?", [unquote(part) for part in parts]
+
+
+def query_dashboard(store: StatsStore, section: str, bot_id: str = "all", day: str = "", days: int = 60,
+                    command_routes: frozenset[str] = frozenset()):
+    today = date.fromisoformat(today_str())
+    scope, params = _scope(bot_id)
+    with store.database.read() as connection:
+        if section == "bots":
+            rows = connection.execute(
+                "SELECT DISTINCT platform,bot_id FROM stats_event WHERE platform!='' AND bot_id!='' ORDER BY platform,bot_id"
+            ).fetchall()
+            return [{"id": "all", "name": "汇总"}, *[
+                {"id": bot_key(row["platform"], row["bot_id"]), "name": f"{row['bot_id']} · {row['platform']}"}
+                for row in rows
+            ]]
+        count = max(1, min(days, 90)) if section == "counts" else 30
+        first = today - timedelta(days=count - 1)
+        if section in {"daily", "group", "personal"}:
+            first = date.fromisoformat(day)
+            last = first
+        else:
+            last = today
+        start, end = day_bounds(first.isoformat(), last.isoformat())
+        rows = connection.execute(
+            "SELECT ts,platform,bot_id,kind,target_id,user_id,event_type,route,command,media_type,success,error "
+            "FROM stats_event WHERE ts>=? AND ts<?" + scope + " ORDER BY ts,id",
+            [start, end, *params],
+        ).fetchall()
+        if section == "metrics":
+            def active(start_day: date, end_day: date, groups: bool = False) -> set[tuple[str, str]]:
+                lo, hi = day_bounds(start_day.isoformat(), end_day.isoformat())
+                return {
+                    (row["platform"], row["target_id"] if groups else row["user_id"])
+                    for row in connection.execute(
+                        "SELECT platform,target_id,user_id,kind FROM stats_event "
+                        "WHERE event_type='message_received' AND ts>=? AND ts<?" + scope,
+                        [lo, hi, *params],
+                    ) if (row["kind"] == "group" if groups else bool(row["user_id"]))
+                }
+            daily = active(today, today)
+            monthly = active(first, today)
+            yesterday = active(today - timedelta(days=1), today - timedelta(days=1))
+            dag = len(active(today, today, True))
+            mag = len(active(first, today, True))
+            lo, hi = day_bounds(today.isoformat(), today.isoformat())
+            new_users = connection.execute(
+                "SELECT COUNT(*) FROM (SELECT platform,user_id,MIN(first_seen) AS first_seen "
+                "FROM dashboard_user_first_seen WHERE 1=1" + scope +
+                " GROUP BY platform,user_id HAVING MIN(first_seen)>=? AND MIN(first_seen)<?)", [*params, lo, hi],
+            ).fetchone()[0]
+            return {
+                "dau": len(daily), "dag": dag, "mau": len(monthly), "mag": mag,
+                "retention": f"{len(daily & yesterday) / len(yesterday) * 100:.1f}%" if yesterday else "0%",
+                "newUsers": new_users, "churnedUsers": len(yesterday - daily),
+                "dauMauRatio": f"{len(daily) / len(monthly) * 100:.2f}" if monthly else "0",
+                "dagMagRatio": f"{dag / mag * 100:.2f}" if mag else "0",
+            }
+        daily_rows: dict[str, dict] = {}
+        for offset in range((last - first).days + 1):
+            label = (first + timedelta(days=offset)).isoformat()
+            daily_rows[label] = {"date": label, "sentCommands": 0, "receivedCommands": 0,
+                                 "commandCalls": 0, "imageGenerated": 0, "users": set(), "groups": set()}
+        commands: dict[str, int] = {}
+        triggers: dict[str, dict] = {}
+        for row in rows:
+            bucket = daily_rows[day_of(row["ts"])]
+            if row["event_type"] == "message_received":
+                bucket["receivedCommands"] += 1
+                if row["user_id"]:
+                    bucket["users"].add((row["platform"], row["user_id"]))
+                if row["kind"] == "group":
+                    bucket["groups"].add((row["platform"], row["target_id"]))
+            elif row["event_type"] == "send" and row["success"]:
+                bucket["sentCommands"] += 1
+                bucket["imageGenerated"] += row["media_type"].split(",").count("image")
+            elif (row["event_type"] == "route_result" and row["command"] and row["route"] in command_routes
+                  and row["error"] != "denied"):
+                name = row["command"] or row["route"]
+                bucket["commandCalls"] += 1
+                commands[name] = commands.get(name, 0) + 1
+                id_key = "group" if section == "group" else "user"
+                identity = row["target_id"] if id_key == "group" else row["user_id"]
+                if section == "group" and row["kind"] != "group":
+                    continue
+                if identity:
+                    identity = f"{row['platform']}:{identity}"
+                    item = triggers.setdefault(identity, {id_key: identity})
+                    item[name] = item.get(name, 0) + 1
+        if section == "daily":
+            return [{"command": key, "count": value} for key, value in sorted(commands.items(), key=lambda item: (-item[1], item[0]))]
+        if section in {"group", "personal"}:
+            return list(triggers.values())
+        if section == "counts":
+            return [{"date": item["date"], "count": item["commandCalls"]} for item in daily_rows.values()]
+        if section == "users":
+            return [{"date": item["date"], "users": len(item["users"]), "groups": len(item["groups"])} for item in daily_rows.values()]
+        return [{key: item[key] for key in ("date", "sentCommands", "receivedCommands", "commandCalls", "imageGenerated")}
+                for item in daily_rows.values()]

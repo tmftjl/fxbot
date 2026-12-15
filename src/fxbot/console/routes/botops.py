@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import json
 import time
@@ -10,7 +11,9 @@ import socket
 import asyncio
 import secrets
 import binascii
+import tempfile
 import ipaddress
+import threading
 import contextlib
 from io import BytesIO
 from typing import Any
@@ -45,13 +48,15 @@ media_router = APIRouter(prefix="/botops", tags=["fxbot-botops-media"], dependen
 # WebSocket 在握手阶段用查询参数鉴权，不经过 HTTP Bearer 依赖。
 ws_router = APIRouter(prefix="/botops", tags=["fxbot-botops-ws"])
 
-MAX_IMAGES = 3
+MAX_IMAGES = 9
 MAX_IMAGE_BYTES = 32 * 1024 * 1024
 MAX_PROXY_BYTES = 32 * 1024 * 1024
 MAX_VIDEOS = 1
 MAX_VIDEO_BYTES = 30 * 1024 * 1024
 MAX_VOICES = 1
 MAX_VOICE_BYTES = 10 * 1024 * 1024
+MAX_FILES = 1
+MAX_FILE_BYTES = 30 * 1024 * 1024
 MAX_MUTE_SECONDS = 30 * 24 * 3600
 _media_slots = asyncio.Semaphore(4)
 MEDIA_NAME = re.compile(
@@ -166,8 +171,11 @@ def _find_bot(request: Request, platform: str, bot_id: str):
 
 def _capabilities(bot: Any) -> dict[str, bool]:
     """按客户端实际提供的方法决定按钮是否可用。"""
+    capabilities = getattr(bot, "capabilities", None)
     return {
         "send": callable(getattr(bot, "send", None)),
+        # 只有平台显式注册 FileSender 时才开放普通文件发送。
+        "file": capabilities is not None and Capability.FILE in capabilities,
         "list_groups": callable(getattr(bot, "get_groups", None)),
         "leave": callable(getattr(bot, "leave_group", None)),
         "manage": callable(getattr(bot, "ban", None)) and callable(getattr(bot, "kick", None)),
@@ -202,6 +210,34 @@ def _translate(error: Exception, action: str) -> HTTPException:
         return HTTPException(status_code=400, detail=detail)
     logger.opt(exception=error).error("[BotOps] {}失败", action)
     return HTTPException(status_code=502, detail=f"{action}失败，请稍后再试")
+
+
+def _record_botops_send(
+    bot: Any,
+    target: SessionTarget,
+    message: Message,
+    *,
+    result: Any = None,
+    success: bool = True,
+    error: str = "",
+) -> None:
+    """控制台发送的统计补充；成功发送由 Application 记录器统一记录。"""
+    try:
+        from ...runtime.stats_collect import record_send
+
+        record_send(bot, target, message, result=result, success=success, error=error)
+    except Exception:
+        logger.opt(exception=True).debug("[BotOps] 记录发送统计失败，已忽略")
+
+
+def _record_botops_ws(event_type: str, platform: str = "", bot_id: str = "", error: str = "") -> None:
+    """记录控制台 WebSocket 生命周期；统计故障不影响连接。"""
+    try:
+        from ...runtime.stats_collect import record_ws_event
+
+        record_ws_event(platform, bot_id, event_type, success=not error, error=error)
+    except Exception:
+        logger.opt(exception=True).debug("[BotOps] 记录 WS 统计失败，已忽略")
 
 
 def _images(values: object) -> list[bytes]:
@@ -257,6 +293,56 @@ def _decode_files(
             raise HTTPException(status_code=400, detail=f"{label}不是有效的 base64") from None
         if not data:
             continue
+        if len(data) > max_bytes:
+            raise HTTPException(status_code=400, detail=f"单个{label}不能超过 {max_bytes // 1024 // 1024}MB")
+        result.append((data, name))
+    return result
+
+
+def _safe_file_name(value: object) -> str:
+    """普通文件名必须是单段、无控制字符且可展示；不接受路径。"""
+    name = value.strip() if isinstance(value, str) else ""
+    if not name:
+        raise HTTPException(status_code=400, detail="文件缺少文件名")
+    if len(name) > 128:
+        raise HTTPException(status_code=400, detail="文件名不能超过 128 个字符")
+    if name in {".", ".."} or any(char in name for char in ("/", "\\", "\x00")):
+        raise HTTPException(status_code=400, detail="文件名不能包含路径")
+    if any(ord(char) < 32 for char in name):
+        raise HTTPException(status_code=400, detail="文件名包含控制字符")
+    return name
+
+
+def _decode_upload_files(
+    values: object, limit: int, max_bytes: int, label: str,
+) -> list[tuple[bytes, str]]:
+    """普通文件上传：严格 base64、非空文件名与内容，每条独立校验。"""
+    if values is None:
+        return []
+    if not isinstance(values, list):
+        raise HTTPException(status_code=400, detail=f"{label}必须是数组")
+    if len(values) > limit:
+        raise HTTPException(status_code=400, detail=f"最多发送 {limit} 个{label}")
+    result: list[tuple[bytes, str]] = []
+    for item in values:
+        if not isinstance(item, dict):
+            raise HTTPException(status_code=400, detail=f"{label}必须是 {{data,name}}")
+        name = _safe_file_name(item.get("name"))
+        raw = item.get("data")
+        text = raw.strip() if isinstance(raw, str) else ""
+        if not text:
+            raise HTTPException(status_code=400, detail=f"{label}内容为空")
+        if text.startswith("data:"):
+            header, separator, payload = text.partition(",")
+            if not separator or "base64" not in header.lower():
+                raise HTTPException(status_code=400, detail=f"{label}不是有效的 data URL")
+            text = payload
+        try:
+            data = base64.b64decode(text, validate=True)
+        except (binascii.Error, ValueError):
+            raise HTTPException(status_code=400, detail=f"{label}不是有效的 base64") from None
+        if not data:
+            raise HTTPException(status_code=400, detail=f"{label}内容为空")
         if len(data) > max_bytes:
             raise HTTPException(status_code=400, detail=f"单个{label}不能超过 {max_bytes // 1024 // 1024}MB")
         result.append((data, name))
@@ -472,6 +558,209 @@ async def list_privates(request: Request, platform: str, bot_id: str) -> dict[st
     return {"privates": await asyncio.to_thread(store.privates, platform, bot_id)}
 
 
+_SESSION_SNAPSHOTS: dict[str, dict[str, Any]] = {}
+_SESSION_LOCK = threading.Lock()
+_SESSION_SNAPSHOT_TTL = 600.0
+_SESSION_SNAPSHOT_LIMIT = 64
+
+
+def _session_fingerprint(platform: str, bot_id: str, kind: str, query_text: str) -> str:
+    """cursor 绑定完整筛选条件；任一条件变化都必须重新从第一页加载。"""
+    raw = json.dumps([platform, bot_id, kind, query_text], ensure_ascii=False, separators=(",", ":"))
+    return sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _encode_session_cursor(snapshot_id: str, offset: int) -> str:
+    raw = json.dumps({"v": 1, "s": snapshot_id, "o": offset}, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _decode_session_cursor(cursor: str) -> tuple[str, int]:
+    try:
+        raw = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4))
+        payload = json.loads(raw)
+    except (ValueError, TypeError, binascii.Error):
+        raise HTTPException(status_code=409, detail="会话列表游标已失效，请从第一页重新加载") from None
+    if not isinstance(payload, dict) or payload.get("v") != 1:
+        raise HTTPException(status_code=409, detail="会话列表游标已失效，请从第一页重新加载")
+    snapshot_id, offset = payload.get("s"), payload.get("o")
+    if not isinstance(snapshot_id, str) or not snapshot_id or type(offset) is not int or offset < 0:
+        raise HTTPException(status_code=409, detail="会话列表游标已失效，请从第一页重新加载")
+    return snapshot_id, offset
+
+
+def _store_session_snapshot(items: list[dict[str, Any]], fingerprint: str) -> str:
+    snapshot_id = secrets.token_urlsafe(18)
+    now = time.monotonic()
+    with _SESSION_LOCK:
+        for key, value in list(_SESSION_SNAPSHOTS.items()):
+            if now - value["created"] > _SESSION_SNAPSHOT_TTL:
+                _SESSION_SNAPSHOTS.pop(key, None)
+        while len(_SESSION_SNAPSHOTS) >= _SESSION_SNAPSHOT_LIMIT:
+            _SESSION_SNAPSHOTS.pop(next(iter(_SESSION_SNAPSHOTS)))
+        _SESSION_SNAPSHOTS[snapshot_id] = {
+            "items": items,
+            "fingerprint": fingerprint,
+            "created": now,
+        }
+    return snapshot_id
+
+
+def _load_session_snapshot(snapshot_id: str) -> dict[str, Any]:
+    now = time.monotonic()
+    with _SESSION_LOCK:
+        snapshot = _SESSION_SNAPSHOTS.get(snapshot_id)
+        if snapshot is not None and now - snapshot["created"] > _SESSION_SNAPSHOT_TTL:
+            _SESSION_SNAPSHOTS.pop(snapshot_id, None)
+            snapshot = None
+        return snapshot
+
+
+def _session_avatar(platform: str, kind: str, target_id: str, token: str) -> str:
+    """OneBot 的数字目标可以复用 QQ 头像；QQ 官方 openid 不拼第三方地址。"""
+    if not token or not target_id.isdigit() or not platform.startswith("onebot"):
+        return ""
+    source = (
+        f"https://p.qlogo.cn/gh/{target_id}/{target_id}/640/"
+        if kind == "group"
+        else f"https://q1.qlogo.cn/g?b=qq&nk={target_id}&s=640"
+    )
+    return f"/fxbot/botops/proxy?src={quote(source, safe='')}&token={token}"
+
+
+def _session_item(
+    platform: str,
+    bot_id: str,
+    kind: str,
+    target_id: str,
+    meta: dict[str, Any],
+    summary: dict[str, Any],
+    token: str,
+) -> dict[str, Any]:
+    name = str(meta.get("name") or summary.get("name") or target_id)
+    last_time = max(int(meta.get("last_seen") or 0), int(summary.get("last_time") or 0))
+    return {
+        "key": SessionTarget(platform, bot_id, kind, target_id).key(),
+        "platform": platform,
+        "bot_id": bot_id,
+        "kind": kind,
+        "target_id": target_id,
+        "name": name,
+        "avatar": _session_avatar(platform, kind, target_id, token),
+        "pinned": bool(meta.get("pinned")),
+        "last_time": last_time,
+        "last_preview": str(summary.get("last_preview") or ""),
+        "message_count": int(summary.get("message_count") or 0),
+    }
+
+
+async def _session_items(
+    request: Request, platform: str, bot_id: str, kind: str, query_text: str,
+) -> list[dict[str, Any]]:
+    """合并落库目标、历史摘要、QQ 群目录与私聊目标，再服务端搜索排序。"""
+    kinds = ["group", "private"] if kind == "all" else [kind]
+    runtime = runtime_for(request)
+    store = runtime.bot_ops
+    token = get_console_token()
+    targets: dict[tuple[str, str], dict[str, Any]] = {}
+    for current in kinds:
+        for row in await asyncio.to_thread(store.targets, platform, bot_id, current):
+            targets[(current, str(row["target_id"]))] = {
+                "name": str(row.get("name") or ""),
+                "last_seen": int(row.get("last_seen") or 0),
+                "pinned": bool(row.get("pinned")),
+            }
+    summaries = await asyncio.to_thread(runtime.history.summaries, platform, bot_id)
+    for (summary_kind, target_id), _summary in summaries.items():
+        if summary_kind in kinds:
+            targets.setdefault(
+                (summary_kind, target_id),
+                {"name": "", "last_seen": 0, "pinned": False},
+            )
+    if "group" in kinds and platform == "qq":
+        bot = next(
+            (
+                candidate for candidate in runtime.application.bots
+                if (candidate.platform, candidate.bot_id) == (platform, bot_id)
+            ),
+            None,
+        )
+        if bot is not None and callable(getattr(bot, "get_groups", None)):
+            try:
+                live = await asyncio.wait_for(bot.get_groups(), timeout=5)
+            except Exception:
+                logger.opt(exception=True).warning("[BotOps] 读取 QQ 群目录失败: {}", bot_id)
+                live = []
+            for item in live:
+                if not isinstance(item, dict):
+                    continue
+                target_id = str(item.get("group_id") or "")
+                if not target_id:
+                    continue
+                meta = targets.setdefault(
+                    ("group", target_id), {"name": "", "last_seen": 0, "pinned": False}
+                )
+                name = str(item.get("group_name") or "")
+                if name:
+                    meta["name"] = name
+    search = query_text.strip().casefold()
+    items: list[dict[str, Any]] = []
+    for (current_kind, target_id), meta in targets.items():
+        summary = summaries.get((current_kind, target_id), {})
+        name = str(meta.get("name") or summary.get("name") or target_id)
+        if search and search not in name.casefold() and search not in target_id.casefold():
+            continue
+        items.append(_session_item(platform, bot_id, current_kind, target_id, meta, summary, token))
+    items.sort(key=lambda item: (0 if item["pinned"] else 1, -item["last_time"], item["key"]))
+    return items
+
+
+@router.get("/sessions")
+async def list_sessions(
+    request: Request,
+    platform: str,
+    bot_id: str,
+    kind: str = "all",
+    q: str = "",
+    limit: int = 30,
+    cursor: str = "",
+) -> dict[str, Any]:
+    """会话分页：先筛选排序再分页，cursor 绑定筛选快照。
+
+    排序固定为 pinned DESC、last_time DESC、key ASC。快照只影响翻页顺序；
+    实时活动仍通过 WS activity/batch 更新已加载项，用户刷新后重新排序。
+    """
+    if not platform or not bot_id:
+        raise HTTPException(status_code=400, detail="缺少平台或 Bot")
+    if kind not in {"group", "private", "all"}:
+        raise HTTPException(status_code=400, detail="kind 必须是 group、private 或 all")
+    limit = max(1, min(int(limit), 100))
+    query_text = q.strip()
+    fingerprint = _session_fingerprint(platform, bot_id, kind, query_text)
+    if cursor:
+        snapshot_id, offset = _decode_session_cursor(cursor)
+        snapshot = _load_session_snapshot(snapshot_id)
+        if snapshot is None or snapshot["fingerprint"] != fingerprint:
+            raise HTTPException(status_code=409, detail="会话列表游标已失效，请从第一页重新加载")
+        items = snapshot["items"]
+        total = len(items)
+        if offset > total:
+            raise HTTPException(status_code=409, detail="会话列表游标已失效，请从第一页重新加载")
+    else:
+        items = await _session_items(request, platform, bot_id, kind, query_text)
+        total = len(items)
+        offset = 0
+        snapshot_id = _store_session_snapshot(items, fingerprint)
+    page = items[offset:offset + limit]
+    has_more = offset + len(page) < total
+    return {
+        "items": page,
+        "total": total,
+        "has_more": has_more,
+        "next_cursor": _encode_session_cursor(snapshot_id, offset + len(page)) if has_more else None,
+    }
+
+
 @router.get("/forward")
 async def read_forward(request: Request, platform: str, bot_id: str, forward_id: str) -> dict[str, Any]:
     """按需展开 OneBot 合并转发；QQ 官方没有读取能力。"""
@@ -541,12 +830,80 @@ async def get_media(name: str, thumb: int = 0) -> FileResponse:
     return FileResponse(path)
 
 
+SEGMENT_MEDIA_TYPES = frozenset({"image", "video", "voice", "file"})
+
+
+def _legacy_segments(item: dict[str, Any], media: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """旧历史没有有序段；按引用、提及、文本、媒体、转发摘要展示。"""
+    result: list[dict[str, Any]] = []
+    reply = item.get("reply")
+    if isinstance(reply, dict):
+        segment: dict[str, Any] = {"type": "reply"}
+        for key in ("message_id", "text", "user_name"):
+            if reply.get(key) not in (None, ""):
+                segment[key] = str(reply[key])
+        if len(segment) > 1:
+            result.append(segment)
+    for mention in item.get("mentions") or ():
+        if not isinstance(mention, dict):
+            continue
+        user_id = str(mention.get("user_id") or "")
+        if user_id:
+            result.append(
+                {"type": "mention", "user_id": user_id,
+                 "name": str(mention.get("name") or user_id)}
+            )
+    text = str(item.get("text") or "")
+    if text:
+        result.append({"type": "text", "text": text})
+    result.extend(media)
+    if item.get("forward"):
+        segment = {"type": "forward"}
+        forward_id = item.get("forward_id")
+        if isinstance(forward_id, str) and forward_id:
+            segment["id"] = forward_id
+        result.append(segment)
+    return result
+
+
+def _client_segments(
+    item: dict[str, Any], media: list[dict[str, Any]], token: str,
+) -> list[dict[str, Any]]:
+    """在响应边界把新 segments 或旧字段统一成最终 MsgSeg 列表。"""
+    raw = item.get("segments")
+    if not isinstance(raw, list) or not raw:
+        return _legacy_segments(item, media)
+    result: list[dict[str, Any]] = []
+    for segment in raw:
+        if not isinstance(segment, dict):
+            continue
+        kind = str(segment.get("type") or "")
+        if kind in SEGMENT_MEDIA_TYPES:
+            entry = _media_entry(segment, token)
+            if entry is not None:
+                result.append(entry)
+        elif kind in {"text", "markdown", "mention", "reply", "face", "forward"}:
+            result.append(dict(segment))
+        elif kind == "card":
+            content = dict(segment.get("content") or {})
+            if content.get("pic_url"):
+                content["pic_url"] = f"/fxbot/botops/proxy?src={quote(content['pic_url'], safe='')}&token={token}"
+            result.append({"type": "card", "content": content})
+    return result
+
+
 def _client_message(item: dict[str, Any], bot: Any, token: str) -> dict[str, Any]:
-    data = {key: value for key, value in item.items() if key != "media"}
-    data["media"] = [
+    """HTTP 与 WS 共用的消息序列化：保留旧字段，新增 segments/can_recall。"""
+    data = {key: value for key, value in item.items() if key not in {"media", "segments"}}
+    media = [
         entry for value in item.get("media", []) if (entry := _media_entry(value, token))
     ]
+    data["media"] = media
+    data["segments"] = _client_segments(item, media, token)
     data["can_recall"] = bool(bot is not None and _can_recall(bot, item))
+    if data.get("message_id") == "":
+        data["message_id"] = None
+    data["timestamp"] = int(item.get("created_at") or 0)
     return data
 
 
@@ -560,6 +917,7 @@ async def botops_ws(websocket: WebSocket, token: str = "") -> None:
         await websocket.close(code=1008)
         return
     await websocket.accept()
+    _record_botops_ws("connected")
     services = websocket.app.state.services
     store = services.history
     online = services.application.bots
@@ -573,6 +931,7 @@ async def botops_ws(websocket: WebSocket, token: str = "") -> None:
     activity_task = asyncio.create_task(activity_queue.get())
     snapshot = asyncio.create_task(asyncio.to_thread(store.activities))
     pending_resync = False
+    ws_error = ""
 
     try:
         while True:
@@ -681,9 +1040,15 @@ async def botops_ws(websocket: WebSocket, token: str = "") -> None:
                     await websocket.send_json({"type": "batch", **identity,
                                                "data": [_client_message(value, bot, token) for value in batch]})
                 queue_task = asyncio.create_task(queue.get()) if queue is not None else None
-    except (WebSocketDisconnect, RuntimeError):
+    except RuntimeError as error:
+        ws_error = str(error) or "WebSocket 连接异常"
+    except WebSocketDisconnect:
         pass
     finally:
+        platform, bot_id = (
+            (subscription[0], subscription[1]) if subscription is not None else ("", "")
+        )
+        _record_botops_ws("error" if ws_error else "disconnected", platform, bot_id, ws_error)
         receive.cancel()
         activity_task.cancel()
         if snapshot is not None:
@@ -734,18 +1099,36 @@ async def list_messages(
     before_id: int | None = None,
     after_id: int | None = None,
 ) -> dict[str, Any]:
-    """读取记录到的最新消息，供控制台展示和撤回。"""
+    """读取记录到的最新消息，供控制台展示和撤回。
+
+    - 默认/`before_id`：按 id 倒序返回，`has_more` 表示还有更早消息，
+      `next_before` 是继续向上翻的游标（无更早消息时为 null）。
+    - `after_id`：从游标之后按 id 正序取最早的一页，再倒序返回；`has_more`
+      表示还有更新的消息，继续用本页最大 id 作为 `after_id`；`next_before` 为 null。
+    - `before_id` 与 `after_id` 不能同时使用；`cursor` 始终是会话同步 revision。
+    """
     if kind not in {"group", "private"}:
         raise HTTPException(status_code=400, detail="kind 必须是 group 或 private")
+    if before_id is not None and after_id is not None:
+        raise HTTPException(status_code=400, detail="before_id 和 after_id 不能同时使用")
     history = runtime_for(request).history
     count = max(1, min(int(limit), 200))
+    ascending = after_id is not None
     started = time.perf_counter()
     items, cursor, cached = await asyncio.to_thread(
-        history.page, (platform, bot_id, kind, group_id), count + 1, before_id, after_id,
+        history.page,
+        (platform, bot_id, kind, group_id),
+        count + 1,
+        before_id,
+        after_id,
+        ascending=ascending,
     )
     read_ms = (time.perf_counter() - started) * 1000
     has_more = len(items) > count
     items = items[:count]
+    if ascending:
+        items.reverse()
+    next_before = items[-1]["id"] if items and has_more and not ascending else None
     bot = next(
         (
             candidate
@@ -754,23 +1137,14 @@ async def list_messages(
         ),
         None,
     )
-    token = get_console_token()
-    for item in items:
-        item["can_recall"] = bool(bot is not None and _can_recall(bot, item))
-        raw = item.get("media") or "[]"
-        try:
-            media = json.loads(raw) if isinstance(raw, str) else raw
-        except ValueError:
-            media = []
-        item["media"] = [entry for value in media if (entry := _media_entry(value, token))]
-    next_before = items[-1]["id"] if items and has_more else None
+    serialized = [_client_message(item, bot, get_console_token()) for item in items]
     total_ms = (time.perf_counter() - started) * 1000
     source = "cache" if cached else "sqlite"
     response.headers["Server-Timing"] = f'history;dur={read_ms:.1f};desc="{source}", total;dur={total_ms:.1f}'
     if total_ms >= 250:
         logger.debug("[BotOps] 消息读取 {}:{} target={} cache={} read={:.1f}ms total={:.1f}ms",
                      platform, bot_id, group_id, cached, read_ms, total_ms)
-    return {"items": items, "next_before": next_before, "has_more": has_more, "cursor": cursor}
+    return {"items": serialized, "next_before": next_before, "has_more": has_more, "cursor": cursor}
 
 
 @router.get("/changes")
@@ -789,12 +1163,45 @@ async def message_changes(request: Request, platform: str, bot_id: str, target_i
 
 @router.post("/send")
 async def send_message(request: Request, payload: dict[str, Any]) -> dict[str, Any]:
-    """向群或私聊发送文本、图片、视频或语音。"""
+    """向群或私聊发送文本、图片、视频、语音或单个普通文件。"""
     platform = str(payload.get("platform") or "")
     bot_id = str(payload.get("bot_id") or "")
     target_type = str(payload.get("target_type") or "group")
     target_id = str(payload.get("target_id") or "").strip()
     text = str(payload.get("text") or "").strip()
+    mode = payload.get("mode", "plain")
+    if not isinstance(mode, str) or mode not in {"plain", "markdown", "card", "rich"}:
+        raise HTTPException(400, "未知消息模式")
+    markdown = payload.get("markdown", "")
+    if not isinstance(markdown, str):
+        raise HTTPException(400, "Markdown 正文必须是字符串")
+    card: dict[str, str] = {}
+    if mode == "card":
+        raw_card = payload.get("card")
+        if not isinstance(raw_card, dict) or raw_card.get("type") != "tuwen" or not isinstance(raw_card.get("content"), dict):
+            raise HTTPException(400, "Card 必须是 tuwen 图文卡片")
+        for key, value in raw_card["content"].items():
+            if key not in {"title", "description", "pic_url", "url"} or not isinstance(value, str):
+                raise HTTPException(400, "图文卡片字段无效")
+            if len(value) > 8000:
+                raise HTTPException(400, "卡片单个字段不能超过 8000 字符")
+            if value.strip():
+                card[key] = value.strip()
+        if not card:
+            raise HTTPException(400, "Card 至少填写一个字段")
+        for key in ("pic_url", "url"):
+            if card.get(key):
+                parsed = urlparse(card[key])
+                if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
+                    raise HTTPException(400, "卡片图片和跳转链接必须是无凭证的 HTTP(S) 地址")
+    if len(markdown) > 32000:
+        raise HTTPException(400, "Markdown 正文不能超过 32000 字符")
+    if markdown and mode != "markdown":
+        raise HTTPException(400, "Markdown 正文只能用于 MD消息模式")
+    if payload.get("card") is not None and mode != "card":
+        raise HTTPException(400, "卡片只能用于 Card 模式")
+    if mode == "markdown" and text:
+        raise HTTPException(400, "MD消息模式请使用 markdown 字段")
     reply_to = str(payload.get("reply_to") or "").strip()
     raw_mentions = payload.get("mentions") or []
     mentions: list[dict[str, str]] = []
@@ -809,26 +1216,76 @@ async def send_message(request: Request, payload: dict[str, Any]) -> dict[str, A
     images = _images(payload.get("images"))
     videos = _decode_files(payload.get("videos"), MAX_VIDEOS, MAX_VIDEO_BYTES, "视频", "video.mp4")
     voices = _decode_files(payload.get("voices"), MAX_VOICES, MAX_VOICE_BYTES, "语音", "voice.ogg")
+    files = _decode_upload_files(payload.get("files"), MAX_FILES, MAX_FILE_BYTES, "文件")
     if target_type not in {"group", "private"}:
         raise HTTPException(status_code=400, detail="target_type 必须是 group 或 private")
     if not target_id:
         raise HTTPException(status_code=400, detail="缺少发送目标")
-    if not text and not images and not videos and not voices and not mentions and not reply_to:
+    if mode == "card" and (text or markdown or images or videos or voices or files):
+        raise HTTPException(400, "Card 模式不能混发正文或附件")
+    if mode == "rich" and not (images or videos or voices or files):
+        raise HTTPException(400, "富媒体模式请选择文件")
+    if files and (text or markdown or card or images or videos or voices or mentions or reply_to):
+        raise HTTPException(status_code=400, detail="第一版普通文件不能与其他内容同时发送")
+    if not text and not markdown.strip() and not card and not images and not videos and not voices and not mentions and not reply_to and not files:
         raise HTTPException(status_code=400, detail="消息不能为空")
     bot = _find_bot(request, platform, bot_id)
     target = SessionTarget(platform, bot_id, target_type, target_id)
+    if files:
+        capabilities = getattr(bot, "capabilities", None)
+        if capabilities is None or Capability.FILE not in capabilities:
+            raise HTTPException(status_code=409, detail="当前 Bot 不支持发送普通文件")
+        data, name = files[0]
+        suffix = Path(name).suffix[:16]
+        handle, temp_name = tempfile.mkstemp(prefix="fxbot-botops-", suffix=suffix)
+        stats_message = Message([MessageSegment("file", {"name": name})])
+        try:
+            with os.fdopen(handle, "wb") as stream:
+                stream.write(data)
+            result = await capabilities.require(Capability.FILE).send_file(
+                target, Path(temp_name), name
+            )
+        except Exception as error:
+            _record_botops_send(bot, target, stats_message, success=False, error=str(error))
+            raise _translate(error, "发送文件") from error
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(temp_name)
+        _record_botops_send(bot, target, stats_message, result=result)
+        history = runtime_for(request).history
+        try:
+            await history.record_outbound(
+                platform,
+                bot_id,
+                target_id,
+                kind=target_type,
+                message_id=_message_id(result),
+                text=f"[文件] {name}",
+                media=[{"type": "file", "src": "", "name": name}],
+                segments=[{"type": "file", "src": "", "name": name}],
+            )
+        except Exception:
+            logger.opt(exception=True).warning("[BotOps] 记录文件发送历史失败")
+        logger.info("[BotOps] {}:{} 发送文件到 {}:{}", platform, bot_id, target_type, target_id)
+        return {"ok": True, "message_id": _message_id(result)}
     segments: list[MessageSegment] = []
     if reply_to:
         segments.append(MessageSegment.reply(reply_to))
     segments.extend(MessageSegment.mention(item["user_id"], item["name"]) for item in mentions)
-    if text:
+    if mode == "card":
+        segments.append(MessageSegment("card", {"type": "tuwen", "content": card}))
+    elif mode == "markdown" and markdown.strip():
+        segments.append(MessageSegment("markdown", {"content": markdown}))
+    elif text:
         segments.append(MessageSegment.text(text))
     segments.extend(MessageSegment.image(data) for data in images)
     segments.extend(MessageSegment("video", {"file": data, "name": name}) for data, name in videos)
     segments.extend(MessageSegment("voice", {"file": data, "name": name}) for data, name in voices)
+    message = Message(segments)
     try:
-        result = await bot.send(target, Message(segments))
+        result = await bot.send(target, message)
     except Exception as error:
+        _record_botops_send(bot, target, message, success=False, error=str(error))
         raise _translate(error, "发送消息") from error
     message_id = _message_id(result)
     logger.info("[BotOps] {}:{} 发送消息到 {}:{}", platform, bot_id, target_type, target_id)

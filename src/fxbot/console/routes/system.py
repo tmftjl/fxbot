@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import time
+import asyncio
 import platform
 from typing import Any
 from collections import deque
+from importlib.metadata import PackageNotFoundError, version as package_version
 
-from fastapi import Depends, APIRouter
+from fastapi import Depends, Request, APIRouter
 
 from ..auth import bearer_auth
 
@@ -26,6 +28,14 @@ _last_network: tuple[float, int, int] | None = None
 
 def _percent(value: float | None) -> float | None:
     return round(float(value), 1) if value is not None else None
+
+
+def _app_version() -> str:
+    """返回 FxBot 包版本，供数据看板展示。"""
+    try:
+        return package_version("fxbot")
+    except PackageNotFoundError:
+        return ""
 
 
 @router.get("/status")
@@ -92,6 +102,7 @@ async def get_system_status() -> dict[str, Any]:
 
     return {
         "available": True,
+        "version": _app_version(),
         "cpu": {
             "percent": _percent(cpu_percent),
             "count": psutil.cpu_count(logical=True) or 0,
@@ -126,3 +137,32 @@ async def get_system_status() -> dict[str, Any]:
             "uptime": round(time.time() - psutil.boot_time(), 1),
         },
     }
+
+
+@router.get("/control")
+async def get_control_state(request: Request) -> dict[str, bool]:
+    """返回 Bot 收发是否被控制台暂停。"""
+    return {"paused": bool(getattr(request.app.state.runtime, "paused", False))}
+
+
+@router.post("/pause")
+async def pause_runtime(request: Request) -> dict[str, bool]:
+    """暂停 Bot 收发的路由分发；控制台和 HTTP 接口继续可用。"""
+    request.app.state.runtime.paused = True
+    return {"paused": True}
+
+
+@router.post("/resume")
+async def resume_runtime(request: Request) -> dict[str, bool]:
+    """恢复 Bot 收发的路由分发。"""
+    request.app.state.runtime.paused = False
+    return {"paused": False}
+
+
+@router.post("/restart")
+async def restart_runtime() -> dict[str, bool]:
+    """优雅退出并原地重新拉起 FxBot 进程。"""
+    from ...runtime.system_commands import request_restart
+
+    asyncio.get_running_loop().call_later(0.5, request_restart)
+    return {"ok": True, "restarting": True}

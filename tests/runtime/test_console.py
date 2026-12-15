@@ -45,7 +45,7 @@ class ConsoleTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(self.client.get(f"/fxbot/{path}").status_code, 401)
                 self.assertEqual(
-                    self.client.get(f"/fxbot/{path}", headers={"authorization": "Bearer wrong"}).status_code, 403
+                    self.client.get(f"/fxbot/{path}", headers={"authorization": "Bearer wrong"}).status_code, 401
                 )
                 self.assertEqual(self.client.get(f"/fxbot/{path}", headers=self.headers).status_code, 200)
 
@@ -185,13 +185,14 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(usage.json()["hours"], 24)
         self.assertIn("tasks", usage.json())
 
-    def test_persona_crud_and_knowledge_is_explicitly_disabled(self) -> None:
+    def test_persona_crud_and_knowledge_lifecycle(self) -> None:
         listed = self.client.get("/fxbot/ai_chat/personas", headers=self.headers)
         self.assertEqual(listed.status_code, 200)
         self.assertIn("default", listed.json())
         self.assertIsInstance(listed.json()["items"], dict)
 
         key = "console_test_persona"
+        self.client.delete(f"/fxbot/ai_chat/knowledge/{key}", headers=self.headers)
         created = self.client.post(
             "/fxbot/ai_chat/persona", headers=self.headers, json={"key": key, "desc": "测试人格"}
         )
@@ -199,12 +200,42 @@ class ConsoleTests(unittest.TestCase):
         self.assertIn(key, self.client.get("/fxbot/ai_chat/personas", headers=self.headers).json()["items"])
         updated = self.client.put(f"/fxbot/ai_chat/persona/{key}", headers=self.headers, json={"desc": "更新后"})
         self.assertEqual(updated.status_code, 200)
+
+        stats = self.client.get(f"/fxbot/ai_chat/knowledge/{key}/stats", headers=self.headers)
+        self.assertEqual(stats.status_code, 200)
+        self.assertEqual(stats.json(), {"persona_name": key, "count": 0})
+
+        imported = self.client.post(
+            f"/fxbot/ai_chat/knowledge/{key}/text",
+            headers=self.headers,
+            json={"text": "道馆等级提升需要挑战馆主并积累经验。", "source": "test"},
+        )
+        self.assertEqual(imported.status_code, 200, imported.text)
+        body = imported.json()
+        self.assertTrue(body["success"])
+        self.assertGreater(body["count"], 0)
+        self.assertEqual(
+            self.client.get(f"/fxbot/ai_chat/knowledge/{key}/stats", headers=self.headers).json()["count"],
+            body["count"],
+        )
+
+        missing = self.client.get("/fxbot/ai_chat/knowledge/no_such_persona/stats", headers=self.headers)
+        self.assertEqual(missing.status_code, 404)
+        empty = self.client.post(
+            f"/fxbot/ai_chat/knowledge/{key}/text", headers=self.headers, json={"text": ""}
+        )
+        self.assertEqual(empty.status_code, 400)
+
+        cleared = self.client.delete(f"/fxbot/ai_chat/knowledge/{key}", headers=self.headers)
+        self.assertEqual(cleared.status_code, 200, cleared.text)
+        self.assertTrue(cleared.json()["success"])
+        self.assertEqual(
+            self.client.get(f"/fxbot/ai_chat/knowledge/{key}/stats", headers=self.headers).json()["count"], 0
+        )
+
         deleted = self.client.delete(f"/fxbot/ai_chat/persona/{key}", headers=self.headers)
         self.assertEqual(deleted.status_code, 200)
         self.assertNotIn(key, self.client.get("/fxbot/ai_chat/personas", headers=self.headers).json()["items"])
-
-        stats = self.client.get(f"/fxbot/ai_chat/knowledge/{key}/stats", headers=self.headers)
-        self.assertEqual(stats.status_code, 501)
 
     def test_plugin_metadata_and_command_names_are_chinese(self) -> None:
         plugins = self.client.get("/fxbot/plugins", headers=self.headers)
@@ -338,7 +369,17 @@ class ConsoleTests(unittest.TestCase):
                 json={"group_ids": [*records, "missing"], "text": "notice"},
             )
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json(), {"sent": 0, "failed": 3})
+        body = response.json()
+        self.assertEqual(body["sent"], 0)
+        self.assertEqual(body["failed"], 3)
+        self.assertEqual(
+            body["items"],
+            [
+                {"group_id": "onebot11:100:group:1", "success": False, "error": "发送失败"},
+                {"group_id": "onebot11:200:group:2", "success": False, "error": "托管 Bot 不在线"},
+                {"group_id": "missing", "success": False, "error": "群记录不存在"},
+            ],
+        )
 
     def test_notify_sends_uploaded_images(self) -> None:
         sent: list[Message] = []
@@ -357,7 +398,12 @@ class ConsoleTests(unittest.TestCase):
                 json={"group_ids": [record.group_id], "text": "notice", "images": [image]},
             )
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json(), {"sent": 1, "failed": 0})
+        self.assertEqual(response.json()["sent"], 1)
+        self.assertEqual(response.json()["failed"], 0)
+        self.assertEqual(
+            response.json()["items"],
+            [{"group_id": record.group_id, "success": True, "error": None}],
+        )
         self.assertEqual([segment.type for segment in sent[0].segments], ["text", "image"])
         self.assertEqual(sent[0].segments[1].data["file"], b"png-bytes")
 

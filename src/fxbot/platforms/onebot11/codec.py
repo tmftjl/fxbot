@@ -261,6 +261,20 @@ def encode_message(message: Message) -> list[dict[str, Any]]:
             if not isinstance(data.get("file"), str) or not data["file"]:
                 raise ValueError("媒体段必须包含文件来源")
             kind = "record" if kind in {"audio", "voice"} else kind
+        elif kind == "markdown":
+            # OneBot V11 标准不定义 Markdown，按参考控制台语义发送正文文本。
+            kind, data = "text", {"text": str(raw["content"])}
+        elif kind == "card":
+            content = raw["content"]
+            kind = "json"
+            data = {"data": json.dumps({
+                "app": "com.tencent.structmsg", "view": "news", "ver": "0.0.0.1",
+                "prompt": content.get("title") or content.get("description") or "[图文卡片]",
+                "meta": {"news": {key: value for key, value in {
+                    "title": content.get("title"), "desc": content.get("description"),
+                    "preview": content.get("pic_url"), "jumpUrl": content.get("url"),
+                }.items() if value}}, "config": {"autosize": True},
+            }, ensure_ascii=False)}
         else:
             raise UnsupportedCapability("不支持此出站消息段")
         result.append({"type": kind, "data": data})

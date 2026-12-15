@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import asyncio
 from typing import Any
 from datetime import datetime, timezone, timedelta
 
@@ -13,12 +14,13 @@ from fastapi import Depends, Request, APIRouter, HTTPException
 from fxbot.core.errors import ActionFailed
 
 from ..auth import bearer_auth
-from ...core import Message, MessageSegment, SessionTarget
+from ...core import Message, SessionTarget, MessageSegment
 from ..dependencies import runtime_for
 from ...membership.guard import membership_guard
 from ...core.capabilities import Capability
 from ...membership.contact import renewal_contact_text, format_membership_expiry
 from ...membership.service import MembershipError, membership_service
+from ...runtime.membership_notify import NotifyTasks
 
 router = APIRouter(prefix="/membership", tags=["fxbot-membership"], dependencies=[Depends(bearer_auth)])
 
@@ -247,30 +249,102 @@ async def delete_group_record(group_id: str) -> dict[str, int]:
 
 
 @router.post("/notify")
-async def notify_groups(payload: dict[str, Any], request: Request) -> dict[str, int]:
-    """批量发送群通知。"""
-    group_ids = [str(item).strip() for item in payload.get("group_ids") or [] if str(item).strip()]
+async def notify_groups(payload: dict[str, Any], request: Request) -> dict[str, Any]:
+    """批量发送群通知；每个群独立返回结果，失败不自动重投。
+
+    通知只是发送动作，不修改会员状态（到期时间、状态、记录均保持原样）。
+    """
+    try:
+        task_id = NotifyTasks.task_id(payload.get("request_id"))
+    except ValueError:
+        raise HTTPException(400, "request_id 必须是 UUID") from None
+    raw_group_ids = payload.get("group_ids")
+    if not isinstance(raw_group_ids, list) or not all(isinstance(item, str) for item in raw_group_ids):
+        raise HTTPException(400, "group_ids 必须是群 ID 字符串数组")
+    group_ids = list(dict.fromkeys(item.strip() for item in raw_group_ids if item.strip()))
+    if len(group_ids) > 1000:
+        raise HTTPException(400, "单次通知最多 1000 个群")
     text = str(payload.get("text") or "").strip()
     if not group_ids:
         raise HTTPException(status_code=400, detail="群列表不能为空")
     images = _decode_notify_images(payload.get("images"))
     if not text and not images:
         raise HTTPException(status_code=400, detail="通知内容和图片不能同时为空")
-
-    sent = 0
-    failed = 0
-    for group_id in group_ids:
-        row = await membership_service.get_group(group_id)
-        if row is None:
-            failed += 1
-            continue
+    store = await _notify_store(request)
+    application = runtime_for(request).application
+    async def register() -> dict[str, Any]:
         try:
-            await _send_group_message(request, row, _notify_message(text, images))
-            sent += 1
-        except (HTTPException, ConnectionError, ActionFailed, TimeoutError):
-            logger.opt(exception=True).warning("会员通知发送失败")
-            failed += 1
-    return {"sent": sent, "failed": failed}
+            state, created = await asyncio.to_thread(store.start, task_id,
+                {"group_ids": group_ids, "text": text, "images": payload.get("images") or []}, group_ids)
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from None
+        if created:
+            task = application.spawn(
+                _send_notify_task(request, store, state, text, images), name=f"membership-notify:{task_id}"
+            )
+            store.active[task_id] = task
+            task.add_done_callback(lambda _task: store.active.pop(task_id, None))
+        return state
+    registration = application.spawn(register(), name=f"membership-notify-register:{task_id}")
+    return await asyncio.shield(registration)
+
+
+async def _notify_store(request: Request) -> NotifyTasks:
+    if not hasattr(request.app.state, "notify_store_lock"):
+        request.app.state.notify_store_lock = asyncio.Lock()
+    async with request.app.state.notify_store_lock:
+        if not hasattr(request.app.state, "notify_store"):
+            request.app.state.notify_store = await asyncio.to_thread(NotifyTasks)
+        return request.app.state.notify_store
+
+
+@router.get("/notify/{task_id}")
+async def get_notify_task(task_id: str, request: Request) -> dict[str, Any]:
+    try:
+        task_id = NotifyTasks.task_id(task_id)
+    except ValueError:
+        raise HTTPException(400, "任务 ID 无效") from None
+    store = await _notify_store(request)
+    state = await asyncio.to_thread(store.get, task_id)
+    if state is None:
+        raise HTTPException(404, "通知任务不存在")
+    return state
+
+
+async def _send_notify_task(request: Request, store: NotifyTasks, state: dict,
+                            text: str, images: list[bytes]) -> None:
+    try:
+        for item in state["items"]:
+            row = await membership_service.get_group(item["group_id"])
+            if row is None:
+                item.update(status="failed", error="群记录不存在")
+                await asyncio.to_thread(store.save, state)
+                continue
+            item["status"] = "sending"
+            await asyncio.to_thread(store.save, state)
+            try:
+                await _send_group_message(request, row, _notify_message(text, images))
+            except HTTPException as error:
+                item.update(status="failed" if error.status_code < 500 or error.status_code == 503 else "unknown",
+                            error=str(error.detail))
+            except ActionFailed:
+                item.update(status="failed", error="平台拒绝发送")
+            except (TimeoutError, ConnectionError):
+                item.update(status="unknown", error="网络中断或超时，请人工核对是否已送达")
+            except Exception:
+                logger.opt(exception=True).warning("[Membership] 通知发送结果未知")
+                item.update(status="unknown", error="发送结果未知，请人工核对")
+            else:
+                item.update(status="succeeded", success=True, error=None)
+            await asyncio.to_thread(store.save, state)
+    finally:
+        for item in state["items"]:
+            if item["status"] == "sending":
+                item.update(status="unknown", error="任务中断，发送结果需人工核对")
+            elif item["status"] == "pending":
+                item.update(status="failed", error="任务中断，尚未发送")
+        state["status"] = "completed"
+        await asyncio.shield(asyncio.to_thread(store.save, state))
 
 
 @router.post("/leave")
