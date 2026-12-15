@@ -266,6 +266,10 @@ def _chapters() -> list[dict[str, Any]]:
     return _load()[0].get("chapters") or []
 
 
+def _casinos() -> list[dict[str, Any]]:
+    return _load()[0].get("casinos") or []
+
+
 def _forms() -> dict[str, dict[str, Any]]:
     return _load()[0].get("forms") or {}
 
@@ -1571,6 +1575,352 @@ def group_capture_locations(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return result
 
 
+_FOSSIL_NAMES = {
+    "helix-fossil": "螺旋化石",
+    "dome-fossil": "贝壳化石",
+    "old-amber": "秘密琥珀",
+    "root-fossil": "根状化石",
+    "claw-fossil": "爪子化石",
+    "skull-fossil": "头盖化石",
+    "armor-fossil": "盾甲化石",
+    "cover-fossil": "背盖化石",
+    "plume-fossil": "羽毛化石",
+    "soul": "灵魂",
+    "axew-fang": "牙牙之牙",
+}
+_SPECIAL_ITEM_NAMES = {"silph-scope": "西尔佛检视镜"}
+
+
+def _special_item_name(key: str) -> str:
+    key = str(key or "")
+    return _FOSSIL_NAMES.get(key) or _SPECIAL_ITEM_NAMES.get(key) or item_name(key)
+
+
+def _special_row(
+    chapter: dict[str, Any],
+    chapter_name: str,
+    step: dict[str, Any],
+    condition: str,
+    method: str,
+    level: Any,
+    order: int,
+) -> dict[str, Any] | None:
+    translations = _translations()
+    raw_place = str(step.get("name") or "")
+    place = translations.get(raw_place, raw_place)
+    if not place:
+        return None
+    badge = ""
+    for other in chapter.get("steps") or []:
+        if str(other.get("kind")) == "gym" and other.get("badge"):
+            badge = _badge_label(other.get("badge"))
+            break
+    try:
+        numeric_level = int(level) if level is not None else None
+    except (TypeError, ValueError):
+        numeric_level = None
+    return {
+        "place": place,
+        "region": _region_key_name(str(chapter.get("reg") or "kanto")),
+        "chapter": chapter_name,
+        "chapter_index": int(chapter.get("index") or 0),
+        "badge": badge,
+        "conditions": [condition],
+        "chances": {},
+        "min_level": numeric_level,
+        "max_level": numeric_level,
+        "methods": [method],
+        "order": order,
+    }
+
+
+@lru_cache(maxsize=1)
+def _special_sources() -> dict[int, list[dict[str, Any]]]:
+    """剧情赠送、固定遭遇、交换复活、蛋等非野外获得方式。"""
+    translations = _translations()
+    result: dict[int, list[dict[str, Any]]] = {}
+
+    def add(species_id: Any, row: dict[str, Any] | None) -> None:
+        if row is None:
+            return
+        try:
+            key = int(species_id)
+        except (TypeError, ValueError):
+            return
+        if str(key) not in _species() and str(key) not in _forms():
+            return
+        result.setdefault(key, []).append(row)
+
+    for chapter in _chapters():
+        chapter_name = translations.get(str(chapter.get("name") or ""), str(chapter.get("name") or ""))
+        base_order = int(chapter.get("index") or 0) * 100
+        for step_index, step in enumerate(chapter.get("steps") or []):
+            kind = str(step.get("kind") or "")
+            order = base_order + step_index
+            if kind == "gift":
+                gift = step.get("gift") or {}
+                choices = gift.get("choices") or []
+                level = gift.get("level")
+                if choices:
+                    text = "剧情赠送"
+                    if len(choices) > 1:
+                        text += "（多选一）"
+                    if level is not None:
+                        text += f"，Lv.{level}"
+                    for sid in choices:
+                        add(sid, _special_row(chapter, chapter_name, step, text, "赠送", level, order))
+                for starter, value in (step.get("byStarter") or {}).items():
+                    if not isinstance(value, dict):
+                        continue
+                    sub = value.get("gift") or {}
+                    sub_level = sub.get("level")
+                    text = "根据初始宝可梦赠送"
+                    if sub_level is not None:
+                        text += f"，Lv.{sub_level}"
+                    for sid in sub.get("choices") or []:
+                        add(sid, _special_row(chapter, chapter_name, step, text, "赠送", sub_level, order))
+            elif kind == "static":
+                level = step.get("level")
+                extras: list[str] = []
+                if level is not None:
+                    extras.append(f"Lv.{level}")
+                if step.get("weather"):
+                    extras.append(WEATHER_NAMES.get(str(step["weather"]), str(step["weather"])))
+                for key_name, label in (("night", "夜晚"), ("day", "白天")):
+                    if step.get(key_name):
+                        extras.append(label)
+                skies = step.get("skies") or []
+                if skies:
+                    extras.append("/".join(WEATHER_NAMES.get(str(item), str(item)) for item in skies))
+                if step.get("needN") and step.get("needs"):
+                    extras.append(f"需先收集{step['needN']}个{_special_item_name(str(step['needs']))}")
+                condition = "固定遭遇" + ("，" + "，".join(extras) if extras else "")
+                species_id = step.get("id")
+                if isinstance(species_id, (int, float)):
+                    add(species_id, _special_row(chapter, chapter_name, step, condition, "固定", level, order))
+                reward = step.get("reward") or {}
+                for sid in reward.get("choices") or []:
+                    text = "剧情赠送"
+                    if reward.get("level") is not None:
+                        text += f"，Lv.{reward['level']}"
+                    add(sid, _special_row(chapter, chapter_name, step, text, "赠送", reward.get("level"), order))
+            elif kind == "trade":
+                level = step.get("level")
+                for pair in step.get("offers") or []:
+                    if not isinstance(pair, list) or len(pair) < 2:
+                        continue
+                    item, species_id = pair[0], pair[1]
+                    text = f"用{_special_item_name(str(item))}交换/复活"
+                    if level is not None:
+                        text += f"，Lv.{level}"
+                    add(species_id, _special_row(chapter, chapter_name, step, text, "交换", level, order))
+            elif kind == "egg":
+                ids = step.get("id")
+                if not isinstance(ids, list):
+                    ids = [ids]
+                for species_id in ids:
+                    add(species_id, _special_row(chapter, chapter_name, step, "获得蛋后孵化", "蛋", None, order))
+            elif kind == "route":
+                for key in step.get("loot") or {}:
+                    key_text = str(key)
+                    if key_text.startswith("egg:"):
+                        species_id = key_text.split(":", 1)[1]
+                        add(
+                            species_id,
+                            _special_row(chapter, chapter_name, step, "在区域中找到蛋后孵化", "蛋", None, order),
+                        )
+
+    def add_manual(
+        species_id: int,
+        region: str,
+        chapter: str,
+        place: str,
+        condition: str,
+        level: int | None = None,
+        badge: str = "",
+        order: int = 90000,
+        method: str = "特殊",
+    ) -> None:
+        add(
+            species_id,
+            {
+                "place": place,
+                "region": region,
+                "chapter": chapter,
+                "chapter_index": 0,
+                "badge": badge,
+                "conditions": [condition],
+                "chances": {},
+                "min_level": level,
+                "max_level": level,
+                "methods": [method],
+                "order": order,
+            },
+        )
+
+    # 游戏城代币兑换
+    chapters = _chapters()
+    for casino in _casinos():
+        region_key = str((casino.get("regions") or ["kanto"])[0])
+        region_name = _region_key_name(region_key)
+        city_raw = str(casino.get("city") or "")
+        city = translations.get(city_raw, city_raw)
+        matched_chapter = None
+        for chapter in chapters:
+            if str(chapter.get("reg") or "kanto") != region_key:
+                continue
+            if any(
+                str(step.get("kind")) == "heal" and str(step.get("name")) == city_raw
+                for step in chapter.get("steps") or []
+            ):
+                matched_chapter = chapter
+                break
+        if matched_chapter is None:
+            after = str(casino.get("after") or "")
+            for chapter in chapters:
+                if str(chapter.get("reg") or "kanto") != region_key:
+                    continue
+                if any(
+                    str(step.get("kind")) == "gym" and str(step.get("badge")) == after
+                    for step in chapter.get("steps") or []
+                ):
+                    matched_chapter = chapter
+                    break
+        chapter_name = city
+        badge_name = ""
+        base_order = 80000
+        if matched_chapter is not None:
+            chapter_name = translations.get(
+                str(matched_chapter.get("name") or ""), str(matched_chapter.get("name") or "")
+            )
+            base_order = int(matched_chapter.get("index") or 0) * 100 + 95
+            for step in matched_chapter.get("steps") or []:
+                if str(step.get("kind")) == "gym" and step.get("badge"):
+                    badge_name = _badge_label(step.get("badge"))
+                    break
+        for prize_index, prize in enumerate(casino.get("prizes") or []):
+            try:
+                species_id = int(prize.get("id"))
+            except (TypeError, ValueError):
+                continue
+            level = prize.get("level")
+            price = prize.get("price")
+            condition = "游戏城代币兑换"
+            if level is not None:
+                condition += f"，Lv.{level}"
+            if price is not None:
+                condition += f"（{price} 代币）"
+            add_manual(
+                species_id,
+                region_name,
+                chapter_name,
+                city,
+                condition,
+                int(level) if level is not None else None,
+                badge_name,
+                base_order + prize_index,
+                "兑换",
+            )
+
+    # 培育屋生蛋：宝宝宝可梦与霏欧纳
+    baby_ids = (172, 173, 174, 175, 236, 238, 239, 240, 298, 360, 406, 433, 438, 439, 440, 446)
+    evolutions = _evolutions()
+    for species_id in baby_ids:
+        entries = evolutions.get(str(species_id)) or []
+        if not entries:
+            continue
+        target = entries[0].get("to")
+        target_name = species_name(int(target)) if isinstance(target, (int, float)) else ""
+        if not target_name:
+            continue
+        region_name = ""
+        for name, start, end in REGION_DEX_RANGES:
+            if start <= species_id <= end:
+                region_name = name
+                break
+        add_manual(
+            species_id,
+            region_name or "特殊",
+            "培育屋",
+            "培育屋",
+            f"由{target_name}家族生蛋孵化",
+            None,
+            "",
+            70000 + species_id,
+            "蛋",
+        )
+    add_manual(489, "神奥", "培育屋", "培育屋", "由玛纳霏或霏欧纳生蛋孵化", None, "", 71000, "蛋")
+
+    # 神奥蜂蜜树
+    for species_id in (412, 415, 420, 265, 190, 214, 446):
+        add_manual(
+            species_id,
+            "神奥",
+            "蜂蜜树",
+            "神奥蜂蜜树",
+            "涂蜂蜜后每天随机区域出现（约15%）",
+            None,
+            "",
+            72000 + species_id,
+            "树果",
+        )
+
+    # 丑丑鱼特殊钓点
+    add_manual(
+        349,
+        "丰缘",
+        "羽毛徽章",
+        "119号道路等水域",
+        "特殊钓点钓鱼（低概率）",
+        20,
+        _badge_label("Plume"),
+        73000,
+        "钓鱼",
+    )
+
+    # 阿尔宙斯世界 Boss
+    add_manual(
+        493,
+        "神奥",
+        "世界Boss",
+        "世界Boss战",
+        "通关后每周五开放，击败后可捕获（每期1只）",
+        100,
+        "",
+        74000,
+        "Boss",
+    )
+
+    # 卡洛斯传说宝可梦
+    add_manual(716, "卡洛斯", "闪焰队", "闪焰队基地", "通关卡洛斯联盟，孵化50个蛋，白天", 100, "卡洛斯冠军", 75001)
+    add_manual(
+        717,
+        "卡洛斯",
+        "闪焰队",
+        "闪焰队基地",
+        "通关卡洛斯联盟，累计击倒30000只宝可梦，夜晚",
+        100,
+        "卡洛斯冠军",
+        75002,
+    )
+    add_manual(
+        718,
+        "卡洛斯",
+        "打败联盟后",
+        "终结洞窟",
+        "拥有哲尔尼亚斯和伊裴尔塔尔，收集100个基格尔德细胞",
+        100,
+        "卡洛斯冠军",
+        75003,
+    )
+    add_manual(719, "卡洛斯", "战斗徽章", "镜穴", "拥有小碎钻", 100, _badge_label("Lutte"), 75004)
+    add_manual(720, "卡洛斯", "打败联盟后", "奇楠市", "完成图鉴条件", 100, "卡洛斯冠军", 75005)
+    add_manual(
+        721, "卡洛斯", "超能徽章", "17号道路", "队伍需带火/水属性，下雪天", 100, _badge_label("Psychisme"), 75006
+    )
+    return result
+
+
 def _form_wild_fallback(form_id: int, base_id: int) -> bool:
     """普通野外形态可以沿用基础形态的捕捉地；道具/生蛋/特殊地点形态不行。"""
     form = _forms().get(str(form_id)) or {}
@@ -1587,6 +1937,8 @@ def capture_locations(species_id: int, form_id: int | None = None) -> list[dict[
     rows = [dict(item) for item in _capture_index().get(form_id if form_id is not None else species_id, [])]
     if form_id is not None and not rows and _form_wild_fallback(form_id, species_id):
         rows = [dict(item) for item in _capture_index().get(species_id, [])]
+    if not rows:
+        rows = [dict(item) for item in _special_sources().get(species_id, [])]
     forms = _forms()
 
     for zone in _special_zones():
@@ -1748,6 +2100,18 @@ def _catch_probability(raw: dict[str, Any]) -> float:
     return min(0.6, rate / 255)
 
 
+def _evolution_source(species_id: int) -> str:
+    reverse = _reverse_evolutions().get(species_id) or []
+    parts: list[str] = []
+    for from_id, entry in reverse:
+        pre_name = species_name(int(from_id))
+        condition = _condition_label(entry)
+        text = f"由{pre_name}进化" + (f"（{condition}）" if condition else "")
+        if text not in parts:
+            parts.append(text)
+    return "，".join(parts[:2])
+
+
 def _variants_for(base_id: int, species_id: int) -> list[dict[str, Any]]:
     """基础形态 + 其他形态的竖排对比数据；没有其他形态时返回空列表。"""
     form_rows = _non_mega_forms_by_base().get(base_id, ())
@@ -1835,6 +2199,7 @@ def species_info(species_id: int, shiny: bool = False) -> dict[str, Any]:
         "offense": offensive_matchups(types),
         "capture": group_capture_locations(capture_locations(base_id, species_id if form else None)),
         "form_hint": form_hint(species_id, base_id) if form else "",
+        "evolution_source": _evolution_source(species_id) if not form else "",
         "variants": _variants_for(base_id, species_id),
         "build": data_build(),
     }

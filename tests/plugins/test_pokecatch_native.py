@@ -187,6 +187,22 @@ class InfoTests(unittest.TestCase):
         self.assertEqual(red["chances"]["夜晚"], 37.5)
         self.assertEqual(blue["chances"]["白天"], 37.5)
 
+    def test_special_acquisition_sources(self) -> None:
+        snorlax = data.capture_locations(143)
+        self.assertTrue(any(row["place"] == "12号道路" and "固定遭遇" in row["conditions"][0] for row in snorlax))
+        aerodactyl = data.capture_locations(142)
+        self.assertTrue(any("秘密琥珀" in row["conditions"][0] for row in aerodactyl))
+        phione = data.capture_locations(489)
+        self.assertTrue(any("霏欧纳" in row["conditions"][0] for row in phione))
+        arceus = data.capture_locations(493)
+        self.assertTrue(any("世界Boss" in row["chapter"] for row in arceus))
+        feebas = data.capture_locations(349)
+        self.assertTrue(any("特殊钓点" in row["conditions"][0] for row in feebas))
+        klefki = data.capture_locations(707)
+        self.assertTrue(any("游戏城" in row["conditions"][0] for row in klefki))
+        self.assertIn("妙蛙草", data.species_info(3)["evolution_source"])
+        self.assertIn("Lv.32", data.species_info(3)["evolution_source"])
+
     def test_legendary_special_zone(self) -> None:
         rows = data.capture_locations(150)
         self.assertTrue(any(row["place"] == "华蓝洞窟" for row in rows))

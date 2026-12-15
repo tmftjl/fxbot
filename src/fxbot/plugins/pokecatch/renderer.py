@@ -745,7 +745,7 @@ def _draw_evolution(
 def _draw_capture(draw: ImageDraw.ImageDraw, info: dict[str, Any], y: float) -> float:
     locations = info.get("capture") or []
     y = _section_title(draw, y, "捕捉地")
-    hint = str(info.get("form_hint") or "")
+    hint = str(info.get("form_hint") or info.get("evolution_source") or "")
     if not locations and hint:
         for line in _wrap_text("获取：" + hint, F_TINY, CONTENT_WIDTH - 4):
             _draw_text(draw, (CONTENT_LEFT, y), line, font=F_TINY, fill=MUTED, anchor="la")
