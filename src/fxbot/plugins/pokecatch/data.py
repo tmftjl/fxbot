@@ -392,6 +392,48 @@ def _chapter_aces() -> dict[int, int | None]:
     return result
 
 
+@lru_cache(maxsize=1)
+def _chapter_caps() -> dict[int, int]:
+    """复现游戏章节等级上限：aceOf + capMargin（联盟默认 3）。"""
+    chapters = _chapters()
+    aces = _chapter_aces()
+    result: dict[int, int] = {}
+    for index, chapter in enumerate(chapters):
+        ace = aces.get(index)
+        if ace is None:
+            continue
+        league = bool(chapter.get("league"))
+        margin = chapter.get("capMargin")
+        if margin is None:
+            margin = 3 if league else 0
+        cap = int(ace) + int(margin)
+        has_champion = any(
+            str(step.get("kind")) == "gym" and step.get("champion") for step in chapter.get("steps") or []
+        )
+        if league and chapter.get("capMargin") is None and not has_champion:
+            region_key = str(chapter.get("reg") or "kanto")
+            league_aces = [
+                aces.get(other_index)
+                for other_index, other in enumerate(chapters)
+                if other.get("league")
+                and str(other.get("reg") or "kanto") == region_key
+                and aces.get(other_index) is not None
+            ]
+            if league_aces:
+                cap = min(cap, max(league_aces))
+        result[index] = min(100, cap)
+    return result
+
+
+def region_level_cap(region_key: str) -> int:
+    chapters = _chapters()
+    caps = _chapter_caps()
+    values = [
+        caps.get(index, 0) for index, chapter in enumerate(chapters) if str(chapter.get("reg") or "kanto") == region_key
+    ]
+    return max(values, default=0)
+
+
 def _scaled_team(chapter: dict[str, Any], step: dict[str, Any]) -> list[dict[str, Any]]:
     """按游戏规则把队伍等级缩放到该章节的王牌等级。"""
     raw: list[tuple[int, int]] = []
@@ -450,6 +492,7 @@ def gyms_for_region(region_key: str) -> list[dict[str, Any]]:
                     "type_name": type_name(str(step.get("type") or "")),
                     "team": _scaled_team(chapter, step),
                     "ace": step.get("ace"),
+                    "cap": _chapter_caps().get(int(chapter.get("index") or 0), 0),
                     "reward": step.get("reward"),
                 }
             )
@@ -482,6 +525,7 @@ def challenges_for_region(region_key: str) -> list[dict[str, Any]]:
                 "type": str(boss.get("type") or ""),
                 "type_name": type_name(str(boss.get("type") or "")),
                 "team": _scaled_team(chapter, boss),
+                "cap": _chapter_caps().get(int(chapter.get("index") or 0), 0),
                 "badge": _badge_label(boss.get("badge")),
                 "league": bool(chapter.get("league")),
                 "champion": bool(boss.get("champion")),
@@ -1342,6 +1386,19 @@ def item_name(key: str) -> str:
     return _item_names().get(str(key), str(key))
 
 
+@lru_cache(maxsize=1)
+def _once_item_places() -> dict[str, str]:
+    translations = _translations()
+    result: dict[str, str] = {}
+    for chapter in _chapters():
+        for step in chapter.get("steps") or []:
+            if str(step.get("kind")) != "find" or not step.get("item"):
+                continue
+            place = str(step.get("name") or "")
+            result.setdefault(str(step["item"]), translations.get(place, place))
+    return result
+
+
 def item_sources(item_key: str) -> str:
     """返回进化道具的商店/路边/精英来源。"""
     if not item_key:
@@ -1353,12 +1410,21 @@ def item_sources(item_key: str) -> str:
         money = _money_label(shop.get("price"))
         if money:
             parts.append(money)
+        notes: list[str] = []
         region = shop.get("region")
         if region:
-            parts.append(f"需到达{_region_key_name(str(region))}")
-        if shop.get("once"):
-            parts.append("限购1次")
-        sources.append(" ".join(parts))
+            notes.append(f"需到达{_region_key_name(str(region))}")
+        once = shop.get("once")
+        if once:
+            place = _once_item_places().get(str(once)) or _once_item_places().get(item_key)
+            if place:
+                notes.append(f"需先在{place}找到")
+            else:
+                notes.append("需先获得一次")
+        text = " ".join(parts)
+        if notes:
+            text += "（" + "，".join(notes) + "）"
+        sources.append(text)
 
     translations = _translations()
     chapters = _chapters()

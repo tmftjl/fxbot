@@ -291,6 +291,24 @@ class InfoTests(unittest.TestCase):
         elite = next(item for item in data.challenges_for_region("johto") if item["title"].startswith("四天王：一树"))
         self.assertEqual([member["level"] for member in elite["team"]][:2], [76, 78])
 
+    def test_chapter_level_caps_and_order(self) -> None:
+        kanto = data.gyms_for_region("kanto")
+        self.assertEqual(kanto[0]["cap"], 20)
+        self.assertEqual(kanto[-1]["cap"], 70)
+        johto = data.gyms_for_region("johto")
+        self.assertEqual(johto[0]["cap"], 18)
+        self.assertEqual(johto[-1]["cap"], 70)
+        self.assertEqual(data.region_level_cap("johto"), 100)
+        challenges = data.challenges_for_region("johto")
+        elite = next(item for item in challenges if item["title"].startswith("四天王：一树"))
+        self.assertEqual(elite["cap"], 83)
+        champion = next(item for item in challenges if item["title"] == "联盟冠军")
+        self.assertEqual(champion["cap"], 100)
+        combined = sorted([*johto, *challenges], key=lambda item: item["index"])
+        names = [item.get("gym") or item.get("title") for item in combined]
+        self.assertLess(names.index("卡吉道馆"), names.index("广播塔"))
+        self.assertLess(names.index("广播塔"), names.index("烟墨道馆"))
+
     def test_kanto_challenges(self) -> None:
         challenges = data.challenges_for_region("kanto")
         titles = [item["title"] for item in challenges]

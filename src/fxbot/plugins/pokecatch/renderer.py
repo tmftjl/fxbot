@@ -17,6 +17,7 @@ from .data import (
     data_build,
     type_color,
     item_sources,
+    region_level_cap,
     region_entry_place,
 )
 from ...utils.fonts import load_font, get_shared_font_path, get_jp_fallback_font_path
@@ -251,6 +252,12 @@ def _wrap_condition(text: str, font: Any, max_width: float) -> list[str]:
     lines: list[str] = []
     line = ""
     for part in parts:
+        if _text_width(part, font) > max_width:
+            if line:
+                lines.append(line)
+                line = ""
+            lines.extend(_wrap_text(part, font, max_width))
+            continue
         candidate = part if not line else f"{line} / {part}"
         if line and _text_width(candidate, font) > max_width:
             lines.append(line)
@@ -563,6 +570,13 @@ def _draw_flavor(draw: ImageDraw.ImageDraw, y: float, flavor: str) -> float:
     return y + height
 
 
+def _evolution_region_note(region: str, source_region: str) -> str:
+    if not region or region == source_region or region == "关都":
+        return ""
+    place = region_entry_place(region)
+    return f"需到达{region}" + (f"（{place}）" if place else "")
+
+
 def _draw_evolution(
     image: Image.Image,
     draw: ImageDraw.ImageDraw,
@@ -576,9 +590,26 @@ def _draw_evolution(
         return y
 
     y = _section_title(draw, y, "进化链")
-    node_height = 126
     gap = 40.0
-    node_width = max(104, min(128, int((CONTENT_WIDTH - max(0, len(path) - 1) * gap) / len(path))))
+    node_width = max(104, min(150, int((CONTENT_WIDTH - max(0, len(path) - 1) * gap) / len(path))))
+
+    node_conditions: list[list[str]] = []
+    for index, node in enumerate(path):
+        if index == 0:
+            node_conditions.append([])
+            continue
+        parts: list[str] = []
+        if node.condition:
+            parts.append(str(node.condition))
+        regional = _evolution_region_note(node.region, path[index - 1].region)
+        if regional:
+            parts.append(regional)
+        text = " / ".join(parts)
+        node_conditions.append(_wrap_condition(text, F_MICRO, node_width - 14) if text else [])
+
+    max_condition_lines = max((len(lines) for lines in node_conditions), default=0)
+    node_height = max(126, 118 + max_condition_lines * 16 + 6)
+
     total = len(path) * node_width + max(0, len(path) - 1) * gap
     cursor = CONTENT_LEFT + (CONTENT_WIDTH - total) / 2
     for index, node in enumerate(path):
@@ -605,6 +636,15 @@ def _draw_evolution(
             fill=TEXT if node.current else MUTED,
             anchor="ma",
         )
+        for line_index, line in enumerate(node_conditions[index]):
+            _draw_text(
+                draw,
+                (cursor + node_width / 2, y + 118 + line_index * 16),
+                line,
+                font=F_MICRO,
+                fill=MUTED,
+                anchor="ma",
+            )
         if index < len(path) - 1:
             line_y = y + 62
             draw.line((cursor + node_width + 6, line_y, cursor + node_width + gap - 10, line_y), fill=MUTED, width=1)
@@ -617,34 +657,28 @@ def _draw_evolution(
     y += node_height
 
     current_index = next((index for index, node in enumerate(path) if node.current), len(path) - 1)
-    current_region = path[current_index].region
-    transitions: list[str] = []
-    for index in range(1, len(path)):
-        node = path[index]
-        parts: list[str] = []
-        if node.condition:
-            parts.append(node.condition)
-        if index > current_index and node.region and node.region != current_region and node.region != "关都":
-            place = region_entry_place(node.region)
-            parts.append(f"需到达{node.region}" + (f"（{place}）" if place else ""))
-        if parts:
-            transitions.append(f"{path[index - 1].name} -> {node.name}：{' / '.join(parts)}")
-    if transitions:
-        y += 8
-        lines = _wrap_text("，".join(transitions), F_TINY, CONTENT_WIDTH - 4)
-        for line in lines[:3]:
-            _draw_text(draw, (CONTENT_LEFT, y), line, font=F_TINY, fill=MUTED, anchor="la")
-            y += 19
-        y += 2
 
     if branches:
-        y += 12
+        y += 14
         _draw_text(draw, (CONTENT_LEFT, y), "分支进化", font=F_TINY, fill=MUTED, anchor="la")
         y += 20
         cell_width = 96
         cell_gap = 10
-        cell_height = 124
+        source_region = path[-1].region if path else ""
+        branch_lines: list[list[str]] = []
+        for node in branches:
+            parts: list[str] = []
+            if node.condition:
+                parts.append(str(node.condition))
+            regional = _evolution_region_note(node.region, source_region)
+            if regional:
+                parts.append(regional)
+            text = " / ".join(parts)
+            branch_lines.append(_wrap_condition(text, F_MICRO, cell_width - 8) if text else [])
+        max_lines = max((len(lines) for lines in branch_lines), default=0)
+        cell_height = max(124, 72 + max_lines * 16 + 10)
         per_row = min(4, max(1, int((CONTENT_WIDTH + cell_gap) // (cell_width + cell_gap))))
+        branch_index = 0
         for start in range(0, len(branches), per_row):
             row = branches[start : start + per_row]
             total = len(row) * cell_width + max(0, len(row) - 1) * cell_gap
@@ -671,13 +705,7 @@ def _draw_evolution(
                     fill=TEXT,
                     anchor="ma",
                 )
-                display_condition = node.condition
-                if node.region and node.region != current_region and node.region != "关都":
-                    display_condition = (
-                        f"{display_condition} / 需{node.region}" if display_condition else f"需{node.region}"
-                    )
-                lines = _wrap_condition(display_condition, F_MICRO, cell_width - 8)
-                for line_index, line in enumerate(lines[:2]):
+                for line_index, line in enumerate(branch_lines[branch_index][:4]):
                     _draw_text(
                         draw,
                         (cursor + cell_width / 2, y + 72 + line_index * 16),
@@ -687,27 +715,8 @@ def _draw_evolution(
                         anchor="ma",
                     )
                 cursor += cell_width + cell_gap
+                branch_index += 1
             y += cell_height + 10
-
-    branch_regions: list[str] = []
-    for node in branches:
-        if (
-            node.region
-            and node.region != current_region
-            and node.region != "关都"
-            and node.region not in branch_regions
-        ):
-            branch_regions.append(node.region)
-    if branch_regions:
-        y += 2
-        pieces = []
-        for region in branch_regions:
-            place = region_entry_place(region)
-            pieces.append(f"{region}（{place}）" if place else region)
-        lines = _wrap_text("地区：" + "  ".join(pieces), F_MICRO, CONTENT_WIDTH - 4)
-        for line in lines[:2]:
-            _draw_text(draw, (CONTENT_LEFT, y), line, font=F_MICRO, fill=MUTED, anchor="la")
-            y += 17
 
     items: list[str] = []
     for index, node in enumerate(path):
@@ -1173,10 +1182,10 @@ def render_pokedex_image(info: dict[str, Any]) -> bytes:
 def _team_summary(team: list[dict[str, Any]]) -> str:
     levels = [int(member["level"]) for member in team if member.get("level") is not None]
     if not levels:
-        return f"队伍 {len(team)} 只"
+        return f"队伍{len(team)}只"
     low, high = min(levels), max(levels)
     level_text = f"Lv.{low}" if low == high else f"Lv.{low}-{high}"
-    return f"队伍 {len(team)} 只 · {level_text}"
+    return f"队伍{len(team)}只 · {level_text}"
 
 
 def _draw_team_slots(
@@ -1269,6 +1278,8 @@ def _draw_gym_row(image: Image.Image, draw: ImageDraw.ImageDraw, y: float, order
 
     team = (gym.get("team") or [])[:6]
     info = f"馆主 {gym.get('leader') or ''} · {_team_summary(team)}"
+    if gym.get("cap"):
+        info += f" · 等级上限 Lv.{gym['cap']}"
     _draw_text(draw, (content_x, y + 52), info, font=F_TINY, fill=MUTED, anchor="la")
     _draw_team_slots(image, draw, content_x, y + 82, CONTENT_WIDTH - 112 - 12, team)
     return y + panel_height + 10
@@ -1342,7 +1353,9 @@ def _draw_challenge_card(
     )
 
     team = (challenge.get("team") or [])[:6]
-    info = f"馆主/首领 {challenge.get('leader') or ''} · {_team_summary(team)}"
+    info = f"首领 {challenge.get('leader') or ''} · {_team_summary(team)}"
+    if challenge.get("cap"):
+        info += f" · 等级上限 Lv.{challenge['cap']}"
     _draw_text(draw, (x + 92, y + 44), info, font=F_TINY, fill=MUTED, anchor="la")
     _draw_team_slots(image, draw, x + 92, y + 70, card_width - 92 - 14, team)
 
@@ -1362,7 +1375,7 @@ def render_gym_image(
     _draw_text(
         draw,
         (CONTENT_LEFT + CONTENT_WIDTH, y + 8),
-        f"{len(gyms)} 道馆 · {len(challenges)} 挑战",
+        f"{len(gyms)} 道馆 · {len(challenges)} 挑战 · 等级上限 Lv.{region_level_cap(region_key) or 100}",
         font=F_NO,
         fill=MUTED,
         anchor="rm",
@@ -1380,16 +1393,21 @@ def render_gym_image(
     _draw_text(draw, (CONTENT_LEFT, y + 100), "按挑战顺序 · 金框为王牌", font=F_GENUS, fill=MUTED, anchor="la")
     y += 142
 
-    if gyms:
-        y = _section_title(draw, y, "道馆")
-        for order, gym in enumerate(gyms, start=1):
-            y = _draw_gym_row(overlay, draw, y, order, gym)
-
-    if challenges:
-        y = _section_title(draw, y, "其他挑战")
-        for challenge in challenges:
-            _draw_challenge_card(overlay, draw, CONTENT_LEFT, y, challenge)
-            y += 162
+    gym_order = {id(gym): order for order, gym in enumerate(gyms, start=1)}
+    combined: list[tuple[int, str, dict[str, Any]]] = []
+    for gym in gyms:
+        combined.append((int(gym.get("index") or 0), "gym", gym))
+    for challenge in challenges:
+        combined.append((int(challenge.get("index") or 0), "challenge", challenge))
+    combined.sort(key=lambda item: item[0])
+    if combined:
+        y = _section_title(draw, y, "道馆与挑战")
+        for _index, kind, item in combined:
+            if kind == "gym":
+                y = _draw_gym_row(overlay, draw, y, gym_order[id(item)], item)
+            else:
+                _draw_challenge_card(overlay, draw, CONTENT_LEFT, y, item)
+                y += 162
 
     y += 2
     draw.line((CONTENT_LEFT, y, CONTENT_LEFT + CONTENT_WIDTH, y), fill=LINE, width=1)
