@@ -105,15 +105,7 @@ function escapeHtmlText(text: string): string {
  * 保留平台前缀并把超长 ID 压成「头…尾」，短 ID（如 QQ 群号）保持原样。
  */
 function formatTriggerIdentity(value: unknown): string {
-  const text = String(value ?? '');
-  const sep = text.indexOf(':');
-  if (sep < 0) {
-    return text.length > 14 ? `${text.slice(0, 6)}…${text.slice(-4)}` : text;
-  }
-  const platform = text.slice(0, sep);
-  const id = text.slice(sep + 1);
-  if (id.length <= 12) return text;
-  return `${platform}:${id.slice(0, 5)}…${id.slice(-4)}`;
+  return String(value ?? '');
 }
 
 /**
@@ -1212,7 +1204,7 @@ export default function Dashboard() {
         }
       });
       return `<div style="min-width:110px;max-width:220px;white-space:normal;word-break:break-all;line-height:1.45">
-      <div style="font-weight:600;margin-bottom:4px;word-break:break-word">${escapeHtmlText(label)}</div>
+      <div style="font-weight:600;margin-bottom:4px;word-break:break-all">${escapeHtmlText(label)}</div>
       ${rows}
       <div style="border-top:1px solid rgba(128,128,128,0.2);margin-top:4px;padding-top:4px;display:flex;justify-content:space-between">
         <span>${"总计"}</span><span style="font-weight:700">${total}</span>
@@ -1256,7 +1248,7 @@ export default function Dashboard() {
           inverse: true,
           axisLine: { show: false },
           axisTick: { show: false },
-          axisLabel: { fontSize: 10, width: 80, overflow: 'truncate' },
+          axisLabel: { fontSize: 10, width: 112, overflow: 'breakAll', lineHeight: 11 },
         },
         tooltip: {
           trigger: 'axis',

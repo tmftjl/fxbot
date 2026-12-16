@@ -138,6 +138,10 @@ export default function EChartsWrapper({
     }
   }, [mode]);
 
+  const hideTooltip = useCallback(() => {
+    chartRef.current?.getEchartsInstance()?.dispatchAction({ type: 'hideTip' });
+  }, []);
+
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
@@ -146,12 +150,33 @@ export default function EChartsWrapper({
     return () => observer.disconnect();
   }, []);
 
+  useEffect(() => {
+    const onScroll = () => hideTooltip();
+    const onBlur = () => hideTooltip();
+    const onVisibility = () => {
+      if (document.hidden) hideTooltip();
+    };
+    window.addEventListener('scroll', onScroll, true);
+    window.addEventListener('blur', onBlur);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('scroll', onScroll, true);
+      window.removeEventListener('blur', onBlur);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [hideTooltip]);
+
   const getHeight = useCallback(() => {
     return typeof height === 'number' ? `${height}px` : height;
   }, [height]);
 
   return (
-    <div ref={containerRef} className={className} style={{ width: '100%', height: getHeight() }}>
+    <div
+      ref={containerRef}
+      className={className}
+      style={{ width: '100%', height: getHeight() }}
+      onMouseLeave={hideTooltip}
+    >
       <ReactECharts
         ref={chartRef}
         option={mergedOption}
