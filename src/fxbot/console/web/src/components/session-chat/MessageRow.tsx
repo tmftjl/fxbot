@@ -271,12 +271,7 @@ export const MessageRow = memo(function MessageRow({
           )}
         >
           {replySegments.length > 0 && (
-            <div
-              className={cn(
-                'mb-2 space-y-1',
-                bodySegments.length > 0 ? 'w-0 min-w-full' : 'w-full',
-              )}
-            >
+            <div className="mb-2 w-full space-y-1">
               {replySegments.map((seg, index) => (
                 <SegmentView
                   key={`reply-${index}`}

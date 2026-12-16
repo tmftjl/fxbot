@@ -390,7 +390,7 @@ export const SegmentView = memo(function SegmentView({
                   <span className="shrink-0 text-2xs tabular-nums">{replyTime(seg.timestamp)}</span>
                 )}
               </span>
-              <span className="mt-0.5 line-clamp-2 break-words text-xs leading-snug text-foreground/70">
+              <span className="mt-0.5 line-clamp-2 max-w-[320px] break-words text-xs leading-snug text-foreground/70">
                 {seg.text?.trim() || '引用了一条消息'}
               </span>
             </span>
