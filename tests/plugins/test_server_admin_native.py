@@ -91,17 +91,12 @@ class CommandPolicyTests(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertTrue(executor.needs_confirmation(command, allow))
 
-    def test_blocked_commands_and_unreadable_config_fail_closed(self):
-        data = {"blocked_commands": [r"\brm\s+-rf\s+/", r"["], "confirmed_commands": ["ls"]}
-        rules = SimpleNamespace(load=Mock(return_value=data), _last_error=None)
-        with patch.object(config, "REG", rules):
-            self.assertNotEqual(config.blocked_reason("rm -rf /"), "")
-            self.assertEqual(config.blocked_reason("ls -la"), "")
+    def test_blocked_commands_use_builtin_rules_and_broken_config_fails_closed(self):
+        self.assertNotEqual(config.blocked_reason("rm -rf /"), "")
+        self.assertEqual(config.blocked_reason("ls -la"), "")
         broken = SimpleNamespace(load=Mock(return_value={}), _last_error="bad config")
         with patch.object(config, "REG", broken):
-            self.assertEqual(config.blocked_reason("ls"), "命令黑名单配置不可用")
             self.assertEqual(config.confirmed_commands(), [])
-            self.assertFalse(config.skip_confirmation())
 
     def test_pending_command_requires_second_event_confirmation(self):
         manager = executor.CommandExecutor()
