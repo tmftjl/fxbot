@@ -8,6 +8,7 @@ import {
   ImageOff,
   Layers,
   Mic,
+  Quote,
 } from 'lucide-react'
 
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
@@ -52,7 +53,6 @@ function Expired({ label, expired = false }: { label: string; expired?: boolean 
 
 function ImageSegmentView({
   seg,
-  compact,
   onMediaLoad,
 }: {
   seg: Extract<MsgSeg, { type: 'image' }>
@@ -77,7 +77,7 @@ function ImageSegmentView({
   if (attempt >= sources.length) return <Expired label="图片" />
 
   const source = sources[attempt] ?? seg.src
-  const maxWidth = compact ? 120 : 320
+  const maxWidth = 240
 
   return (
     <>
@@ -369,20 +369,36 @@ export const SegmentView = memo(function SegmentView({
         @{seg.user_id === 'all' ? '全体成员' : seg.name || seg.user_id}
       </span>
     case 'reply':
-      return <div className="rounded-lg bg-black/[0.07] px-3 py-2.5 text-sm text-foreground/85 dark:bg-white/10">
-        <button type="button" className="block w-full text-left" onClick={() => onJumpReply?.(seg)} title="跳转到原消息">
-          <span className="mb-1.5 flex min-w-0 items-center gap-2">
-            <span className="min-w-0 truncate font-medium">{seg.user_name || '原消息'}</span>
-            {!!seg.timestamp && <span className="shrink-0 tabular-nums">{replyTime(seg.timestamp)}</span>}
-            <span className="ml-auto shrink-0 pl-3 text-xl leading-none" aria-hidden="true">↥</span>
-          </span>
-          <span className="line-clamp-3 whitespace-pre-wrap break-words leading-relaxed">
-            {seg.text?.trim() || '引用了一条消息'}
-          </span>
-        </button>
-        {seg.segments?.filter((part) => !['reply', 'text'].includes(part.type)).map((part, index) =>
-          <SegmentView key={index} seg={part} compact onOpenForward={onOpenForward} onMediaLoad={onMediaLoad} />)}
-      </div>
+      return (
+        <div className="w-full min-w-0 rounded-md bg-foreground/[0.045] px-2.5 py-1.5 text-left text-muted-foreground dark:bg-white/[0.07]">
+          <button
+            type="button"
+            className="flex w-full min-w-0 items-start gap-2 text-left transition-colors hover:text-foreground"
+            onClick={() => onJumpReply?.(seg)}
+            title="跳转到原消息"
+          >
+            <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary">
+              <Quote className="h-3 w-3" />
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="flex min-w-0 items-center gap-1.5">
+                <span className="min-w-0 truncate text-2xs font-medium text-foreground/80">
+                  {seg.user_name || '原消息'}
+                </span>
+                {!!seg.timestamp && (
+                  <span className="shrink-0 text-2xs tabular-nums">{replyTime(seg.timestamp)}</span>
+                )}
+              </span>
+              <span className="mt-0.5 line-clamp-2 break-words text-xs leading-snug text-foreground/70">
+                {seg.text?.trim() || '引用了一条消息'}
+              </span>
+            </span>
+            <ChevronRight className="mt-0.5 h-3.5 w-3.5 shrink-0 opacity-50" />
+          </button>
+          {seg.segments?.filter((part) => !['reply', 'text'].includes(part.type)).map((part, index) =>
+            <SegmentView key={index} seg={part} compact onOpenForward={onOpenForward} onMediaLoad={onMediaLoad} />)}
+        </div>
+      )
     case 'image':
       return <ImageSegmentView seg={seg} compact={compact} onMediaLoad={onMediaLoad} />
     case 'video':

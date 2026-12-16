@@ -265,12 +265,18 @@ export const MessageRow = memo(function MessageRow({
         <div
           className={cn(
             'w-fit max-w-full text-sm leading-relaxed',
-            !hasMedia && 'rounded-2xl px-3 py-2.5',
-            !hasMedia && (replySegments.length > 0 ? 'bg-card' : out ? 'border border-primary/20 bg-primary/10' : 'border border-border/40 bg-muted/50'),
+            (!hasMedia || replySegments.length > 0) && 'rounded-2xl px-3 py-2.5',
+            (!hasMedia || replySegments.length > 0) &&
+              (out ? 'border border-primary/20 bg-primary/10' : 'border border-border/40 bg-muted/50'),
           )}
         >
           {replySegments.length > 0 && (
-            <div className="mb-3 max-w-[360px] space-y-2">
+            <div
+              className={cn(
+                'mb-2 space-y-1',
+                bodySegments.length > 0 ? 'w-0 min-w-full' : 'w-full',
+              )}
+            >
               {replySegments.map((seg, index) => (
                 <SegmentView
                   key={`reply-${index}`}
