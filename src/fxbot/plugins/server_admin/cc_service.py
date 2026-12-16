@@ -38,6 +38,7 @@ from .config import (
     CC_ENGINES,
     cc_engine,
     cc_workdir,
+    cc_api_config,
     cc_idle_seconds,
     cc_keep_context,
     cc_render_scale,
@@ -47,6 +48,7 @@ from .config import (
     cc_output_format,
     cc_session_scope,
     cc_show_thinking,
+    cc_api_configured,
     cc_approve_timeout,
     cc_permission_mode,
 )
@@ -57,6 +59,7 @@ MAX_MESSAGE_CHARS = 3500
 MAX_BUFFER_CHARS = 60_000
 AUTO_IMAGE_THRESHOLD = 600
 _ENGINE_META = {
+    "api": ("API 直连", ""),
     "claude": ("Claude Code", "https://github.com/agentclientprotocol/claude-agent-acp"),
     "codex": ("Codex", "https://github.com/agentclientprotocol/codex-acp"),
 }
@@ -287,6 +290,8 @@ class CcSession:
         self._started = 0.0
         self._flush_task: asyncio.Task | None = None
         self.task: asyncio.Task | None = None
+        self._application: Any = None
+        self._authorize: Any = None
         self.busy = False
         self.last_active = time.monotonic()
 
@@ -495,11 +500,12 @@ class CcSession:
             blocks.append(cc_render.ChatBlock("usage_footer", footer))
         if not blocks:
             return
+        display = _ENGINE_META.get(self.engine, (self.engine, ""))[0]
         context = cc_render.ImageContext(
-            engine_display="Claude Code",
+            engine_display=display,
             model_label=None,
             elapsed_sec=time.monotonic() - self._started,
-            icon_url=cc_render.engine_icon_url("claude"),
+            icon_url=cc_render.engine_icon_url(self.engine),
         )
         body = cc_render.build_html_body(blocks, context)
         pngs = await cc_render.render_to_pngs(
@@ -858,7 +864,13 @@ class CcManager:
         skey = self._session_key(key)
         session = self._sessions.get(skey)
         if session is None:
-            session = CcSession(skey, cc_workdir(skey), cc_engine(key))
+            engine = cc_engine(key)
+            if engine == "api":
+                from .cc_api import CcApiSession
+
+                session = CcApiSession(skey, cc_workdir(skey), engine)
+            else:
+                session = CcSession(skey, cc_workdir(skey), engine)
             self._sessions[skey] = session
         self._start_sweeper()
         return session
@@ -900,12 +912,15 @@ class CcManager:
         image: ImageSender | None = None,
         file: FileSender | None = None,
         images: list[str] | None = None,
+        *,
+        application: Any = None,
+        authorize: Callable[[], bool] | None = None,
     ) -> tuple[bool, str]:
         """提交一轮任务；按配置排队或拒绝。"""
         session = self.get(key)
         skey = session.key
         queue = self._queues.setdefault(skey, deque())
-        item = (text, images, sender, image, file)
+        item = (text, images, sender, image, file, application, authorize)
         draining = self._drains.get(skey)
         if session.busy or queue or (draining is not None and not draining.done()):
             if cc_busy_behavior() == "reject":
@@ -922,11 +937,13 @@ class CcManager:
         queue = self._queues.get(skey)
         try:
             while queue:
-                text, images, sender, image, file = queue.popleft()
+                text, images, sender, image, file, application, authorize = queue.popleft()
                 session = self._sessions.get(skey)
                 if session is None:
                     continue
                 session.attach(sender, image=image, file=file)
+                session._application = application
+                session._authorize = authorize
                 try:
                     await session.run_prompt(text, images)
                 except asyncio.CancelledError:
@@ -982,6 +999,13 @@ class CcManager:
         rows: list[list[object | None]] = []
         for engine in CC_ENGINES:
             display, install_url = _ENGINE_META.get(engine, (engine, ""))
+            if engine == "api":
+                cfg = cc_api_config()
+                if cc_api_configured():
+                    rows.append([engine, display, "ok", cfg["cc_api_model"]])
+                else:
+                    rows.append([engine, display, "missing model", "控制台配置 cc_api_base_url / cc_api_model"])
+                continue
             command = cc_agent_command(engine)
             launcher = command[0] if command else ""
             found = _resolve_executable(launcher) if launcher else ""
@@ -989,7 +1013,7 @@ class CcManager:
                 rows.append([engine, display, "ok", ""])
             else:
                 rows.append([engine, display, f"missing {launcher}", install_url])
-        return "## ACP 体检\n\n" + _markdown_table(["Engine", "名称", "状态", "安装"], rows)
+        return "## CC 引擎体检\n\n" + _markdown_table(["Engine", "名称", "状态", "安装"], rows)
 
     def engines(self, key: str) -> str:
         """列出引擎和当前选择。"""
@@ -1025,8 +1049,19 @@ class CcManager:
     async def sessions(self, key: str) -> str:
         """列出当前引擎可恢复的 ACP 会话。"""
         skey = self._session_key(key)
+        engine = cc_engine(key)
+        if engine == "api":
+            cfg = cc_api_config()
+            return "\n".join(
+                [
+                    "引擎：api",
+                    f"模型：{cfg['cc_api_model'] or '未配置'}",
+                    f"历史：{len(cc_store.get_history(skey))} 条",
+                    "清空历史：cc new / reset",
+                ]
+            )
         session = self._sessions.get(skey)
-        lines: list[str] = [f"引擎：{cc_engine(key)}"]
+        lines: list[str] = [f"引擎：{engine}"]
         if session is not None and session.alive:
             try:
                 response = await session.conn.list_sessions(cwd=str(session.workdir))
@@ -1047,6 +1082,8 @@ class CcManager:
         sid = session_id.strip()
         if not sid:
             return "用法：cc resume <序号|session_id>"
+        if cc_engine(key) == "api":
+            return "api 引擎使用本地多轮历史，不支持恢复指定会话；用 cc new 清空。"
         skey = self._session_key(key)
         session = self._sessions.get(skey)
         if session is not None and session.busy:
@@ -1062,12 +1099,18 @@ class CcManager:
     async def reset(self, key: str) -> str:
         """关闭当前引擎会话并清空上下文。"""
         skey = self._session_key(key)
+        engine = cc_engine(key)
         self._queues.pop(skey, None)
         await self._stop_drain(skey)
         session = self._sessions.pop(skey, None)
+        cc_store.drop(skey)
+        if engine == "api":
+            from .executor import executor as command_executor
+
+            command_executor.cancel(skey)
+            cc_store.drop_history(skey)
         if session is None:
-            cc_store.drop(skey)
-            return "还没有会话，下一条 cc 会新建。"
+            return f"{engine} 会话已重置。" if engine == "api" else "还没有会话，下一条 cc 会新建。"
         await session.close(drop_native=True)
         return f"{session.engine} 会话已重置。"
 
@@ -1077,9 +1120,14 @@ class CcManager:
         queue = self._queues.pop(skey, deque())
         count = len(queue)
         session = self._sessions.get(skey)
-        if session is not None and session.busy:
-            await session.cancel()
-            count += 1
+        if session is not None:
+            if session.busy:
+                await session.cancel()
+                count += 1
+            elif session.engine == "api":
+                message = await session.cancel()
+                if "打断" in message:
+                    count += 1
         return f"已打断 {count} 个任务" if count else "当前没有正在执行的任务。"
 
     def resolve(self, key: str, kind: str) -> str:
@@ -1098,6 +1146,18 @@ class CcManager:
         else:
             state = "空闲"
         queue_len = len(self._queues.get(skey) or ())
+        if session.engine == "api":
+            cfg = cc_api_config()
+            lines = [
+                f"引擎：{session.engine}",
+                f"状态：{state}",
+                f"排队：{queue_len}",
+                f"工作目录：{session.workdir}",
+                f"接口：{cfg['cc_api_model'] or '未配置模型'} @ {cfg['cc_api_base_url']}",
+                f"历史：{session.history_size()} 条",
+                f"空闲回收保留上下文：{'开' if cc_keep_context() else '关'}",
+            ]
+            return "\n".join(lines)
         lines = [
             f"引擎：{session.engine}",
             f"状态：{state}",

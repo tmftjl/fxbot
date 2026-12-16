@@ -26,11 +26,13 @@ DEFAULTS: dict[str, Any] = {
     "cc_tool_display": "off",
     "cc_approve_timeout": 60,
     "cc_busy_behavior": "queue",
+    "cc_api_base_url": "https://api.openai.com/v1",
+    "cc_api_key": "",
+    "cc_api_model": "",
     "allow_sharing": True,
     "allow_debounce": False,
     "allow_typing": False,
     "allow_split": False,
-    "persona": "",
 }
 
 
@@ -212,12 +214,25 @@ def get_ui_schema() -> dict[str, Any]:
                         "helpMessage": "开启后把 agent 的思考片段也发到聊天里。",
                     },
                     {
-                        "field": "persona",
-                        "label": "人格内容",
-                        "component": "Textarea",
-                        "default": DEFAULTS["persona"],
-                        "helpMessage": "留空使用插件内置人格；填写后每次进入服务器模式都会写入「运维」人格。",
-                        "componentProps": {"rows": 10},
+                        "field": "cc_api_base_url",
+                        "label": "API 引擎接口地址",
+                        "component": "Input",
+                        "default": DEFAULTS["cc_api_base_url"],
+                        "helpMessage": "OpenAI 兼容接口地址（如 https://api.deepseek.com/v1），供 cc api 引擎使用。",
+                    },
+                    {
+                        "field": "cc_api_key",
+                        "label": "API 引擎密钥",
+                        "component": "InputPassword",
+                        "default": DEFAULTS["cc_api_key"],
+                        "helpMessage": "直连 API 的密钥；本地无需鉴权的服务可留空。",
+                    },
+                    {
+                        "field": "cc_api_model",
+                        "label": "API 引擎模型",
+                        "component": "Input",
+                        "default": DEFAULTS["cc_api_model"],
+                        "helpMessage": "cc api 引擎使用的模型名，留空时该引擎不可用。",
                     },
                 ],
             }

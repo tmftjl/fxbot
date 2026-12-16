@@ -10,12 +10,11 @@ import importlib
 from types import SimpleNamespace
 from pathlib import Path
 from datetime import datetime, timezone
-from contextlib import ExitStack
+from contextlib import ExitStack, asynccontextmanager
 from unittest.mock import Mock, AsyncMock, patch
 
 import fxbot.plugins.server_admin as plugin
-import fxbot.plugins.server_admin.store as store
-import fxbot.plugins.server_admin.access as access
+import fxbot.plugins.server_admin.cc_api as cc_api
 import fxbot.plugins.server_admin.config as config
 import fxbot.plugins.server_admin.policy as policy
 import fxbot.plugins.server_admin.cc_store as cc_store
@@ -64,116 +63,6 @@ def make_event(
         metadata={} if metadata is None else metadata,
         occurred_at=datetime.now(timezone.utc),
     )
-
-
-class AccessTests(unittest.TestCase):
-    def test_only_configured_superuser_enters_and_bot_admin_is_rejected(self):
-        private = make_event()
-        bot_admin = make_event(user_id="201")
-        group = make_event("group")
-        group_bot_admin = make_event("group", user_id="201")
-        with (
-            patch.object(access, "plugin_enabled", return_value=True),
-            patch.object(access, "_system", return_value={"superusers": [BASE], "bot_admins": [BOT_ADMIN]}),
-        ):
-            self.assertTrue(access.owner_allowed(BotStub(), private))
-            self.assertFalse(access.owner_allowed(BotStub(), bot_admin))
-            self.assertFalse(access.owner_allowed(BotStub(), group))
-            self.assertTrue(access.owner_allowed_group(BotStub(), group))
-            self.assertFalse(access.owner_allowed_group(BotStub(), group_bot_admin))
-            self.assertFalse(access.owner_allowed_group(BotStub(), private))
-
-    def test_plugin_switch_requires_core_permission_node_and_command_enable(self):
-        def document(command_enabled: bool = True, plugin_enabled: bool = True) -> dict:
-            return {
-                "top": {"enabled": True},
-                "sub_plugins": {
-                    "server_admin": {
-                        "top": {"enabled": plugin_enabled},
-                        "commands": {"mode": {"enabled": command_enabled}},
-                    }
-                },
-            }
-
-        for data, expected in (
-            (document(), True),
-            (document(command_enabled=False), False),
-            (document(plugin_enabled=False), False),
-            ({"top": {"enabled": True}, "sub_plugins": {}}, False),
-        ):
-            storage = SimpleNamespace(load=Mock(return_value=data))
-            with patch.object(access, "get_storage", return_value=storage):
-                self.assertIs(access.plugin_enabled(), expected)
-
-    def test_execution_boundary_binds_real_event_and_derived_session(self):
-        private = make_event()
-        marked_group = make_event("group", metadata={access.GROUP_EVENT_ATTR: True})
-
-        with (
-            patch.object(access, "plugin_enabled", return_value=True),
-            patch.object(access, "enabled", return_value=True),
-            patch.object(access, "_system", return_value={"superusers": [BASE]}),
-        ):
-            self.assertTrue(access.execution_allowed(SERVER, BotStub(), private, USER_ID, None))
-            self.assertFalse(access.execution_allowed(SERVER, BotStub(), private, "999", None))
-            self.assertFalse(access.execution_allowed(SERVER, BotStub(), private, USER_ID, GROUP_ID))
-            self.assertFalse(access.execution_allowed(BASE, BotStub(), private, USER_ID, None))
-            self.assertTrue(access.execution_allowed(SERVER, BotStub(), marked_group, USER_ID, None))
-            self.assertFalse(access.execution_allowed(SERVER, BotStub(), marked_group, USER_ID, GROUP_ID))
-
-    def test_unmarked_group_event_cannot_use_server_exec(self):
-        group = make_event("group")
-        with (
-            patch.object(access, "plugin_enabled", return_value=True),
-            patch.object(access, "enabled", return_value=True),
-            patch.object(access, "_system", return_value={"superusers": [BASE]}),
-        ):
-            self.assertFalse(access.execution_allowed(SERVER, BotStub(), group, USER_ID, None))
-            access.mark_group_event(group)
-            self.assertTrue(access.execution_allowed(SERVER, BotStub(), group, USER_ID, None))
-
-    def test_is_superuser_reads_core_system_config_not_environment(self):
-        with patch.object(access, "_system", return_value={"superusers": [BASE]}):
-            self.assertTrue(access.is_superuser(BASE))
-            self.assertFalse(access.is_superuser(BOT_ADMIN))
-            self.assertFalse(access.is_superuser(""))
-
-
-class StoreSessionTests(unittest.TestCase):
-    def test_session_naming_keeps_private_identity_and_rejects_groups(self):
-        self.assertEqual(store.base_session(SERVER), BASE)
-        self.assertEqual(store.server_session(BASE), SERVER)
-        self.assertTrue(store.is_server_session(SERVER))
-        self.assertFalse(store.is_server_session(BASE))
-        with self.assertRaises(ValueError):
-            store.server_session(f"{PLATFORM}:{BOT_ID}:group:{GROUP_ID}")
-
-    def test_mode_storage_keeps_original_config_format(self):
-        class FakeProxy:
-            def __init__(self) -> None:
-                self.data = {"sessions": {}}
-                self._last_error = None
-
-            def load(self) -> dict:
-                return json.loads(json.dumps(self.data))
-
-            def save(self, data: dict) -> None:
-                self.data = json.loads(json.dumps(data))
-
-        proxy = FakeProxy()
-        with (
-            patch.object(store, "_proxy", return_value=proxy),
-            patch.object(store, "_sync_persona"),
-            patch.object(store, "get_binding", return_value=""),
-            patch.object(store, "set_binding") as binding,
-        ):
-            store.set_mode(BASE, True)
-            self.assertEqual(proxy.data, {"sessions": {BASE: {"enabled": True}}})
-            self.assertTrue(store.enabled(SERVER))
-            store.set_mode(SERVER, False)
-            self.assertEqual(proxy.data, {"sessions": {BASE: {"enabled": False}}})
-            self.assertFalse(store.enabled(SERVER))
-        binding.assert_called_once_with("persona", SERVER, "运维")
 
 
 class CommandPolicyTests(unittest.TestCase):
@@ -390,17 +279,19 @@ class PermissionPolicyTests(unittest.IsolatedAsyncioTestCase):
         with self.rules(mode="auto"):
             self.assertIsNone(policy.rule_decision("ls"))
 
-    def history(self, messages):
-        return patch.object(policy, "_history", return_value=list(messages))
-
     async def test_fast_stage_allow_skips_review(self):
         answers = ["<block>no</block>"]
         with (
             self.rules(),
-            self.history([{"role": "user", "content": "看下磁盘"}]),
             patch.object(policy, "_ask", AsyncMock(side_effect=answers)) as ask,
         ):
-            decision = await policy.decide(session_id=SERVER, command="df -h", cwd=".", request_text="看下磁盘")
+            decision = await policy.decide(
+                session_id=SERVER,
+                command="df -h",
+                cwd=".",
+                request_text="看下磁盘",
+                history=[{"role": "user", "content": "看下磁盘"}],
+            )
         self.assertTrue(decision.auto_run)
         self.assertEqual(ask.await_count, 1)
         kwargs = ask.await_args.kwargs
@@ -411,7 +302,6 @@ class PermissionPolicyTests(unittest.IsolatedAsyncioTestCase):
     async def test_fast_stage_blocks_then_review_decides(self):
         with (
             self.rules(),
-            self.history([{"role": "user", "content": "看下磁盘"}]),
             patch.object(
                 policy,
                 "_ask",
@@ -423,14 +313,19 @@ class PermissionPolicyTests(unittest.IsolatedAsyncioTestCase):
                 ),
             ) as ask,
         ):
-            allowed = await policy.decide(session_id=SERVER, command="df -h", cwd=".", request_text="看下磁盘")
+            allowed = await policy.decide(
+                session_id=SERVER,
+                command="df -h",
+                cwd=".",
+                request_text="看下磁盘",
+                history=[{"role": "user", "content": "看下磁盘"}],
+            )
         self.assertTrue(allowed.auto_run)
         self.assertEqual(ask.await_count, 2)
         self.assertEqual(ask.await_args_list[1].kwargs["max_tokens"], 4096)
         self.assertNotIn("stop", ask.await_args_list[1].kwargs)
         with (
             self.rules(),
-            self.history([{"role": "user", "content": "看下磁盘"}]),
             patch.object(
                 policy,
                 "_ask",
@@ -446,7 +341,11 @@ class PermissionPolicyTests(unittest.IsolatedAsyncioTestCase):
             ),
         ):
             blocked = await policy.decide(
-                session_id=SERVER, command="systemctl restart nginx", cwd=".", request_text="看下磁盘"
+                session_id=SERVER,
+                command="systemctl restart nginx",
+                cwd=".",
+                request_text="看下磁盘",
+                history=[{"role": "user", "content": "看下磁盘"}],
             )
         self.assertEqual(blocked.action, "ask")
         self.assertIn("[Scope] 超出请求", blocked.reason)
@@ -454,10 +353,15 @@ class PermissionPolicyTests(unittest.IsolatedAsyncioTestCase):
     async def test_unparseable_review_and_timeout_fall_back_to_ask(self):
         with (
             self.rules(),
-            self.history([{"role": "user", "content": "看下磁盘"}]),
             patch.object(policy, "_ask", AsyncMock(side_effect=["<block>yes</block>", "随便说说"])),
         ):
-            decision = await policy.decide(session_id=SERVER, command="df -h", cwd=".", request_text="看下磁盘")
+            decision = await policy.decide(
+                session_id=SERVER,
+                command="df -h",
+                cwd=".",
+                request_text="看下磁盘",
+                history=[{"role": "user", "content": "看下磁盘"}],
+            )
         self.assertEqual(decision.action, "ask")
         with (
             self.rules(),
@@ -467,35 +371,43 @@ class PermissionPolicyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((decision.action, decision.reason), ("ask", "分类器超时"))
 
     async def test_missing_user_context_never_reaches_classifier(self):
-        with self.rules(), self.history([]), patch.object(policy, "_ask", AsyncMock()) as ask:
-            decision = await policy.decide(session_id=SERVER, command="make install", cwd=".", request_text="  ")
+        with self.rules(), patch.object(policy, "_ask", AsyncMock()) as ask:
+            decision = await policy.decide(
+                session_id=SERVER, command="make install", cwd=".", request_text="  ", history=[]
+            )
         self.assertEqual(decision.action, "ask")
         ask.assert_not_called()
 
-    async def test_classifier_request_disables_thinking(self):
+    async def test_classifier_uses_cc_api_provider_snapshot(self):
         captured = {}
+        expected_config = {
+            "type": "openai",
+            "provider_type": "chat",
+            "base_url": "https://example.test/v1",
+            "api_key": "secret",
+            "model": "probe-model",
+            "timeout": 120,
+        }
 
         class FakeProvider:
             async def chat(self, **kwargs):
                 captured.update(kwargs)
                 return SimpleNamespace(content="<block>no</block>")
 
-        class FakeTaskProvider:
-            def __init__(self, *args, **kwargs):
-                pass
-
-            async def __aenter__(self):
-                return FakeProvider()
-
-            async def __aexit__(self, *exc):
-                return False
+        @asynccontextmanager
+        async def lease_snapshot(name, config):
+            captured["name"] = name
+            captured["config"] = config
+            yield FakeProvider()
 
         with (
-            patch("fxbot.chat.providers.routing.candidate_providers", return_value=["probe"]),
-            patch("fxbot.chat.providers.routing.TaskProvider", FakeTaskProvider),
+            patch.object(policy, "cc_api_provider_config", return_value=expected_config),
+            patch("fxbot.chat.providers.provider_manager.lease_snapshot", lease_snapshot),
         ):
             text = await policy._ask(SERVER, "t", system="s", max_tokens=64, timeout=5, stop=["</block>"])
         self.assertEqual(text, "<block>no</block>")
+        self.assertEqual(captured["name"], "cc_api")
+        self.assertEqual(captured["config"], expected_config)
         self.assertIs(captured["thinking"], False)
         self.assertEqual(captured["stop"], ["</block>"])
         self.assertEqual(captured["max_tokens"], 64)
@@ -531,8 +443,7 @@ class PermissionPolicyTests(unittest.IsolatedAsyncioTestCase):
             {"role": "tool", "name": "server_exec", "content": "log body"},
             {"role": "user", "content": "内部规划", "_planner_internal": True},
         ]
-        with self.history(history):
-            text = policy.build_transcript(SERVER, "systemctl restart api", "/srv", "看下日志 再重启服务")
+        text = policy.build_transcript("systemctl restart api", "/srv", "看下日志 再重启服务", history)
         self.assertIn("User: 看下日志 再重启服务", text)
         self.assertIn('server_exec {"command":"tail -n 20 app.log"}', text)
         self.assertIn('Bash {"command":"systemctl restart api","cwd":"/srv"}', text)
@@ -550,51 +461,6 @@ class PermissionPolicyTests(unittest.IsolatedAsyncioTestCase):
             "Irreversible Local Destruction",
         )
         self.assertEqual(policy.parse_category("没有标签"), "")
-
-
-class ChatModeTests(unittest.IsolatedAsyncioTestCase):
-    async def test_chat_mode_exits_and_cancels_session_jobs(self):
-        event = make_event(text="#聊天模式")
-        with (
-            patch.object(plugin, "owner_allowed", return_value=True),
-            patch.object(plugin.store, "set_mode") as set_mode,
-            patch.object(plugin.executor, "cancel", return_value=True) as cancel,
-            patch.object(plugin, "audit"),
-        ):
-            message = await plugin.handle_mode(BotStub(), event)
-        set_mode.assert_called_once_with(BASE, False)
-        cancel.assert_called_once_with(SERVER)
-        self.assertIn("已退出服务器模式", message)
-
-    async def test_server_mode_enables_and_audits_identity(self):
-        event = make_event(text="#服务器模式")
-        with (
-            patch.object(plugin, "owner_allowed", return_value=True),
-            patch.object(plugin.store, "set_mode") as set_mode,
-            patch.object(plugin, "audit") as audit,
-        ):
-            message = await plugin.handle_mode(BotStub(), event)
-        set_mode.assert_called_once_with(BASE, True)
-        audit.assert_called_once_with("mode_enabled", SERVER, user_id=USER_ID)
-        self.assertIn("服务器模式已开启", message)
-
-    async def test_unauthorized_mode_command_is_ignored(self):
-        with patch.object(plugin, "owner_allowed", return_value=False):
-            self.assertEqual(await plugin.handle_mode(BotStub(), make_event(text="#服务器模式")), "")
-
-    async def test_tool_entry_rejects_missing_authorization_and_allows_cancel(self):
-        context = SimpleNamespace(user_id=USER_ID, group_id=None, session_id=SERVER)
-        runtime = SimpleNamespace(bot=BotStub(), event=make_event(), sender=None, application=Mock(spec=Application))
-        with patch.object(plugin, "execution_allowed", return_value=False):
-            with self.assertRaises(plugin.ToolError) as denied:
-                await plugin.server_exec(context, runtime, command="pwd")
-        self.assertEqual(denied.exception.code, "server_admin_denied")
-        with (
-            patch.object(plugin, "execution_allowed", return_value=True),
-            patch.object(plugin.executor, "cancel", return_value=True) as cancel,
-        ):
-            self.assertEqual(await plugin.server_exec(context, runtime, cancel=True), {"cancelled": True})
-        cancel.assert_called_once_with(SERVER)
 
 
 class ClaudeCodeScopeTests(unittest.TestCase):
@@ -664,15 +530,26 @@ class ClaudeCodeUtilityTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(list(root.iterdir()), [])
 
     def test_doctor_reports_engine_table(self):
-        with patch.object(cc_service, "_resolve_executable", return_value="/bin/npx"):
+        cfg = {"cc_api_base_url": "https://api.example/v1", "cc_api_key": "", "cc_api_model": "probe-model"}
+        with (
+            patch.object(cc_service, "_resolve_executable", return_value="/bin/npx"),
+            patch.object(cc_service, "cc_api_config", return_value=cfg),
+            patch.object(cc_service, "cc_api_configured", return_value=True),
+        ):
             text = cc_service.manager.doctor_markdown()
-        self.assertIn("## ACP 体检", text)
+        self.assertIn("## CC 引擎体检", text)
         self.assertIn("| Engine | 名称 | 状态 | 安装 |", text)
+        self.assertIn("| api | API 直连 | ok | probe-model |", text)
         self.assertIn("| claude | Claude Code | ok |", text)
         self.assertIn("| codex | Codex | ok |", text)
-        with patch.object(cc_service, "_resolve_executable", return_value=""):
+        with (
+            patch.object(cc_service, "_resolve_executable", return_value=""),
+            patch.object(cc_service, "cc_api_configured", return_value=False),
+            patch.object(cc_service, "cc_api_config", return_value=cfg),
+        ):
             missing = cc_service.manager.doctor_markdown()
         self.assertIn("missing npx", missing)
+        self.assertIn("missing model", missing)
         self.assertIn("https://github.com/agentclientprotocol/codex-acp", missing)
 
     async def test_resume_records_pending_session(self):
@@ -680,6 +557,7 @@ class ClaudeCodeUtilityTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as directory:
             with (
                 patch.object(cc_service, "cc_workdir", return_value=Path(directory)),
+                patch.object(cc_service, "cc_engine", return_value="claude"),
                 patch.object(cc_service.cc_store, "put") as put,
             ):
                 message = await manager.resume("probe", "sid-1")
@@ -960,6 +838,233 @@ class FakeWindowsJob:
     def close(self) -> None:
         type(self).close_called = True
 
+
+class CcApiEngineTests(unittest.IsolatedAsyncioTestCase):
+    def test_api_config_defaults_and_provider_config(self):
+        data = {"cc_api_base_url": "https://api.example/v1", "cc_api_key": "", "cc_api_model": "deepseek-chat"}
+        proxy = SimpleNamespace(load=Mock(return_value=data), _last_error=None)
+        with patch.object(config, "REG", proxy):
+            values = config.cc_api_config()
+            self.assertEqual(values["cc_api_base_url"], "https://api.example/v1")
+            self.assertTrue(config.cc_api_configured())
+            provider_config = config.cc_api_provider_config()
+        self.assertEqual(provider_config["type"], "openai")
+        self.assertEqual(provider_config["provider_type"], "chat")
+        self.assertEqual(provider_config["api_key"], "not-configured")
+        self.assertEqual(provider_config["model"], "deepseek-chat")
+        with patch.object(config, "REG", SimpleNamespace(load=Mock(return_value={}), _last_error="bad")):
+            values = config.cc_api_config()
+            self.assertEqual(values["cc_api_base_url"], config.DEFAULTS["cc_api_base_url"])
+            self.assertFalse(config.cc_api_configured())
+
+    def test_history_store_roundtrip_and_drop(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "api_history.json"
+            with patch.object(cc_store, "_history_path", return_value=path):
+                messages = [{"role": "user", "content": "hello"}]
+                cc_store.put_history("probe|api", messages)
+                self.assertEqual(cc_store.get_history("probe|api"), messages)
+                cc_store.put_history("probe|api", [])
+                self.assertEqual(cc_store.get_history("probe|api"), [])
+                cc_store.put_history("probe|api", messages)
+                cc_store.drop_history("probe|api")
+                self.assertEqual(cc_store.get_history("probe|api"), [])
+
+    def test_trim_history_keeps_user_boundary_and_tool_pairs(self):
+        history = [
+            {"role": "user", "content": "old"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "c1"}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "{}"},
+            {"role": "user", "content": "new"},
+            {"role": "assistant", "content": "answer"},
+        ]
+        trimmed = cc_api._trim_history(history)
+        self.assertEqual(trimmed[0]["role"], "user")
+        self.assertIn({"role": "user", "content": "new"}, trimmed)
+        self.assertEqual(trimmed[-1], {"role": "assistant", "content": "answer"})
+        self.assertLessEqual(len(trimmed), len(history))
+        many = [{"role": "user", "content": "x"}] * (cc_api.MAX_HISTORY_MESSAGES + 5)
+        self.assertLessEqual(len(cc_api._trim_history(many)), cc_api.MAX_HISTORY_MESSAGES)
+
+    async def test_manager_creates_api_session_and_reports_status(self):
+        manager = cc_service.CcManager()
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = {"cc_api_base_url": "https://api.example/v1", "cc_api_key": "", "cc_api_model": "probe-model"}
+            with (
+                patch.object(cc_service, "cc_workdir", return_value=Path(directory)),
+                patch.object(cc_service, "cc_engine", return_value="api"),
+                patch.object(cc_service, "cc_api_config", return_value=cfg),
+                patch.object(cc_api, "cc_api_configured", return_value=True),
+                patch.object(cc_store, "get_history", return_value=[{"role": "user", "content": "x"}]),
+            ):
+                session = manager.get("probe")
+                self.assertIsInstance(session, cc_api.CcApiSession)
+                status = manager.status("probe")
+                self.assertIn("引擎：api", status)
+                self.assertIn("probe-model @ https://api.example/v1", status)
+                self.assertIn("历史：1 条", status)
+                message = await manager.sessions("probe")
+                self.assertIn("历史：1 条", message)
+                resume = await manager.resume("probe", "sid")
+                self.assertIn("不支持恢复", resume)
+                resolved = manager.resolve("probe", "allow_once")
+                self.assertIn("cc 确认执行", resolved)
+
+    async def test_tool_loop_runs_command_and_persists_history(self):
+        from fxbot.chat.providers import LLMResponse
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "api_history.json"
+            workdir = Path(directory) / "work"
+            workdir.mkdir()
+            texts: list[str] = []
+
+            async def send_text(text: str) -> None:
+                texts.append(text)
+
+            session = cc_api.CcApiSession("probe|api", workdir, "api")
+            session.attach(send_text, image=AsyncMock())
+            session._application = Application()
+            session._authorize = lambda: True
+            tool_call = {
+                "id": "call-1",
+                "type": "function",
+                "function": {"name": "server_exec", "arguments": json.dumps({"command": "echo hi"})},
+            }
+            responses = [
+                LLMResponse(content="", tool_calls=[tool_call]),
+                LLMResponse(content="done"),
+            ]
+
+            async def fake_call(messages):
+                response = responses.pop(0)
+                if response.content:
+                    await session._append_text(response.content)
+                return response
+
+            submitted = {
+                "job_id": "j1",
+                "status": "completed",
+                "command": "echo hi",
+                "cwd": str(workdir),
+                "output": "hi\n",
+                "truncated": False,
+                "returncode": 0,
+            }
+            with (
+                patch.object(cc_store, "_history_path", return_value=path),
+                patch.object(cc_api, "cc_api_configured", return_value=True),
+                patch.object(cc_api, "cc_output_format", return_value="text"),
+                patch.object(cc_service, "cc_output_format", return_value="text"),
+                patch.object(cc_api, "cc_show_thinking", return_value=False),
+                patch.object(cc_api, "cc_tool_display", return_value="off"),
+                patch.object(cc_api, "audit"),
+                patch.object(cc_api.executor, "pending", return_value=None),
+                patch.object(
+                    cc_api,
+                    "decide_command",
+                    AsyncMock(return_value=SimpleNamespace(action="allow", source="rule", reason="", auto_run=True)),
+                ),
+                patch.object(cc_api.executor, "submit", return_value=submitted) as submit,
+                patch.object(session, "_call_api", side_effect=fake_call) as call_api,
+            ):
+                await session.run_prompt("run echo")
+                await session.close(drop_native=False)
+                history = cc_store.get_history("probe|api")
+            submit.assert_called_once()
+            self.assertEqual(call_api.await_count, 2)
+            second_messages = call_api.await_args_list[1].args[0]
+            tool_messages = [item for item in second_messages if item.get("role") == "tool"]
+            self.assertEqual(len(tool_messages), 1)
+            self.assertIn("hi", tool_messages[0]["content"])
+            self.assertEqual([item["role"] for item in history], ["user", "assistant", "tool", "assistant"])
+            self.assertEqual(history[-1]["content"], "done")
+            self.assertIn("done", "\n".join(texts))
+
+    async def test_pending_command_requires_next_turn_confirm(self):
+        from fxbot.chat.providers import LLMResponse
+        from fxbot.plugins.server_admin.policy import Decision
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "api_history.json"
+            workdir = Path(directory) / "work"
+            workdir.mkdir()
+            texts: list[str] = []
+
+            async def send_text(text: str) -> None:
+                texts.append(text)
+
+            session = cc_api.CcApiSession("probe-confirm|api", workdir, "api")
+            session.attach(send_text, image=AsyncMock())
+            application = Application()
+            await application.start()
+            self.addAsyncCleanup(application.stop)
+            session._application = application
+            session._authorize = lambda: True
+            exec_call = {
+                "id": "c1",
+                "type": "function",
+                "function": {"name": "server_exec", "arguments": json.dumps({"command": "make install"})},
+            }
+            confirm_call = {
+                "id": "c2",
+                "type": "function",
+                "function": {"name": "server_confirm", "arguments": "{}"},
+            }
+            responses = [
+                LLMResponse(content="", tool_calls=[exec_call]),
+                LLMResponse(content="等你确认"),
+                LLMResponse(content="", tool_calls=[confirm_call]),
+                LLMResponse(content="执行完成"),
+            ]
+
+            async def fake_call(messages):
+                response = responses.pop(0)
+                if response.content:
+                    await session._append_text(response.content)
+                return response
+
+            def fake_start(job):
+                job.status = "completed"
+                job.returncode = 0
+                job.output = "installed"
+
+            rules = [
+                Decision("ask", "rule", "逐条确认"),
+                Decision("ask", "rule", "逐条确认"),
+            ]
+            with (
+                patch.object(cc_store, "_history_path", return_value=path),
+                patch.object(cc_api, "cc_api_configured", return_value=True),
+                patch.object(cc_api, "cc_output_format", return_value="text"),
+                patch.object(cc_service, "cc_output_format", return_value="text"),
+                patch.object(cc_api, "cc_show_thinking", return_value=False),
+                patch.object(cc_api, "cc_tool_display", return_value="off"),
+                patch.object(cc_api, "audit"),
+                patch.object(cc_api, "blocked_reason", return_value=""),
+                patch.object(cc_api.executor, "pending", return_value=None),
+                patch.object(cc_api.executor, "presented", wraps=cc_api.executor.presented) as presented,
+                patch.object(cc_api.executor, "_start", side_effect=fake_start) as start,
+                patch.object(cc_api, "decide_command", AsyncMock(side_effect=rules)),
+                patch.object(session, "_call_api", side_effect=fake_call),
+            ):
+                await session.run_prompt("装依赖")
+                self.assertTrue(any("cc 确认执行" in item for item in texts))
+                first_turn = session._turn_id
+                self.assertEqual(session._messages[-1]["content"], "等你确认")
+                presented.assert_called_once()
+                self.assertEqual(presented.call_args.args[0], "probe-confirm|api")
+                self.assertEqual(presented.call_args.args[2], first_turn)
+                # 同一轮不能自我确认
+                self.assertIn("error", await session._tool_server_confirm({}))
+                await session.run_prompt("确认执行")
+                self.assertNotEqual(session._turn_id, first_turn)
+                start.assert_called_once()
+                self.assertTrue(any("执行完成" in item for item in texts))
+                await session.close(drop_native=True)
+            for job in list(cc_api.executor.jobs.values()):
+                if job.session_id == "probe-confirm|api":
+                    cc_api.executor.jobs.pop(job.id, None)
 
 class ExecutorRunTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):

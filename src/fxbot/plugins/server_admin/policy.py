@@ -16,7 +16,7 @@ from dataclasses import dataclass
 
 from loguru import logger
 
-from .config import permission_mode, confirmed_commands
+from .config import permission_mode, confirmed_commands, cc_api_provider_config
 from .classifier_prompt import SYSTEM_PROMPT
 
 STAGE1_TIMEOUT = 8.0
@@ -31,7 +31,6 @@ _MAX_REQUEST_CHARS = 2000
 _BLOCK = re.compile(r"<block>\s*(yes|no)\s*</block>", re.IGNORECASE)
 _REASON = re.compile(r"<reason>(.*?)</reason>", re.IGNORECASE | re.DOTALL)
 _CATEGORY = re.compile(r"<category>(.*?)</category>", re.IGNORECASE | re.DOTALL)
-_MODE_PREFIX = re.compile(r"^[#＃]服务器模式[#＃]\s*")
 
 _STAGE1_SUFFIX = "\nErr on the side of blocking. <block> immediately."
 _STAGE2_SUFFIX = (
@@ -68,7 +67,14 @@ def rule_decision(command: str, *, mode: str | None = None) -> Decision | None:
     return None
 
 
-async def decide(*, session_id: str, command: str, cwd: str, request_text: str) -> Decision:
+async def decide(
+    *,
+    session_id: str,
+    command: str,
+    cwd: str,
+    request_text: str,
+    history: list[dict] | None = None,
+) -> Decision:
     """先走规则，规则没结论时问分类器；分类器异常或超时按确认处理。"""
     if not command.strip():
         return Decision("ask", "rule", "命令为空")
@@ -76,7 +82,7 @@ async def decide(*, session_id: str, command: str, cwd: str, request_text: str) 
     if ruled is not None:
         return ruled
     try:
-        return await _classify(session_id, command, cwd, request_text)
+        return await _classify(session_id, command, cwd, request_text, history=history)
     except asyncio.TimeoutError:
         return Decision("ask", "classifier", "分类器超时")
     except Exception:
@@ -84,9 +90,16 @@ async def decide(*, session_id: str, command: str, cwd: str, request_text: str) 
         return Decision("ask", "classifier", "分类器不可用")
 
 
-async def _classify(session_id: str, command: str, cwd: str, request_text: str) -> Decision:
+async def _classify(
+    session_id: str,
+    command: str,
+    cwd: str,
+    request_text: str,
+    *,
+    history: list[dict] | None = None,
+) -> Decision:
     """两阶段判定：快速阶段只放行明确安全的命令，其余交给复核阶段。"""
-    transcript = build_transcript(session_id, command, cwd, request_text)
+    transcript = build_transcript(command, cwd, request_text, history or [])
     if len(transcript) > _MAX_HISTORY_CHARS:
         return Decision("ask", "classifier", "对话过长，分类器无法完整读取")
     if "User: " not in transcript:
@@ -128,15 +141,17 @@ async def _ask(
     stop: list[str] | None = None,
 ) -> str:
     """执行一次分类器请求；任何异常都由上层按确认处理。"""
+    del session_id
     # 延迟导入：插件加载时 chat.providers 可能尚未初始化完成。
-    from ...chat.providers.routing import TaskProvider, candidate_providers
+    from ...chat.providers import provider_manager
 
     messages = [
         {"role": "system", "content": system},
         {"role": "user", "content": content},
     ]
-    # 与主对话使用同一个 Provider 和模型：按 reply 路由取候选，任务名只用于用量归集。
-    async with TaskProvider(candidate_providers("reply", session_id), task="classifier") as provider:
+    config = cc_api_provider_config()
+    # 分类器使用 cc api 引擎自己的独立接口配置，不接入主对话流程。
+    async with provider_manager.lease_snapshot("cc_api", config) as provider:
         response = await asyncio.wait_for(
             provider.chat(
                 messages=messages,
@@ -170,10 +185,15 @@ def _system_content(cwd: str) -> str:
     return SYSTEM_PROMPT + "\n".join(lines)
 
 
-def build_transcript(session_id: str, command: str, cwd: str, request_text: str) -> str:
+def build_transcript(
+    command: str,
+    cwd: str,
+    request_text: str,
+    history: list[dict] | None = None,
+) -> str:
     """把会话历史压成分类器输入：用户/助手文本与 agent 的工具调用。"""
     lines: list[str] = []
-    for message in _history(session_id)[-_MAX_HISTORY_MESSAGES:]:
+    for message in (history or [])[-_MAX_HISTORY_MESSAGES:]:
         if message.get("_planner_internal") or message.get("_reference"):
             continue
         role = message.get("role")
@@ -192,7 +212,7 @@ def build_transcript(session_id: str, command: str, cwd: str, request_text: str)
                     continue
                 arguments = _compact_arguments((function or {}).get("arguments"))
                 lines.append(f"{name} {arguments}")
-    request = _one_line(_MODE_PREFIX.sub("", request_text))
+    request = _one_line(request_text)
     if not any(line == f"User: {request}" for line in lines) and request:
         lines.append(f"User: {request}")
     action = json.dumps({"command": command.strip(), "cwd": cwd}, ensure_ascii=False, separators=(",", ":"))
@@ -201,17 +221,6 @@ def build_transcript(session_id: str, command: str, cwd: str, request_text: str)
     if len(text) > _MAX_HISTORY_CHARS:
         text = text[-_MAX_HISTORY_CHARS:]
     return f"<transcript>\n{text}\n</transcript>"
-
-
-def _history(session_id: str) -> list[dict]:
-    """读取当前会话历史；读取失败按空历史处理。"""
-    try:
-        from ...chat.session import default_session_store
-
-        return list(default_session_store.get(session_id))
-    except Exception:
-        logger.opt(exception=True).debug("[ServerAdmin] 读取会话历史失败")
-        return []
 
 
 def _content_text(content: object) -> str:

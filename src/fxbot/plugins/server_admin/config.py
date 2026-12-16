@@ -71,14 +71,6 @@ def policy_switches() -> dict[str, bool]:
     return {key: rules.get(key, DEFAULTS[key]) is True for key in _POLICY_KEYS}
 
 
-def persona_text() -> str:
-    """控制台填写的运维人格；留空或配置不可读时使用插件内置版本。"""
-    rules = REG.load()
-    if REG._last_error is not None:
-        return ""
-    return str(rules.get("persona") or "").strip()
-
-
 def blocked_reason(command: str) -> str:
     """命中禁用规则时返回该规则；配置读不出来时按拒绝处理。"""
     rules = REG.load()
@@ -100,13 +92,45 @@ CC_ENGINE_COMMANDS: dict[str, tuple[str, ...]] = {
     "claude": ("npx", "-y", "@agentclientprotocol/claude-agent-acp@0.112.0"),
     "codex": ("npx", "-y", "@agentclientprotocol/codex-acp@2.0.1"),
 }
-CC_ENGINES = tuple(CC_ENGINE_COMMANDS)
+CC_ENGINES = ("api", *CC_ENGINE_COMMANDS)
 
 
 def cc_agent_command(engine: str = "claude") -> list[str]:
     """ACP 适配器启动命令，按引擎固定版本。"""
     command = CC_ENGINE_COMMANDS.get(engine) or CC_ENGINE_COMMANDS["claude"]
     return list(command)
+
+
+def cc_api_config() -> dict[str, str]:
+    """直连 API 引擎配置；配置不可读时沿用默认值。"""
+    rules = REG.load()
+    if REG._last_error is not None:
+        rules = {}
+    values = {
+        key: str(rules.get(key, DEFAULTS[key]) or "").strip()
+        for key in ("cc_api_base_url", "cc_api_key", "cc_api_model")
+    }
+    if not values["cc_api_base_url"]:
+        values["cc_api_base_url"] = str(DEFAULTS["cc_api_base_url"])
+    return values
+
+
+def cc_api_provider_config() -> dict[str, object]:
+    """把直连 API 配置组装成 Provider 管理器可用的快照配置。"""
+    values = cc_api_config()
+    return {
+        "type": "openai",
+        "provider_type": "chat",
+        "base_url": values["cc_api_base_url"],
+        "api_key": values["cc_api_key"] or "not-configured",
+        "model": values["cc_api_model"],
+        "timeout": 120,
+    }
+
+
+def cc_api_configured() -> bool:
+    """直连 API 是否至少填了模型名。"""
+    return bool(cc_api_config()["cc_api_model"])
 
 
 def cc_workdir(key: str) -> Path:
@@ -197,7 +221,7 @@ def cc_engine(key: str) -> str:
     from . import cc_store
 
     engine = cc_store.get_engine(key)
-    return engine if engine in CC_ENGINE_COMMANDS else "claude"
+    return engine if engine in CC_ENGINES else "claude"
 
 
 def cc_session_scope() -> str:
