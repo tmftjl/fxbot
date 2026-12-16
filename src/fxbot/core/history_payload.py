@@ -32,7 +32,10 @@ def text_archive(item: dict[str, Any]) -> dict[str, Any]:
             original_segments.append({"type": "forward"})
     for segment in original_segments:
         kind = segment.get("type")
-        if kind in RICH_TYPES:
+        if kind == "forward":
+            # 转发是包含正文的消息集合；文本和原始远程媒体引用随归档保存。
+            segments.append(deepcopy(segment))
+        elif kind in RICH_TYPES:
             expired = True
             placeholder: dict[str, Any] = {"type": kind, "expired": True}
             if kind in {"image", "video", "voice", "file"}:
@@ -62,5 +65,5 @@ def text_archive(item: dict[str, Any]) -> dict[str, Any]:
     reply = archived.get("reply")
     if isinstance(reply, dict):
         reply.pop("segments", None)
-    archived.update(segments=segments, media=[], forward_id="", media_expired=expired or bool(item.get("media")))
+    archived.update(segments=segments, media=[], media_expired=expired or bool(item.get("media")))
     return archived

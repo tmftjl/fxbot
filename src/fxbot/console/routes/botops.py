@@ -24,7 +24,7 @@ from fastapi.responses import FileResponse
 
 from ..auth import sse_auth, bearer_auth, get_console_token
 from ...core import Message, Capability, SessionTarget, MessageSegment
-from ...core.media import touch, dimensions, image_preview
+from ...core.media import touch, dimensions, media_preview
 from ...core.types import UnsupportedCapability
 from ...core.history import serialize_segments
 from ...core.errors import BotOffline, ActionFailed
@@ -264,7 +264,7 @@ def _media_entry(value: Any, token: str) -> dict[str, Any] | None:
         return entry
     original = src
     if src.startswith("preview:"):
-        if image_preview(src.removeprefix("preview:")) is None:
+        if media_preview(src.removeprefix("preview:")) is None:
             entry["expired"] = True
             return entry
         src = f"/fxbot/botops/preview/{src.removeprefix('preview:')}?token={token}"
@@ -688,14 +688,31 @@ async def set_pinned(request: Request, payload: dict[str, Any]) -> dict[str, Any
 
 
 @media_router.get("/preview/{identity}")
-async def get_preview(identity: str) -> Response:
+async def get_preview(identity: str, request: Request) -> Response:
     if not re.fullmatch(r"[0-9a-f]{64}", identity):
         raise HTTPException(404, "预览不存在")
-    preview = image_preview(identity)
+    preview = media_preview(identity)
     if preview is None:
         raise HTTPException(404, "运行期预览已释放")
     content, mime = preview
-    return Response(content, media_type=mime, headers={"Cache-Control": "private, no-store"})
+    headers = {"Cache-Control": "private, no-store", "Accept-Ranges": "bytes"}
+    byte_range = request.headers.get("range")
+    if byte_range:
+        match = re.fullmatch(r"bytes=(\d*)-(\d*)", byte_range)
+        size = len(content)
+        if match is None or not any(match.groups()):
+            return Response(status_code=416, headers={**headers, "Content-Range": f"bytes */{size}"})
+        first, last = match.groups()
+        if first:
+            start = int(first)
+            end = min(int(last), size - 1) if last else size - 1
+        else:
+            start, end = max(0, size - int(last)), size - 1
+        if start >= size or start > end:
+            return Response(status_code=416, headers={**headers, "Content-Range": f"bytes */{size}"})
+        return Response(content[start:end + 1], status_code=206, media_type=mime,
+                        headers={**headers, "Content-Range": f"bytes {start}-{end}/{size}"})
+    return Response(content, media_type=mime, headers=headers)
 
 
 @media_router.get("/media/{name}")

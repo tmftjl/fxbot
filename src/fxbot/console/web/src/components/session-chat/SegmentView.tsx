@@ -275,7 +275,7 @@ function ForwardSegment({ seg, onOpenForward }: {
   onOpenForward?: SegmentViewProps['onOpenForward']
 }) {
   const [open, setOpen] = useState(false)
-  const items = seg.items || []
+  const items = (seg.items || []).filter((row) => row.length > 0)
   const embedded = items.length > 0
   const enabled = embedded || (!!seg.id && !!onOpenForward)
   return <div className="my-1 max-w-full rounded-lg border border-border/60 bg-background/70">

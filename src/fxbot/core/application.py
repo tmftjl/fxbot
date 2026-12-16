@@ -11,7 +11,7 @@ from collections.abc import Callable, Awaitable, Coroutine
 
 from loguru import logger
 
-from .types import Message, BotClient, SessionTarget
+from .types import Message, MessageSegment, BotClient, SessionTarget
 from .router import Router
 
 Hook = Callable[[], Awaitable[None]]
@@ -164,7 +164,8 @@ class Application:
             async def observed_forward(target: SessionTarget, messages: list[Message]) -> Any:
                 result = await forward(target, messages)
                 await self._notify_sent(bot, target)
-                await self._notify_recorded(bot, target, Message.text("[合并转发]"), result)
+                recorded = Message([MessageSegment("forward", {"messages": list(messages)})])
+                await self._notify_recorded(bot, target, recorded, result)
                 return result
 
             setattr(observed_forward, "_fxbot_observed_forward", True)

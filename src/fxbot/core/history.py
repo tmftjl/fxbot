@@ -10,7 +10,7 @@ from typing import Any
 from hashlib import sha256
 from pathlib import Path
 from collections import deque
-from dataclasses import field, dataclass
+from dataclasses import field, dataclass, replace
 from io import BytesIO
 from urllib.parse import parse_qs, urlparse
 
@@ -21,10 +21,11 @@ from .media import (
     MEDIA_BYTES,
     THUMB_BYTES,
     dimensions,
-    cache_image_preview,
-    prune_image_previews,
+    cache_media_preview,
+    prune_media_previews,
 )
-from .types import Event, MessageSegment
+from .types import Event, Message, MessageSegment
+from .capabilities import Capability
 from .history_db import HistoryDatabase
 from ..utils.paths import data_dir, cache_dir
 
@@ -207,10 +208,13 @@ def _json_data(value: Any) -> Any:
     return str(value)
 
 
-def _forward_content(data: dict[str, Any], depth: int) -> dict[str, Any]:
+def _forward_content(data: dict[str, Any], depth: int, *, outbound: bool = False) -> dict[str, Any]:
     nodes = data.get("messages", data.get("nodes"))
     if nodes is None:
-        nodes = [{"content": data.get("content", [])}]
+        content = data.get("content")
+        if not content:
+            return {}
+        nodes = [{"content": content}]
     if not isinstance(nodes, list):
         return {}
     result: dict[str, Any] = {"count": len(nodes), "items": []}
@@ -219,7 +223,7 @@ def _forward_content(data: dict[str, Any], depth: int) -> dict[str, Any]:
     for node in nodes[:100]:
         content = node.get("data", node) if isinstance(node, dict) else node
         if isinstance(content, dict):
-            content = content.get("content", content.get("message", []))
+            content = content.get("message") or content.get("content") or []
         if hasattr(content, "segments"):
             parts = content.segments
         elif isinstance(content, list):
@@ -242,7 +246,24 @@ def _forward_content(data: dict[str, Any], depth: int) -> dict[str, Any]:
             parts = [MessageSegment.text(content)]
         else:
             continue
-        result["items"].append(_inbound_segments(parts, depth=depth + 1)[0])
+        if outbound:
+            sources: list[tuple[str, Any]] = []
+            sizes: list[dict[str, int]] = []
+            specs, _ = _outbound_segment_specs(parts, sources, sizes, depth=depth + 1)
+            resolved = {}
+            for index, (kind, source) in enumerate(sources):
+                value = _media_value(source, kind, sizes[index])
+                if value is None and kind in {"image", "video", "voice"}:
+                    preview = cache_media_preview(source)
+                    if preview:
+                        value = {"type": kind, "src": preview, **sizes[index]}
+                if value is not None:
+                    resolved[index] = value
+            parsed = _compose_outbound_segments(specs, resolved)
+        else:
+            parsed = _inbound_segments(parts, depth=depth + 1)[0]
+        if parsed:
+            result["items"].append(parsed)
     return result
 
 
@@ -340,6 +361,7 @@ def _outbound_segment_specs(
     segments: list[Any],
     sources: list[tuple[str, Any]],
     sizes: list[dict[str, int]],
+    *, depth: int = 0,
 ) -> tuple[list[dict[str, Any]], int]:
     """把出站消息段转成模板；媒体段记录来源索引。"""
     specs: list[dict[str, Any]] = []
@@ -370,7 +392,7 @@ def _outbound_segment_specs(
             forward_id = segment.data.get("id")
             if isinstance(forward_id, str) and forward_id:
                 item["id"] = forward_id
-            item.update(_forward_content(segment.data, 0))
+            item.update(_forward_content(segment.data, depth, outbound=True))
             specs.append(item)
         elif kind in {"image", "video", "voice", "audio", "record", "file"}:
             if kind == "image":
@@ -392,7 +414,7 @@ def _outbound_segment_specs(
                     size = int(size)
                 if type(size) is int and size >= 0:
                     spec["size"] = size
-            source = data.get("file") or data.get("url")
+            source = data.get("url") or data.get("file")
             if isinstance(source, (bytes, bytearray, memoryview, BytesIO, str, Path)) and source:
                 spec["_source_index"] = len(sources)
                 sources.append((media_kind, source))
@@ -730,6 +752,8 @@ class HistoryStore:
         if self._writer is not None and not self._writer.done():
             return
         self._loop = asyncio.get_running_loop()
+        self._application = application
+        self._forward_slots = asyncio.Semaphore(4)
         self._queue = asyncio.Queue(maxsize=2000)
         self._writer = application.spawn(self._run(), name="history-writer")
         self._cleanup = application.spawn(self._cleanup_loop(), name="history-cleanup")
@@ -769,7 +793,18 @@ class HistoryStore:
             batch = [item]
             while len(batch) < 64 and not queue.empty():
                 batch.append(queue.get_nowait())
+            immediate = []
+            for value in batch:
+                source = (value.original_message or value.message) if isinstance(value, Event) else None
+                if source is not None and any(part.type == "forward" and part.data.get("id")
+                                              for part in source.segments):
+                    self._application.spawn(self._record_forward_event(value, queue), name="history-forward")
+                else:
+                    immediate.append(value)
+            batch = immediate
             try:
+                if not batch:
+                    continue
                 work = asyncio.create_task(asyncio.to_thread(self._record_batch, batch))
                 try:
                     await asyncio.shield(work)
@@ -781,6 +816,49 @@ class HistoryStore:
             finally:
                 for _ in batch:
                     queue.task_done()
+
+    async def _record_forward_event(self, event: Event, queue: asyncio.Queue) -> None:
+        """转发查询独立于普通写入，慢协议请求不会拖住所有会话历史。"""
+        try:
+            async with self._forward_slots:
+                resolved = await self._resolve_forward_event(event)
+                work = asyncio.create_task(asyncio.to_thread(self._record_batch, [resolved]))
+                try:
+                    await asyncio.shield(work)
+                except asyncio.CancelledError:
+                    await work
+                    raise
+        except Exception:
+            logger.opt(exception=True).warning("[History] 保存转发正文失败")
+        finally:
+            queue.task_done()
+
+    async def _resolve_forward_event(self, value: Any) -> Any:
+        """后台获取入站转发正文；不在事件处理链路等待网络。"""
+        if not isinstance(value, Event):
+            return value
+        bot = next((bot for bot in self._application.bots
+                    if (bot.platform, bot.bot_id) == (value.platform, value.bot_id)), None)
+        if bot is None or Capability.FORWARD not in bot.capabilities:
+            return value
+        source = value.original_message or value.message
+        parts = []
+        for part in source.segments:
+            if part.type == "forward" and part.data.get("id") and not any(
+                part.data.get(key) for key in ("messages", "nodes", "content")
+            ):
+                try:
+                    nodes = await asyncio.wait_for(
+                        bot.capabilities.require(Capability.FORWARD).get_forward_messages(part.data["id"]), 10,
+                    )
+                except Exception:
+                    logger.opt(exception=True).warning("[History] 读取转发正文失败，保留转发 ID")
+                else:
+                    content = [{"content": node.get("segments", [])} for node in nodes]
+                    part = MessageSegment("forward", {**part.data, "messages": content})
+            parts.append(part)
+        message = Message(parts)
+        return replace(value, original_message=message, message=message)
 
     def _record_batch(self, batch: list[Any]) -> None:
         with self._write_lock:
@@ -808,7 +886,7 @@ class HistoryStore:
         while True:
             try:
                 await asyncio.to_thread(self._db.prune)
-                prune_image_previews()
+                prune_media_previews()
                 if time.monotonic() - self._last_history_maintenance >= 3600:
                     await asyncio.to_thread(self._db.maintain)
                     self._last_history_maintenance = time.monotonic()
@@ -846,11 +924,11 @@ class HistoryStore:
         text, mentions, reply, forward = _format_segments(message.segments)
         sources: list[tuple[str, Any]] = []
         sizes: list[dict[str, int]] = []
-        specs, images = _outbound_segment_specs(message.segments, sources, sizes)
+        specs, images = await asyncio.to_thread(_outbound_segment_specs, message.segments, sources, sizes)
         # 返回发送调用方前取走临时文件内容，防止调用方清理文件后历史队列读不到。
         for index, (kind, source) in enumerate(sources):
-            if kind == "image" and _media_value(source, kind) is None:
-                preview = await asyncio.to_thread(cache_image_preview, source)
+            if kind in {"image", "video", "voice"} and _media_value(source, kind) is None:
+                preview = await asyncio.to_thread(cache_media_preview, source)
                 sources[index] = (kind, preview)
         item = Outbound(
             platform=bot.platform,

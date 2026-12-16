@@ -18,14 +18,14 @@ CACHE_LOCK = threading.RLock()
 MEDIA_BYTES = 300 * 1024 * 1024
 THUMB_BYTES = 200 * 1024 * 1024
 PREVIEW_BYTES = 256 * 1024 * 1024
-MAX_PREVIEW_BYTES = 32 * 1024 * 1024
+MAX_PREVIEW_BYTES = 64 * 1024 * 1024
 PREVIEW_TTL = 30 * 60
 _previews: OrderedDict[str, tuple[bytes, str, float]] = OrderedDict()
 _preview_size = 0
 
 
-def cache_image_preview(source: Any) -> str:
-    """仅为本机出站图片保留运行期预览，不写媒体文件。"""
+def cache_media_preview(source: Any) -> str:
+    """为本机出站媒体保留运行期资源，不写媒体文件。"""
     global _preview_size
     if isinstance(source, (bytes, bytearray, memoryview)):
         data = bytes(source)
@@ -57,6 +57,16 @@ def cache_image_preview(source: Any) -> str:
         mime = "image/gif"
     elif data.startswith(b"RIFF") and data[8:12] == b"WEBP":
         mime = "image/webp"
+    elif data[4:8] == b"ftyp":
+        mime = "audio/mp4" if data[8:12] in {b"M4A ", b"M4B ", b"M4P "} else "video/mp4"
+    elif data.startswith(b"\x1aE\xdf\xa3"):
+        mime = "video/webm"
+    elif data.startswith(b"OggS"):
+        mime = "audio/ogg"
+    elif data.startswith(b"RIFF") and data[8:12] == b"WAVE":
+        mime = "audio/wav"
+    elif data.startswith(b"ID3") or (len(data) > 1 and data[0] == 0xFF and data[1] & 0xE0 == 0xE0):
+        mime = "audio/mpeg"
     else:
         return ""
     identity = sha256(data).hexdigest()
@@ -77,7 +87,7 @@ def cache_image_preview(source: Any) -> str:
     return f"preview:{identity}"
 
 
-def image_preview(identity: str) -> tuple[bytes, str] | None:
+def media_preview(identity: str) -> tuple[bytes, str] | None:
     global _preview_size
     with CACHE_LOCK:
         item = _previews.get(identity)
@@ -92,7 +102,7 @@ def image_preview(identity: str) -> tuple[bytes, str] | None:
         return content, mime
 
 
-def prune_image_previews() -> None:
+def prune_media_previews() -> None:
     """即使没有新图片写入，也定期释放到期资源。"""
     global _preview_size
     now = time.time()
