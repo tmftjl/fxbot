@@ -99,11 +99,7 @@ function escapeHtmlText(text: string): string {
   return text.replace(/[&<>"']/g, (c) => HTML_ESCAPES[c] ?? c);
 }
 
-/**
- * 触发统计的会话标识是「平台:原始 ID」；QQ 官方的群/用户是几十位 openid，
- * 直接放进 tooltip 标题会折成两行、把 4 列宽的紧凑小图整个盖住。
- * 保留平台前缀并把超长 ID 压成「头…尾」，短 ID（如 QQ 群号）保持原样。
- */
+/** tooltip 使用完整会话 ID；轴标签单行截断，避免挤压相邻行。 */
 function formatTriggerIdentity(value: unknown): string {
   return String(value ?? '');
 }
@@ -129,41 +125,6 @@ function simplifyTriggerRows(
     }
     return out;
   });
-}
-
-/** 多日触发排行聚合：按 group/user 汇总各命令调用量并降序取前 20 */
-function mergeTriggerRows(
-  rows: Record<string, unknown>[],
-  idKey: 'group' | 'user',
-): Record<string, unknown>[] {
-  const map = new Map<string, Record<string, unknown>>();
-  for (const row of rows) {
-    const id = String(row[idKey] ?? '');
-    if (!id) continue;
-    let existing = map.get(id);
-    if (!existing) {
-      existing = { [idKey]: id };
-      map.set(id, existing);
-    }
-    for (const [key, val] of Object.entries(row)) {
-      if (key === idKey) continue;
-      const num = Number(val) || 0;
-      existing[key] = (Number(existing[key]) || 0) + num;
-    }
-  }
-  const result = Array.from(map.values());
-  result.sort((a, b) => {
-    const sumA = Object.entries(a).reduce(
-      (acc, [k, v]) => (k !== idKey ? acc + (Number(v) || 0) : acc),
-      0,
-    );
-    const sumB = Object.entries(b).reduce(
-      (acc, [k, v]) => (k !== idKey ? acc + (Number(v) || 0) : acc),
-      0,
-    );
-    return sumB - sumA;
-  });
-  return result.slice(0, 20);
 }
 
 /**
@@ -241,9 +202,9 @@ type DayBlockKey = 'command' | 'group' | 'personal';
 
 /** 展开态按这张卡自己的行数算高：2 行就别留一大片空白，几十行也铺得开。
  *  行高沿用 DAY_ROW_HEIGHT，展开前后的条粗细才对得上。
- *  2000px 封顶是防极端数据把页面顶成几千像素 —— 单日的命令条目不至于这么多。 */
+ *  外层限制视口高度，明细在卡片内滚动，保证每行至少 26px。 */
 function expandedDayHeight(rows: number): number {
-  return Math.min(Math.max(rows * DAY_ROW_HEIGHT + 96, 200), 2000);
+  return Math.max(rows * DAY_ROW_HEIGHT + 96, 200);
 }
 
 interface DayBlockProps {
@@ -293,7 +254,7 @@ function DayBlock({
       extra={
         <div className="flex items-center gap-1.5">
           <span className="text-xs tabular-nums text-muted-foreground">
-            {`共 ${rows} 条`}
+            {`共 ${rows} 条${!expanded && rows > 20 ? " · 前 20" : ""}`}
           </span>
           <Button
             variant="ghost"
@@ -311,12 +272,14 @@ function DayBlock({
       {/* key 跟着展开态走：echarts-for-react 只在 window resize 时 resize，
           容器被 grid 改成 12 列、图表变高之后它仍按旧尺寸渲染，会被裁掉一块。
           换 key 强制重建实例，它会拿新容器的尺寸重新初始化。 */}
-      <EChartsWrapper
-        key={expanded ? 'expanded' : 'compact'}
-        option={option}
-        height={expanded ? expandedDayHeight(rows) : compactHeight}
-        onEvents={onEvents}
-      />
+      <div className="overflow-y-auto" style={{ maxHeight: expanded ? 600 : compactHeight }}>
+        <EChartsWrapper
+          key={expanded ? 'expanded' : 'compact'}
+          option={option}
+          height={expandedDayHeight(expanded ? rows : Math.min(rows, 20))}
+          onEvents={onEvents}
+        />
+      </div>
     </DataBlock>
   );
 }
@@ -425,24 +388,17 @@ export default function Dashboard() {
   // 汇总指标 + 月度序列。抽成 useCallback 供「首次进入」和「定时刷新」共用一份实现。
   const loadSummary = useCallback(async () => {
     const request = ++summaryRequestRef.current;
-    try {
-      const [metrics, commands, usersGroups, counts] = await Promise.all([
-        dashboardApi.getMetrics(selectedBot),
-        dashboardApi.getCommands(selectedBot),
-        dashboardApi.getUsersGroups(selectedBot),
-        dashboardApi.getDailyCommandCounts(60, selectedBot),
-      ]);
-      if (request !== summaryRequestRef.current || selectedBot !== selectedBotRef.current) return;
-      setLoadError('');
-      setKeyMetrics(metrics);
-      setMonthlyCommandData(commands);
-      setMonthlyUserGroupData(usersGroups);
-      setDailyCommandCounts(Object.fromEntries(counts.map((item) => [item.date, item.count])));
-    } catch (error) {
-      if (request !== summaryRequestRef.current || selectedBot !== selectedBotRef.current) return;
-      console.error('Failed to fetch dashboard data:', error);
-      setLoadError(getApiErrorMessage(error, '加载看板失败'));
-    }
+    const current = () => request === summaryRequestRef.current && selectedBot === selectedBotRef.current;
+    setLoadError('');
+    const tasks = [
+      dashboardApi.getMetrics(selectedBot).then((value) => { if (current()) setKeyMetrics(value); }),
+      dashboardApi.getCommands(selectedBot).then((value) => { if (current()) setMonthlyCommandData(value); }),
+      dashboardApi.getUsersGroups(selectedBot).then((value) => { if (current()) setMonthlyUserGroupData(value); }),
+    ];
+    const results = await Promise.allSettled(tasks);
+    if (!current()) return;
+    const failed = results.find((result) => result.status === 'rejected');
+    if (failed?.status === 'rejected') setLoadError(getApiErrorMessage(failed.reason, '加载看板失败'));
   }, [selectedBot]);
 
   // 月度两张图改小倍数后没有图例了（每项指标一个独立面板，本来就不该有开关）；
@@ -566,124 +522,26 @@ export default function Dashboard() {
       }
     };
 
-    // 单日查询分支
-    if (startStr === endStr) {
-      const [commands, groupTriggers, personalTriggers] = await Promise.allSettled([
-        dashboardApi.getDailyCommands(startStr, selectedBot),
-        dashboardApi.getDailyGroupTriggers(startStr, selectedBot),
-        dashboardApi.getDailyPersonalTriggers(startStr, selectedBot),
-      ]);
-
-      if (request !== dailyRequestRef.current || selectedBot !== selectedBotRef.current) return;
-
-      const commandRows = unwrapSettledRows<DailyCommandData>(commands, onError);
-      const groupRows = simplifyTriggerRows(
-        unwrapSettledRows<Record<string, unknown>>(groupTriggers, onError),
-      );
-      const personalRows = simplifyTriggerRows(
-        unwrapSettledRows<Record<string, unknown>>(personalTriggers, onError),
-      );
-
-      setDailyCommandUsage(commandRows);
-      setDailyGroupTriggers(groupRows);
-      setDailyPersonalTriggers(personalRows);
-
-      const cmds = collectCommandKeysFromTriggerRows(
-        [...groupRows, ...personalRows],
-        ['group', 'user'],
-      );
-      for (const row of commandRows) {
-        const label = row?.command ? displayCommandName(row.command) : '';
-        if (label && !cmds.includes(label)) cmds.push(label);
-      }
-      setCommandTypeList(cmds);
-      setIsLoadingDaily(false);
-      return;
-    }
-
-    // 多日聚合分支
-    const datesInRange: string[] = [];
-    let curDate = startOfDay(rangeStartDate);
-    const targetEnd = startOfDay(rangeEndDate);
-    while (curDate <= targetEnd) {
-      datesInRange.push(format(curDate, 'yyyy-MM-dd'));
-      curDate = addDays(curDate, 1);
-    }
-
-    const hasCounts = Object.keys(dailyCommandCounts).length > 0;
-    const activeDates = hasCounts
-      ? datesInRange.filter((d) => (dailyCommandCounts[d] ?? 0) > 0)
-      : datesInRange;
-
-    if (activeDates.length === 0) {
-      setDailyCommandUsage([]);
-      setDailyGroupTriggers([]);
-      setDailyPersonalTriggers([]);
-      setCommandTypeList([]);
-      setIsLoadingDaily(false);
-      return;
-    }
-
-    const allCmdRows: DailyCommandData[] = [];
-    const allGroupRows: Record<string, unknown>[] = [];
-    const allPersonalRows: Record<string, unknown>[] = [];
-
-    for (let i = 0; i < activeDates.length; i += 4) {
-      const chunk = activeDates.slice(i, i + 4);
-      const chunkResults = await Promise.allSettled(
-        chunk.map((d) =>
-          Promise.allSettled([
-            dashboardApi.getDailyCommands(d, selectedBot),
-            dashboardApi.getDailyGroupTriggers(d, selectedBot),
-            dashboardApi.getDailyPersonalTriggers(d, selectedBot),
-          ]),
-        ),
-      );
-
-      if (request !== dailyRequestRef.current || selectedBot !== selectedBotRef.current) return;
-
-      for (const res of chunkResults) {
-        if (res.status === 'fulfilled') {
-          const [cmds, grps, pers] = res.value;
-          allCmdRows.push(...unwrapSettledRows<DailyCommandData>(cmds, onError));
-          allGroupRows.push(
-            ...simplifyTriggerRows(unwrapSettledRows<Record<string, unknown>>(grps, onError)),
-          );
-          allPersonalRows.push(
-            ...simplifyTriggerRows(unwrapSettledRows<Record<string, unknown>>(pers, onError)),
-          );
-        }
-      }
-    }
-
-    const cmdMap = new Map<string, number>();
-    for (const row of allCmdRows) {
-      if (row?.command) {
-        cmdMap.set(row.command, (cmdMap.get(row.command) ?? 0) + (row.count ?? 0));
-      }
-    }
-    const aggregatedCmds: DailyCommandData[] = Array.from(cmdMap.entries())
-      .map(([command, count]) => ({ command, count }))
-      .sort((a, b) => b.count - a.count);
-
-    const mergedGroups = mergeTriggerRows(allGroupRows, 'group');
-    const mergedPersonal = mergeTriggerRows(allPersonalRows, 'user');
-
-    setDailyCommandUsage(aggregatedCmds);
-    setDailyGroupTriggers(mergedGroups);
-    setDailyPersonalTriggers(mergedPersonal);
-
-    const cmds = collectCommandKeysFromTriggerRows(
-      [...mergedGroups, ...mergedPersonal],
-      ['group', 'user'],
-    );
-    for (const row of aggregatedCmds) {
+    const [commands, groupTriggers, personalTriggers] = await Promise.allSettled([
+      dashboardApi.getDailyCommands(startStr, selectedBot, endStr),
+      dashboardApi.getDailyGroupTriggers(startStr, selectedBot, endStr),
+      dashboardApi.getDailyPersonalTriggers(startStr, selectedBot, endStr),
+    ]);
+    if (request !== dailyRequestRef.current || selectedBot !== selectedBotRef.current) return;
+    const commandRows = unwrapSettledRows<DailyCommandData>(commands, onError);
+    const groupRows = simplifyTriggerRows(unwrapSettledRows<Record<string, unknown>>(groupTriggers, onError));
+    const personalRows = simplifyTriggerRows(unwrapSettledRows<Record<string, unknown>>(personalTriggers, onError));
+    setDailyCommandUsage(commandRows);
+    setDailyGroupTriggers(groupRows);
+    setDailyPersonalTriggers(personalRows);
+    const cmds = collectCommandKeysFromTriggerRows([...groupRows, ...personalRows], ['group', 'user']);
+    for (const row of commandRows) {
       const label = row?.command ? displayCommandName(row.command) : '';
       if (label && !cmds.includes(label)) cmds.push(label);
     }
     setCommandTypeList(cmds);
     setIsLoadingDaily(false);
-  }, [rangeStartDate, rangeEndDate, selectedBot, dailyCommandCounts]);
+  }, [rangeStartDate, rangeEndDate, selectedBot]);
 
   const handleRefresh = useCallback(async () => {
     await Promise.allSettled([loadSummary(), loadDaily()]);
@@ -1080,12 +938,21 @@ export default function Dashboard() {
     [recentCommandTotals, ramp],
   );
 
+  const [expandedDay, setExpandedDay] = useState<DayBlockKey | null>(null);
+  const toggleDay = useCallback((key: DayBlockKey) => {
+    setExpandedDay((cur) => (cur === key ? null : key));
+  }, []);
+
+
   // 命令使用量 - 排名横条
   // 排序交给前端：后端给的顺序是「注册顺序」不是「使用量顺序」，
   // 之前 #1（个股）落在最底下，排行图得从上往下读才成立，所以这里显式降序 + inverse。
   const rankedUsage = useMemo(
-    () => [...dailyCommandUsage].sort((a, b) => b.count - a.count),
-    [dailyCommandUsage],
+    () => {
+      const rows = [...dailyCommandUsage].sort((a, b) => b.count - a.count);
+      return expandedDay === 'command' ? rows : rows.slice(0, 20);
+    },
+    [dailyCommandUsage, expandedDay],
   );
 
   /* Y 轴用简化名（与插件配置页同一套规则），原始关键字留给 tooltip。
@@ -1220,8 +1087,9 @@ export default function Dashboard() {
    * 于是 #1 落在最上面、颜色索引也稳定，图例最多 5 项不用翻页。
    */
   const buildStackOption = useCallback(
-    (data: TopSeries, visibility: Record<string, boolean>): EChartsOption => {
-      const cells = stackedCells(data.rows.map((r) => r.values));
+    (data: TopSeries, visibility: Record<string, boolean>, expanded: boolean): EChartsOption => {
+      const rows = expanded ? data.rows : data.rows.slice(0, 20);
+      const cells = stackedCells(rows.map((r) => r.values));
       const colors = stackColors(data.names, ramp, data.hasOther);
       // 没被用户显式关掉的分段一律显示：切日期/定时刷新后不会把手动隐藏的分段弹回来
       const selected: Record<string, boolean> = {};
@@ -1244,11 +1112,11 @@ export default function Dashboard() {
         },
         yAxis: {
           type: 'category',
-          data: data.rows.map((r) => r.id),
+          data: rows.map((r) => r.id),
           inverse: true,
           axisLine: { show: false },
           axisTick: { show: false },
-          axisLabel: { fontSize: 10, width: 112, overflow: 'breakAll', lineHeight: 11 },
+          axisLabel: { fontSize: 10, width: 112, overflow: 'truncate', interval: 0 },
         },
         tooltip: {
           trigger: 'axis',
@@ -1279,8 +1147,8 @@ export default function Dashboard() {
   );
 
   const groupTriggerOption = useMemo(
-    () => buildStackOption(groupSeries, groupTriggerVisibility),
-    [buildStackOption, groupSeries, groupTriggerVisibility],
+    () => buildStackOption(groupSeries, groupTriggerVisibility, expandedDay === 'group'),
+    [buildStackOption, groupSeries, groupTriggerVisibility, expandedDay],
   );
 
   // 个人命令触发量 - 堆叠水平柱状图
@@ -1290,8 +1158,8 @@ export default function Dashboard() {
   );
 
   const personalTriggerOption = useMemo(
-    () => buildStackOption(personalSeries, personalTriggerVisibility),
-    [buildStackOption, personalSeries, personalTriggerVisibility],
+    () => buildStackOption(personalSeries, personalTriggerVisibility, expandedDay === 'personal'),
+    [buildStackOption, personalSeries, personalTriggerVisibility, expandedDay],
   );
 
   // 三张按日图并排在同一行：取三者所需高度的最大值，行底才齐平。
@@ -1308,10 +1176,6 @@ export default function Dashboard() {
   /* 按日图的明细视图。同一时刻只展开一张：三张同时展开会把页面拉成三四屏，
      概览本身就没意义了；一次看一张，要横向比较靠上面那些月度小倍数。
      null 表示都没展开。 */
-  const [expandedDay, setExpandedDay] = useState<DayBlockKey | null>(null);
-  const toggleDay = useCallback((key: DayBlockKey) => {
-    setExpandedDay((cur) => (cur === key ? null : key));
-  }, []);
 
   // Legend 切换事件处理
   const handleLegendSelectChanged = useCallback(
@@ -1517,18 +1381,18 @@ export default function Dashboard() {
                 <SelectTrigger
                   className={cn(
                     tabToolbarControlClass,
-                    'w-full sm:w-[180px] min-w-0 px-3 [&>span]:min-w-0',
+                    'w-full sm:w-[200px] min-w-0 px-2 text-xs md:text-xs [&>span]:min-w-0',
                   )}
                 >
-                  <div className="flex min-w-0 items-center gap-2">
+                  <div className="flex min-w-0 items-center gap-1.5 whitespace-nowrap [&>span]:truncate">
                     <Bot className="h-4 w-4 shrink-0 text-muted-foreground" />
                     <SelectValue placeholder={"选择 Bot"} />
                   </div>
                 </SelectTrigger>
-                <SelectContent>
+                <SelectContent className="min-w-[200px]">
                   {botList.map((bot) => (
-                    <SelectItem key={bot.id} value={bot.id}>
-                      {bot.name}
+                    <SelectItem key={bot.id} value={bot.id} className="py-2 pl-2 pr-6 text-xs whitespace-nowrap">
+                      <span className="whitespace-nowrap">{bot.name}</span>
                     </SelectItem>
                   ))}
                 </SelectContent>

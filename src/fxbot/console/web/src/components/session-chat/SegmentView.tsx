@@ -66,10 +66,12 @@ function ImageSegmentView({
   )
   const [attempt, setAttempt] = useState(0)
   const [preview, setPreview] = useState(false)
+  const [naturalWidth, setNaturalWidth] = useState(0)
 
   useEffect(() => {
     setAttempt(0)
     setPreview(false)
+    setNaturalWidth(0)
   }, [seg.src, seg.thumb])
 
   if (!seg.src) return <Expired label="图片" />
@@ -82,8 +84,8 @@ function ImageSegmentView({
     <>
       <button
         type="button"
-        className="my-0.5 block overflow-hidden rounded-lg border border-border/40 bg-muted/30 text-left"
-        style={{ maxWidth: `min(100%, ${maxWidth}px)` }}
+        className="my-0.5 block overflow-hidden rounded-lg text-left"
+        style={{ width: Math.min(naturalWidth || seg.width || maxWidth, maxWidth), maxWidth: '100%' }}
         onClick={() => setPreview(true)}
         title="点击查看大图"
       >
@@ -92,11 +94,14 @@ function ImageSegmentView({
           alt={seg.thumb ? '图片缩略图' : '图片消息'}
           loading="lazy"
           decoding="async"
-          className="block h-auto max-w-full"
+          className="block h-auto w-full max-w-full"
           width={seg.width}
           height={seg.height}
           referrerPolicy="no-referrer"
-          onLoad={onMediaLoad}
+          onLoad={(event) => {
+            setNaturalWidth(event.currentTarget.naturalWidth)
+            onMediaLoad?.()
+          }}
           onError={() => {
             setAttempt((value) => value + 1)
             onMediaLoad?.()

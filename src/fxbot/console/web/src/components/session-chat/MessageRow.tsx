@@ -152,6 +152,9 @@ export const MessageRow = memo(function MessageRow({
     (seg): seg is Extract<MsgSeg, { type: 'reply' }> => seg.type === 'reply',
   )
   const bodySegments = segments.filter((seg) => seg.type !== 'reply')
+  const hasMedia = bodySegments.some((seg) =>
+    ['image', 'video', 'voice', 'file'].includes(seg.type),
+  )
   const canQuote = !!message.message_id && !recalled
   const canMention = isGroup && !out && !!userId && !recalled
   const canRecall = !!message.message_id && !!message.can_recall && !recalled
@@ -275,10 +278,9 @@ export const MessageRow = memo(function MessageRow({
 
         <div
           className={cn(
-            'w-fit max-w-full rounded-lg border px-3 py-2 text-sm leading-relaxed',
-            out
-              ? 'border-primary/20 bg-primary/10'
-              : 'border-border/40 bg-muted/50',
+            'w-fit max-w-full text-sm leading-relaxed',
+            !hasMedia && 'rounded-lg border px-3 py-2',
+            !hasMedia && (out ? 'border-primary/20 bg-primary/10' : 'border-border/40 bg-muted/50'),
           )}
         >
           {bodySegments.length > 0 ? (

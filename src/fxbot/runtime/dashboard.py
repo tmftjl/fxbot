@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date, timedelta
 from urllib.parse import quote, unquote
 
-from .stats_store import StatsStore, day_bounds, day_of
+from .stats_store import StatsStore, day_bounds
 from ..utils.tz import today_str
 
 
@@ -23,7 +23,7 @@ def _scope(bot_id: str) -> tuple[str, list[str]]:
 
 
 def query_dashboard(store: StatsStore, section: str, bot_id: str = "all", day: str = "", days: int = 60,
-                    command_routes: frozenset[str] = frozenset()):
+                    command_routes: frozenset[str] = frozenset(), end_day: str = ""):
     today = date.fromisoformat(today_str())
     scope, params = _scope(bot_id)
     with store.database.read() as connection:
@@ -39,25 +39,24 @@ def query_dashboard(store: StatsStore, section: str, bot_id: str = "all", day: s
         first = today - timedelta(days=count - 1)
         if section in {"daily", "group", "personal"}:
             first = date.fromisoformat(day)
-            last = first
+            last = date.fromisoformat(end_day) if end_day else first
+            if last < first or (last - first).days > 89:
+                raise ValueError("日期范围必须在 90 天以内")
         else:
             last = today
         start, end = day_bounds(first.isoformat(), last.isoformat())
-        rows = connection.execute(
-            "SELECT ts,platform,bot_id,kind,target_id,user_id,event_type,route,command,media_type,success,error "
-            "FROM stats_event WHERE ts>=? AND ts<?" + scope + " ORDER BY ts,id",
-            [start, end, *params],
-        ).fetchall()
         if section == "metrics":
             def active(start_day: date, end_day: date, groups: bool = False) -> set[tuple[str, str]]:
                 lo, hi = day_bounds(start_day.isoformat(), end_day.isoformat())
+                identity = "target_id" if groups else "user_id"
+                condition = " AND kind='group'" if groups else " AND user_id!=''"
                 return {
-                    (row["platform"], row["target_id"] if groups else row["user_id"])
+                    (row["platform"], row["identity"])
                     for row in connection.execute(
-                        "SELECT platform,target_id,user_id,kind FROM stats_event "
-                        "WHERE event_type='message_received' AND ts>=? AND ts<?" + scope,
+                        f"SELECT DISTINCT platform,{identity} AS identity FROM stats_event "
+                        "WHERE event_type='message_received' AND ts>=? AND ts<?" + scope + condition,
                         [lo, hi, *params],
-                    ) if (row["kind"] == "group" if groups else bool(row["user_id"]))
+                    )
                 }
             daily = active(today, today)
             monthly = active(first, today)
@@ -81,33 +80,61 @@ def query_dashboard(store: StatsStore, section: str, bot_id: str = "all", day: s
         for offset in range((last - first).days + 1):
             label = (first + timedelta(days=offset)).isoformat()
             daily_rows[label] = {"date": label, "sentCommands": 0, "receivedCommands": 0,
-                                 "commandCalls": 0, "imageGenerated": 0, "users": set(), "groups": set()}
+                                 "commandCalls": 0, "imageGenerated": 0, "users": 0, "groups": 0}
         commands: dict[str, int] = {}
         triggers: dict[str, dict] = {}
-        for row in rows:
-            bucket = daily_rows[day_of(row["ts"])]
-            if row["event_type"] == "message_received":
-                bucket["receivedCommands"] += 1
-                if row["user_id"]:
-                    bucket["users"].add((row["platform"], row["user_id"]))
-                if row["kind"] == "group":
-                    bucket["groups"].add((row["platform"], row["target_id"]))
-            elif row["event_type"] == "send" and row["success"]:
-                bucket["sentCommands"] += 1
-                bucket["imageGenerated"] += row["media_type"].split(",").count("image")
-            elif (row["event_type"] == "route_result" and row["command"] and row["route"] in command_routes
-                  and row["error"] != "denied"):
-                name = row["command"] or row["route"]
-                bucket["commandCalls"] += 1
-                commands[name] = commands.get(name, 0) + 1
-                id_key = "group" if section == "group" else "user"
-                identity = row["target_id"] if id_key == "group" else row["user_id"]
-                if section == "group" and row["kind"] != "group":
-                    continue
-                if identity:
-                    identity = f"{row['platform']}:{identity}"
-                    item = triggers.setdefault(identity, {id_key: identity})
-                    item[name] = item.get(name, 0) + 1
+        # 日桶在数据库内聚合，避免每个接口把整月原始事件搬进 Python。
+        day_sql = "date(ts,'unixepoch','+8 hours')"
+        if section in {"commands", "users"}:
+            if section == "users":
+                fields = (
+                    "COUNT(DISTINCT CASE WHEN user_id!='' THEN platform || ':' || user_id END) AS users, "
+                    "COUNT(DISTINCT CASE WHEN kind='group' THEN platform || ':' || target_id END) AS groups"
+                )
+                condition = " AND event_type='message_received'"
+            else:
+                fields = (
+                    "SUM(event_type='message_received') AS receivedCommands, "
+                    "SUM(event_type='send' AND success=1) AS sentCommands"
+                )
+                condition = " AND event_type IN ('message_received','send')"
+            totals = connection.execute(
+                f"SELECT {day_sql} AS day,{fields} FROM stats_event WHERE ts>=? AND ts<?" + scope
+                + condition + " GROUP BY day", [start, end, *params],
+            ).fetchall()
+            for row in totals:
+                bucket = daily_rows[row["day"]]
+                for field in ("users", "groups") if section == "users" else ("receivedCommands", "sentCommands"):
+                    bucket[field] = row[field]
+            if section == "commands":
+                images = connection.execute(
+                    f"SELECT {day_sql} AS day,media_type,COUNT(*) AS count FROM stats_event "
+                    "WHERE ts>=? AND ts<? AND event_type='send' AND success=1" + scope
+                    + " GROUP BY day,media_type", [start, end, *params],
+                ).fetchall()
+                for row in images:
+                    daily_rows[row["day"]]["imageGenerated"] += row["count"] * row["media_type"].split(",").count("image")
+        if section != "users" and command_routes:
+            routes = sorted(command_routes)
+            identity = "target_id" if section == "group" else "user_id"
+            fields = f"platform,{identity} AS identity," if section in {"group", "personal"} else ""
+            grouping = f",platform,{identity}" if fields else ""
+            condition = " AND kind='group'" if section == "group" else ""
+            hits = connection.execute(
+                f"SELECT {day_sql} AS day,{fields}command,COUNT(*) AS count FROM stats_event "
+                "WHERE ts>=? AND ts<? AND event_type='route_result' AND command!='' AND error!='denied'"
+                + scope + f" AND route IN ({','.join('?' for _ in routes)})" + condition
+                + f" GROUP BY day,command{grouping}", [start, end, *params, *routes],
+            ).fetchall()
+            for row in hits:
+                name, value = row["command"], row["count"]
+                daily_rows[row["day"]]["commandCalls"] += value
+                commands[name] = commands.get(name, 0) + value
+                if fields and row["identity"]:
+                    id_key = "group" if section == "group" else "user"
+                    key = f"{row['platform']}:{row['identity']}"
+                    item = triggers.setdefault(key, {id_key: key})
+                    item[name] = item.get(name, 0) + value
         if section == "daily":
             return [{"command": key, "count": value} for key, value in sorted(commands.items(), key=lambda item: (-item[1], item[0]))]
         if section in {"group", "personal"}:
@@ -115,6 +142,6 @@ def query_dashboard(store: StatsStore, section: str, bot_id: str = "all", day: s
         if section == "counts":
             return [{"date": item["date"], "count": item["commandCalls"]} for item in daily_rows.values()]
         if section == "users":
-            return [{"date": item["date"], "users": len(item["users"]), "groups": len(item["groups"])} for item in daily_rows.values()]
+            return [{"date": item["date"], "users": item["users"], "groups": item["groups"]} for item in daily_rows.values()]
         return [{key: item[key] for key in ("date", "sentCommands", "receivedCommands", "commandCalls", "imageGenerated")}
                 for item in daily_rows.values()]

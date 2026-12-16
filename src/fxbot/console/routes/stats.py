@@ -19,7 +19,8 @@ router = APIRouter(prefix="/stats", tags=["fxbot-stats"], dependencies=[Depends(
 
 
 @router.get("/dashboard/{section:path}")
-async def dashboard_data(request: Request, section: str, bot_id: str = "all", date: str = "", days: int = 60):
+async def dashboard_data(request: Request, section: str, bot_id: str = "all", date: str = "", days: int = 60,
+                         end_date: str = ""):
     """gsuid 消息看板专用数据；不读取旧控制台缓存，也不返回演示数据。"""
     from ...runtime.dashboard import query_dashboard, bot_key
 
@@ -31,7 +32,7 @@ async def dashboard_data(request: Request, section: str, bot_id: str = "all", da
     store = service_from_app(request.app).store
     try:
         result = await asyncio.to_thread(query_dashboard, store, sections[section], bot_id, date, days,
-                                        runtime_for(request).application.router.command_routes())
+                                        runtime_for(request).application.router.command_routes(), end_date)
     except ValueError as error:
         raise HTTPException(400, str(error)) from None
     if section == "bots":
