@@ -389,3 +389,24 @@
 .scrollbar-hide::-webkit-scrollbar {
   display: none;
 }
+
+
+/* BotOps 聊天内容列：按聊天面板自身宽度自适应，兼顾窄屏铺满与大屏留白 */
+.botops-message-scroll {
+  container-type: inline-size;
+}
+.botops-message-content {
+  width: 100%;
+  margin-inline: auto;
+}
+@container (min-width: 900px) {
+  .botops-message-content {
+    width: 90%;
+  }
+}
+@container (min-width: 1300px) {
+  .botops-message-content {
+    width: 86%;
+    max-width: 1500px;
+  }
+}

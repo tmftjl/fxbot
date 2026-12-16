@@ -1639,9 +1639,9 @@ export default function BotOpsPage() {
               <div
                 ref={scrollRef}
                 onScroll={handleScroll}
-                className="min-h-0 flex-1 overflow-y-auto px-1 py-2"
+                className="botops-message-scroll min-h-0 flex-1 overflow-y-auto px-1 py-2"
               >
-                <div className="mx-auto max-w-4xl">
+                <div className="w-full">
                   <div className="flex items-center justify-center py-1 text-2xs text-muted-foreground">
                     {loadingOlder ? (
                       <>

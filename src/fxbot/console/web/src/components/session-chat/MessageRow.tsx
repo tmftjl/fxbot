@@ -201,7 +201,7 @@ export function MessageRow({
         </AvatarFallback>
       </Avatar>
 
-      <div className={cn('min-w-0 max-w-[80%]', out && 'flex flex-col items-end')}>
+      <div className={cn('min-w-0 max-w-[min(80%,760px)]', out && 'flex flex-col items-end')}>
         <div className={cn('mb-0.5 flex max-w-full items-center gap-1.5 text-2xs text-muted-foreground', out && 'flex-row-reverse')}>
           <span className="max-w-[180px] truncate font-medium text-foreground/80">
             {out && bot?.name ? bot.name : name}
@@ -280,7 +280,7 @@ export function MessageRow({
 
         <div
           className={cn(
-            'max-w-full rounded-lg border px-3 py-2 text-sm leading-relaxed',
+            'w-fit max-w-full rounded-lg border px-3 py-2 text-sm leading-relaxed',
             out
               ? 'border-primary/20 bg-primary/10'
               : 'border-border/40 bg-muted/50',
