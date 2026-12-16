@@ -765,8 +765,99 @@ def _legacy_segments(item: dict[str, Any], media: list[dict[str, Any]]) -> list[
     return result
 
 
+_MEMBER_NAMES: dict[tuple[str, str, str], tuple[float, dict[str, str]]] = {}
+_MEMBER_NAME_TTL = 300.0
+_MEMBER_NAME_RETRY = 60.0
+_MEMBER_NAME_TIMEOUT = 5.0
+
+
+def _collect_missing_mention_ids(value: Any, names: dict[str, str], out: set[str]) -> None:
+    if isinstance(value, list):
+        for item in value:
+            _collect_missing_mention_ids(item, names, out)
+        return
+    if not isinstance(value, dict):
+        return
+    if value.get("type") == "mention":
+        user_id = str(value.get("user_id") or "")
+        name = str(value.get("name") or "")
+        if user_id and user_id != "all" and (not name or name == user_id) and user_id not in names:
+            out.add(user_id)
+    for field in ("segments", "items", "reply"):
+        nested = value.get(field)
+        if nested is not None:
+            _collect_missing_mention_ids(nested, names, out)
+
+
+async def _resolve_mention_names(
+    bot: Any, kind: str, target_id: str, items: list[Any]
+) -> dict[str, str]:
+    """按群缓存成员昵称，补齐消息里只有 QQ 号的 @ 段。"""
+    if bot is None or kind != "group" or not target_id:
+        return {}
+    key = (str(getattr(bot, "platform", "")), str(getattr(bot, "bot_id", "")), target_id)
+    now = time.monotonic()
+    cached = _MEMBER_NAMES.get(key)
+    names = cached[1] if cached else {}
+    missing: set[str] = set()
+    _collect_missing_mention_ids(items, names, missing)
+    if not missing:
+        return names
+    if cached is not None:
+        age = now - cached[0]
+        if age < _MEMBER_NAME_TTL and all(user_id in names for user_id in missing):
+            return names
+        if age < _MEMBER_NAME_RETRY:
+            return names
+    fetched: dict[str, str] = {}
+    if callable(getattr(bot, "get_members", None)):
+        try:
+            members = await asyncio.wait_for(bot.get_members(target_id), timeout=_MEMBER_NAME_TIMEOUT)
+            for member in members or ():
+                if not isinstance(member, dict):
+                    continue
+                user_id = str(member.get("user_id") or "")
+                name = str(member.get("card") or member.get("nickname") or "").strip()
+                if user_id and name:
+                    fetched[user_id] = name
+        except Exception:
+            logger.opt(exception=True).debug("[BotOps] 查询群成员昵称失败: {}:{}", key[1], target_id)
+    if fetched:
+        names = {**names, **fetched}
+    if len(_MEMBER_NAMES) >= 512 and key not in _MEMBER_NAMES:
+        _MEMBER_NAMES.pop(next(iter(_MEMBER_NAMES)))
+    _MEMBER_NAMES[key] = (now, names)
+    return names
+
+
+def _client_segment(
+    segment: dict[str, Any], token: str, mention_names: dict[str, str] | None = None
+) -> dict[str, Any]:
+    kind = str(segment.get("type") or "unknown")
+    if kind in SEGMENT_MEDIA_TYPES:
+        return _media_entry(segment, token) or {"type": kind, "src": ""}
+    result = dict(segment)
+    if kind == "mention":
+        user_id = str(result.get("user_id") or "")
+        name = str(result.get("name") or "")
+        resolved = mention_names.get(user_id) if mention_names else ""
+        if resolved and (not name or name == user_id):
+            result["name"] = resolved
+    elif kind == "reply":
+        result["segments"] = [
+            _client_segment(part, token, mention_names) for part in segment.get("segments", [])
+        ]
+    elif kind == "forward":
+        result["items"] = [[_client_segment(part, token, mention_names) for part in row]
+                           for row in segment.get("items", [])]
+    return result
+
+
 def _client_segments(
-    item: dict[str, Any], media: list[dict[str, Any]], token: str,
+    item: dict[str, Any],
+    media: list[dict[str, Any]],
+    token: str,
+    mention_names: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """在响应边界把新 segments 或旧字段统一成最终 MsgSeg 列表。"""
     raw = item.get("segments")
@@ -780,7 +871,7 @@ def _client_segments(
     for segment in raw:
         if not isinstance(segment, dict):
             continue
-        rendered = _client_segment(segment, token)
+        rendered = _client_segment(segment, token, mention_names)
         kind = str(segment.get("type") or "")
         if kind in SEGMENT_MEDIA_TYPES:
             index = positions.get(kind, 0)
@@ -792,27 +883,16 @@ def _client_segments(
     return result
 
 
-def _client_segment(segment: dict[str, Any], token: str) -> dict[str, Any]:
-    kind = str(segment.get("type") or "unknown")
-    if kind in SEGMENT_MEDIA_TYPES:
-        return _media_entry(segment, token) or {"type": kind, "src": ""}
-    result = dict(segment)
-    if kind == "reply":
-        result["segments"] = [_client_segment(part, token) for part in segment.get("segments", [])]
-    elif kind == "forward":
-        result["items"] = [[_client_segment(part, token) for part in row]
-                           for row in segment.get("items", [])]
-    return result
-
-
-def _client_message(item: dict[str, Any], bot: Any, token: str) -> dict[str, Any]:
+def _client_message(
+    item: dict[str, Any], bot: Any, token: str, mention_names: dict[str, str] | None = None
+) -> dict[str, Any]:
     """HTTP 与 WS 共用的消息序列化：保留旧字段，新增 segments/can_recall。"""
     data = {key: value for key, value in item.items() if key not in {"media", "segments"}}
     media = [
         entry for value in item.get("media", []) if (entry := _media_entry(value, token))
     ]
     data["media"] = media
-    data["segments"] = _client_segments(item, media, token)
+    data["segments"] = _client_segments(item, media, token, mention_names)
     reply = data.get("reply")
     if isinstance(reply, dict):
         for part in data["segments"]:
@@ -823,7 +903,12 @@ def _client_message(item: dict[str, Any], bot: Any, token: str) -> dict[str, Any
     if isinstance(reply, dict) and reply.get("index"):
         data["reply"] = reply = {**reply, "msg_idx": str(reply["index"])}
     if isinstance(reply, dict) and reply.get("segments"):
-        data["reply"] = {**reply, "segments": [_client_segment(part, token) for part in reply["segments"]]}
+        data["reply"] = {
+            **reply,
+            "segments": [
+                _client_segment(part, token, mention_names) for part in reply["segments"]
+            ],
+        }
         for part in data["segments"]:
             if part.get("type") == "reply":
                 part["segments"] = data["reply"]["segments"]
@@ -909,10 +994,13 @@ async def botops_ws(websocket: WebSocket, token: str = "") -> None:
                     )
                     # 先订阅再查询，查询期间产生的事件由队列补齐，客户端按 ID 去重。
                     recent = await asyncio.to_thread(store.changes, subscription, cursor, 101) if cursor else []
+                    recent_items = recent[:100]
+                    mention_names = await _resolve_mention_names(bot, kind, target_id, recent_items)
                     identity = {"platform": platform, "bot_id": bot_id, "kind": kind,
                                 "target_id": target_id, "version": version}
                     await websocket.send_json({"type": "batch", **identity,
-                                               "data": [_client_message(item, bot, token) for item in recent[:100]],
+                                               "data": [_client_message(item, bot, token, mention_names)
+                                                        for item in recent_items],
                                                "reset": len(recent) > 100})
                     await websocket.send_json({"type": "subscribed", **identity})
                     queue_task = asyncio.create_task(queue.get())
@@ -964,8 +1052,12 @@ async def botops_ws(websocket: WebSocket, token: str = "") -> None:
                 if any(value.get("resync") for value in batch):
                     await websocket.send_json({"type": "resync", **identity})
                 else:
+                    mention_names = await _resolve_mention_names(
+                        bot, subscription[2], subscription[3], batch
+                    )
                     await websocket.send_json({"type": "batch", **identity,
-                                               "data": [_client_message(value, bot, token) for value in batch]})
+                                               "data": [_client_message(value, bot, token, mention_names)
+                                                        for value in batch]})
                 queue_task = asyncio.create_task(queue.get()) if queue is not None else None
     except RuntimeError as error:
         ws_error = str(error) or "WebSocket 连接异常"
@@ -1064,7 +1156,8 @@ async def list_messages(
         ),
         None,
     )
-    serialized = [_client_message(item, bot, get_console_token()) for item in items]
+    mention_names = await _resolve_mention_names(bot, kind, group_id, items)
+    serialized = [_client_message(item, bot, get_console_token(), mention_names) for item in items]
     total_ms = (time.perf_counter() - started) * 1000
     source = "cache" if cached else "sqlite"
     response.headers["Server-Timing"] = f'history;dur={read_ms:.1f};desc="{source}", total;dur={total_ms:.1f}'
@@ -1111,9 +1204,10 @@ async def locate_message(
         None,
     )
     token = get_console_token()
+    mention_names = await _resolve_mention_names(bot, kind, group_id, result["items"])
     return {
         "found": True,
-        "items": [_client_message(item, bot, token) for item in result["items"]],
+        "items": [_client_message(item, bot, token, mention_names) for item in result["items"]],
         "target_id": result["target_id"],
         "next_before": result["next_before"],
         "has_more": result["has_more"],
@@ -1130,7 +1224,8 @@ async def message_changes(request: Request, platform: str, bot_id: str, target_i
     items = await asyncio.to_thread(store.changes, (platform, bot_id, kind, target_id), cursor, 101)
     bot = next((bot for bot in runtime_for(request).application.bots
                 if (bot.platform, bot.bot_id) == (platform, bot_id)), None)
-    return {"items": [_client_message(item, bot, get_console_token()) for item in items[:100]],
+    mention_names = await _resolve_mention_names(bot, kind, target_id, items[:100])
+    return {"items": [_client_message(item, bot, get_console_token(), mention_names) for item in items[:100]],
             "cursor": items[min(len(items), 100) - 1]["revision"] if items else cursor,
             "has_more": len(items) > 100}
 
