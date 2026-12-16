@@ -162,6 +162,7 @@ export interface BotOpsActivity {
   target_id: string
   activity_id: number
   last_seen: number
+  last_preview?: string
   name?: string
 }
 

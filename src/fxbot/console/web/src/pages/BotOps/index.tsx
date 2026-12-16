@@ -123,6 +123,14 @@ const CONNECTION_META: Record<ConnectionState, { label: string; className: strin
   auth: { label: '鉴权失效，请重新登录', className: 'border-destructive/30 bg-destructive/10 text-destructive' },
 }
 
+function sortSessions(items: BotOpsSession[]): BotOpsSession[] {
+  return [...items].sort((left, right) => {
+    if (left.pinned !== right.pinned) return left.pinned ? -1 : 1
+    if (left.last_time !== right.last_time) return right.last_time - left.last_time
+    return left.key < right.key ? -1 : left.key > right.key ? 1 : 0
+  })
+}
+
 function botKeyOf(bot: BotOpsBot): string {
   return `${bot.platform}:${bot.bot_id}`
 }
@@ -453,24 +461,34 @@ export default function BotOpsPage() {
   function updateActivity(items: BotOpsActivity[]) {
     const bot = botRef.current
     if (!bot || items.length === 0) return
+    const byTarget = new Map<string, BotOpsActivity>()
+    for (const item of items) {
+      if (item.platform !== bot.platform || item.bot_id !== bot.bot_id) continue
+      const previous = byTarget.get(`${item.kind}:${item.target_id}`)
+      if (!previous || Number(item.activity_id) >= Number(previous.activity_id)) {
+        byTarget.set(`${item.kind}:${item.target_id}`, item)
+      }
+    }
+    if (byTarget.size === 0) return
     setSessions((current) => {
       let changed = false
       const next = current.map((session) => {
-        const hit = items.find(
-          (item) =>
-            item.platform === bot.platform &&
-            item.bot_id === bot.bot_id &&
-            item.kind === session.kind &&
-            item.target_id === session.target_id,
-        )
+        const hit = byTarget.get(`${session.kind}:${session.target_id}`)
         if (!hit) return session
         const last = Math.max(session.last_time, Number(hit.last_seen) || 0)
         const name = session.name || hit.name || ''
-        if (last === session.last_time && name === session.name) return session
+        const preview = hit.last_preview !== undefined ? hit.last_preview : session.last_preview
+        if (
+          last === session.last_time &&
+          name === session.name &&
+          preview === session.last_preview
+        ) {
+          return session
+        }
         changed = true
-        return { ...session, last_time: last, name }
+        return { ...session, last_time: last, name, last_preview: preview }
       })
-      return changed ? next : current
+      return changed ? sortSessions(next) : current
     })
   }
 
@@ -896,8 +914,10 @@ export default function BotOpsPage() {
           ? `[文件] ${payload.files[0]?.name || ''}`.trim()
           : payload.markdown || payload.card?.content.title || payload.text || '[媒体消息]'
         setSessions((current) =>
-          current.map((item) =>
-            item.key === sendingSession.key ? { ...item, last_time: now, last_preview: preview } : item,
+          sortSessions(
+            current.map((item) =>
+              item.key === sendingSession.key ? { ...item, last_time: now, last_preview: preview } : item,
+            ),
           ),
         )
       }

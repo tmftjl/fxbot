@@ -1363,6 +1363,7 @@ class HistoryStore:
                     activity = {"platform": key[0], "bot_id": key[1], "kind": key[2],
                                 "target_id": key[3], "activity_id": item["id"],
                                 "last_seen": item["created_at"],
+                                "last_preview": self._message_preview(item),
                                 "name": item["user_name"] if key[2] == "private" and item["direction"] == "in" else ""}
                     for queue in tuple(self._activity_subscribers):
                         try:
