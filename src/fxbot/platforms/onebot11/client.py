@@ -208,6 +208,7 @@ class OneBot11Client:
                     "user_id": _id(user_id),
                     "name": name,
                     "text": content.plain_text(),
+                    "segments": [{"type": part.type, "data": _copy(part.data)} for part in content.segments],
                     "media": media,
                     "forwards": [
                         str(item.data["id"])

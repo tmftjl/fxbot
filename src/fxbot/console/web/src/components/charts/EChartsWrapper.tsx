@@ -1,8 +1,29 @@
 // Adapted from gsuid_hub Dashboard (GPL-3.0); see LICENSE.
 import { useRef, useEffect, useMemo, useCallback } from 'react';
-import ReactECharts from 'echarts-for-react';
+import ReactEChartsCore from 'echarts-for-react/lib/core';
+import * as echarts from 'echarts/core';
+import { BarChart, LineChart } from 'echarts/charts';
+import {
+  GridComponent,
+  LegendComponent,
+  MarkLineComponent,
+  TitleComponent,
+  TooltipComponent,
+} from 'echarts/components';
+import { CanvasRenderer } from 'echarts/renderers';
 import type { EChartsOption } from 'echarts';
 import { useTheme } from '@/contexts/ThemeContext';
+
+echarts.use([
+  BarChart,
+  LineChart,
+  GridComponent,
+  LegendComponent,
+  MarkLineComponent,
+  TitleComponent,
+  TooltipComponent,
+  CanvasRenderer,
+]);
 
 // ============================================================================
 // 主题色板
@@ -64,7 +85,7 @@ export default function EChartsWrapper({
   notMerge = false,
   lazyUpdate = true,
 }: EChartsWrapperProps) {
-  const chartRef = useRef<ReactECharts>(null);
+  const chartRef = useRef<ReactEChartsCore>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const { resolvedTheme: mode } = useTheme();
   const themeColors = useMemo(() => getThemeColors(mode), [mode]);
@@ -93,6 +114,12 @@ export default function EChartsWrapper({
         },
       },
       tooltip: {
+        triggerOn: 'mousemove',
+        showDelay: 0,
+        hideDelay: 0,
+        transitionDuration: 0,
+        enterable: false,
+        axisPointer: { animation: false },
         backgroundColor: themeColors.tooltipBg,
         borderColor: themeColors.tooltipBorder,
         borderWidth: 1,
@@ -139,7 +166,10 @@ export default function EChartsWrapper({
   }, [mode]);
 
   const hideTooltip = useCallback(() => {
-    chartRef.current?.getEchartsInstance()?.dispatchAction({ type: 'hideTip' });
+    const instance = chartRef.current?.getEchartsInstance();
+    if (!instance) return;
+    instance.dispatchAction({ type: 'updateAxisPointer', currTrigger: 'leave' });
+    instance.dispatchAction({ type: 'hideTip' });
   }, []);
 
   useEffect(() => {
@@ -177,7 +207,8 @@ export default function EChartsWrapper({
       style={{ width: '100%', height: getHeight() }}
       onMouseLeave={hideTooltip}
     >
-      <ReactECharts
+      <ReactEChartsCore
+        echarts={echarts}
         ref={chartRef}
         option={mergedOption}
         style={{ width: '100%', height: '100%' }}

@@ -10,6 +10,16 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 
+class _HashedStaticFiles(StaticFiles):
+    """带哈希的构建产物长期缓存，其他静态文件保持默认。"""
+
+    async def get_response(self, path: str, scope):
+        response = await super().get_response(path, scope)
+        if path.replace("\\", "/").startswith("assets/"):
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        return response
+
+
 def mount_console(app: FastAPI, features: Sequence[APIRouter]) -> None:
     """挂载给定功能与前端产物，不查询宿主或自行加载业务。"""
     router = APIRouter(prefix="/fxbot")
@@ -30,4 +40,4 @@ def mount_console(app: FastAPI, features: Sequence[APIRouter]) -> None:
         return FileResponse(index_file, media_type="text/html", headers={"Cache-Control": "no-cache"})
 
     app.include_router(router)
-    app.mount("/fxbot", StaticFiles(directory=assets, html=True), name="fxbot_console")
+    app.mount("/fxbot", _HashedStaticFiles(directory=assets, html=True), name="fxbot_console")

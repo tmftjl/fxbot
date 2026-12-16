@@ -1,7 +1,7 @@
 import { Loader2, Pin, RefreshCw, Users } from 'lucide-react'
-import type { MouseEvent } from 'react'
+import { memo, type MouseEvent } from 'react'
 
-import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
+import { ChatAvatar } from './ChatAvatar'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
 import type { BotOpsSession } from '@/lib/api/botops'
@@ -39,7 +39,7 @@ function shortTime(value: number): string {
   return date.toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' })
 }
 
-export function SessionList({
+export const SessionList = memo(function SessionList({
   sessions,
   activeKey,
   loading,
@@ -108,12 +108,9 @@ export function SessionList({
                 active ? 'bg-primary/10 text-foreground' : 'hover:bg-muted/70',
               )}
             >
-              <Avatar className="h-9 w-9 shrink-0 border border-border/40">
-                {session.avatar && <AvatarImage src={session.avatar} alt={session.name} />}
-                <AvatarFallback className="text-xs">
+              <ChatAvatar src={session.avatar} name={session.name} className="h-9 w-9">
                   {initialOf(session.name, session.target_id)}
-                </AvatarFallback>
-              </Avatar>
+              </ChatAvatar>
               <span className="min-w-0 flex-1">
                 <span className="flex items-center gap-1">
                   <span
@@ -174,4 +171,4 @@ export function SessionList({
       )}
     </div>
   )
-}
+})

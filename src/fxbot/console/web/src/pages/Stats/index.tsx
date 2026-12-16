@@ -1254,8 +1254,6 @@ export default function Dashboard() {
           trigger: 'axis',
           axisPointer: { type: 'shadow' },
           confine: true,
-          showDelay: 120,
-          hideDelay: 80,
           extraCssText: 'max-width: 240px; white-space: normal; word-break: break-all;',
           formatter: stackedTriggerTooltipFormatter,
         },

@@ -7,37 +7,26 @@ import re
 import json
 import time
 import base64
-import socket
 import asyncio
 import secrets
 import binascii
 import tempfile
-import ipaddress
 import threading
 import contextlib
-from io import BytesIO
 from typing import Any
 from hashlib import sha256
 from pathlib import Path
-from urllib.parse import quote, urlparse
-from urllib.request import Request as UrlRequest, urlopen
+from urllib.parse import urlparse
 
-from PIL import Image, ImageOps
 from loguru import logger
 from fastapi import Depends, Request, Response, APIRouter, WebSocket, HTTPException, WebSocketDisconnect
 from fastapi.responses import FileResponse
 
 from ..auth import sse_auth, bearer_auth, get_console_token
 from ...core import Message, Capability, SessionTarget, MessageSegment
-from ...core.media import (
-    CACHE_LOCK,
-    DOWNLOAD_LOCKS,
-    touch,
-    make_room,
-    dimensions,
-    save_bytes,
-)
+from ...core.media import touch, dimensions
 from ...core.types import UnsupportedCapability
+from ...core.history import serialize_segments
 from ...core.errors import BotOffline, ActionFailed
 from ...utils.paths import cache_dir
 from ..dependencies import runtime_for
@@ -50,7 +39,6 @@ ws_router = APIRouter(prefix="/botops", tags=["fxbot-botops-ws"])
 
 MAX_IMAGES = 9
 MAX_IMAGE_BYTES = 32 * 1024 * 1024
-MAX_PROXY_BYTES = 32 * 1024 * 1024
 MAX_VIDEOS = 1
 MAX_VIDEO_BYTES = 30 * 1024 * 1024
 MAX_VOICES = 1
@@ -58,108 +46,9 @@ MAX_VOICE_BYTES = 10 * 1024 * 1024
 MAX_FILES = 1
 MAX_FILE_BYTES = 30 * 1024 * 1024
 MAX_MUTE_SECONDS = 30 * 24 * 3600
-_media_slots = asyncio.Semaphore(4)
 MEDIA_NAME = re.compile(
-    r"^(?:[0-9a-f]{32}|[0-9a-f]{64})(?:-exif2)?\.(png|jpg|gif|webp|mp4|webm|ogg|mp3|wav|m4a|bin)$"
+    r"^(?:[0-9a-f]{32}|[0-9a-f]{64})(?:-exif2|-anim3)?\.(png|jpg|gif|webp|mp4|webm|ogg|mp3|wav|m4a|bin)$"
 )
-
-
-def _media_ext(data: bytes) -> str:
-    if data.startswith(b"\x89PNG"):
-        return ".png"
-    if data.startswith(b"\xff\xd8\xff"):
-        return ".jpg"
-    if data.startswith(b"GIF8"):
-        return ".gif"
-    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return ".webp"
-    if data[:4] == b"RIFF" and data[8:12] == b"WAVE":
-        return ".wav"
-    if data[4:8] == b"ftyp":
-        return ".m4a" if data[8:12] in {b"M4A ", b"M4B ", b"M4P "} else ".mp4"
-    if data[:4] == b"\x1aE\xdf\xa3":
-        return ".webm"
-    if data.startswith(b"OggS"):
-        return ".ogg"
-    if data.startswith(b"ID3") or (len(data) > 1 and data[0] == 0xFF and data[1] & 0xE0 == 0xE0):
-        return ".mp3"
-    return ".bin"
-
-
-def _public_url(source: str) -> str:
-    """只代理公网 HTTP(S) 图片，阻止内网地址和带凭证的 URL。"""
-    parts = urlparse(source)
-    if parts.scheme not in {"http", "https"} or not parts.hostname:
-        raise HTTPException(status_code=400, detail="图片地址必须是 HTTP(S)")
-    if parts.username or parts.password:
-        raise HTTPException(status_code=400, detail="图片地址不能包含凭证")
-    host = parts.hostname.lower()
-    if host == "localhost" or host.endswith(".local"):
-        raise HTTPException(status_code=400, detail="图片地址不允许内网主机")
-    try:
-        port = parts.port or (443 if parts.scheme == "https" else 80)
-        infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
-    except OSError:
-        raise HTTPException(status_code=400, detail="图片地址无法解析") from None
-    for info in infos:
-        if not ipaddress.ip_address(info[4][0]).is_global:
-            raise HTTPException(status_code=400, detail="图片地址不允许内网地址")
-    return source
-
-
-def _cache_media(source: str) -> Path:
-    """下载远端图片并缓存；返回缓存文件路径。"""
-    digest = sha256(source.encode("utf-8")).hexdigest()
-    with DOWNLOAD_LOCKS[int(digest[:2], 16) % len(DOWNLOAD_LOCKS)]:
-        return _download_media(source, digest)
-
-
-def _download_media(source: str, digest: str) -> Path:
-    directory = cache_dir("botops")
-    for cached in directory.glob(f"{digest}.*"):
-        if cached.suffix != ".part":
-            touch(cached)
-            return cached
-    _public_url(source)
-    request = UrlRequest(source, headers={"User-Agent": "Mozilla/5.0"})
-    with urlopen(request, timeout=15) as response:
-        final = response.geturl()
-        if final != source:
-            _public_url(final)
-        data = response.read(MAX_PROXY_BYTES + 1)
-    if len(data) > MAX_PROXY_BYTES:
-        raise HTTPException(status_code=400, detail="图片不能超过 32MB")
-    if not data:
-        raise HTTPException(status_code=400, detail="图片内容为空")
-    path = save_bytes(data, _media_ext(data), f"{digest}{_media_ext(data)}")
-    if path is None:
-        raise HTTPException(status_code=507, detail="媒体缓存空间不足")
-    return path
-
-
-def _thumb_path(path: Path) -> Path:
-    """生成 320px 缩略图；失败时回退原图。"""
-    directory = cache_dir("botops") / "thumbs"
-    # 版本化名称让旧的未旋转缩略图自然失效，由缓存维护淘汰。
-    target = directory / f"{path.stem}-exif2.jpg"
-    with CACHE_LOCK:
-        if target.exists():
-            touch(target)
-            return target
-        try:
-            directory.mkdir(parents=True, exist_ok=True)
-            with Image.open(path) as image:
-                image = ImageOps.exif_transpose(image)
-                image.thumbnail((320, 320))
-                image = image.convert("RGB")
-                buffer = BytesIO()
-                image.save(buffer, "JPEG", quality=80)
-                if not make_room(buffer.tell(), thumb=True):
-                    return path
-                target.write_bytes(buffer.getvalue())
-        except (OSError, ValueError, Image.DecompressionBombError):
-            return path
-    return target
 
 
 def _find_bot(request: Request, platform: str, bot_id: str):
@@ -362,7 +251,7 @@ def _media_entry(value: Any, token: str) -> dict[str, Any] | None:
     if kind not in {"image", "video", "voice", "file"}:
         kind = "image"
     entry = {"type": kind, "src": ""}
-    if kind == "file":
+    if kind in {"file", "video", "voice", "image"}:
         name = str(data.get("name") or "")
         if name:
             entry["name"] = name
@@ -371,26 +260,14 @@ def _media_entry(value: Any, token: str) -> dict[str, Any] | None:
             entry["size"] = size
     if not src:
         return entry
+    original = src
     if src.startswith("local:"):
         src = f"/fxbot/botops/media/{src[len('local:'):]}?token={token}"
-    elif src.startswith(("http://", "https://")):
-        src = f"/fxbot/botops/proxy?src={quote(src, safe='')}&token={token}"
-    elif kind != "file":
-        return None
-    else:
+    elif not src.startswith(("http://", "https://", "data:image/")):
         return entry
     entry["src"] = src
-    if kind == "file":
-        return entry
+    entry["url"] = original
     entry.update(dimensions(data))
-    if kind == "image":
-        local_thumb = str(data.get("thumb") or "")
-        thumb_name = local_thumb[len("local:"):] if local_thumb.startswith("local:") else ""
-        if thumb_name and (cache_dir("botops") / "thumbs" / thumb_name).is_file():
-            entry["thumb"] = f"/fxbot/botops/media/{thumb_name}?token={token}"
-        else:
-            # 预生成还没完成时回退到按需代理，避免前端把图片当成加载失败隐藏。
-            entry["thumb"] = f"{src}&thumb=1"
     return entry
 
 
@@ -422,7 +299,7 @@ async def _bot_avatar(bot: Any, token: str, refresh: bool = False) -> str:
     else:
         source = ""
         if bot.platform.startswith("onebot"):
-            source = f"https://q1.qlogo.cn/g?b=qq&nk={bot.bot_id}&s=640"
+            source = f"https://q1.qlogo.cn/g?b=qq&nk={bot.bot_id}&s=100"
         elif bot.platform == "qq" and refresh:
             me = getattr(getattr(bot, "actions", None), "me", None)
             if callable(me):
@@ -436,7 +313,7 @@ async def _bot_avatar(bot: Any, token: str, refresh: bool = False) -> str:
             _AVATAR_CACHE[key] = (now, source)
     if not source:
         return ""
-    return f"/fxbot/botops/proxy?src={quote(source, safe='')}&token={token}"
+    return source
 
 
 async def _bot_name(bot: Any) -> str:
@@ -621,11 +498,11 @@ def _session_avatar(platform: str, kind: str, target_id: str, token: str) -> str
     if not token or not target_id.isdigit() or not platform.startswith("onebot"):
         return ""
     source = (
-        f"https://p.qlogo.cn/gh/{target_id}/{target_id}/640/"
+        f"https://p.qlogo.cn/gh/{target_id}/{target_id}/100/"
         if kind == "group"
-        else f"https://q1.qlogo.cn/g?b=qq&nk={target_id}&s=640"
+        else f"https://q1.qlogo.cn/g?b=qq&nk={target_id}&s=100"
     )
-    return f"/fxbot/botops/proxy?src={quote(source, safe='')}&token={token}"
+    return source
 
 
 def _session_item(
@@ -777,7 +654,12 @@ async def read_forward(request: Request, platform: str, bot_id: str, forward_id:
     except Exception as error:
         logger.opt(exception=error).warning("[BotOps] 读取合并转发失败: {}:{}", platform, forward_id)
         raise HTTPException(status_code=502, detail="读取合并转发失败") from error
-    return {"nodes": nodes}
+    token = get_console_token()
+    result = []
+    for node in nodes:
+        parts = [MessageSegment(part["type"], part["data"]) for part in node.get("segments", [])]
+        result.append({**node, "segments": [_client_segment(part, token) for part in serialize_segments(parts)]})
+    return {"nodes": result}
 
 
 @router.post("/pin")
@@ -797,24 +679,8 @@ async def set_pinned(request: Request, payload: dict[str, Any]) -> dict[str, Any
     return {"ok": True, "pinned": pinned}
 
 
-@media_router.get("/proxy")
-async def proxy_media(src: str, thumb: int = 0) -> FileResponse:
-    """把 QQ 外链图片转成同源地址，绕开浏览器的 ORB/防盗链拦截。"""
-    try:
-        async with _media_slots:
-            path = await asyncio.to_thread(_cache_media, src)
-            if thumb:
-                path = await asyncio.to_thread(_thumb_path, path)
-    except HTTPException:
-        raise
-    except Exception as error:
-        logger.opt(exception=error).warning("[BotOps] 图片代理失败")
-        raise HTTPException(status_code=502, detail="图片加载失败") from error
-    return FileResponse(path)
-
-
 @media_router.get("/media/{name}")
-async def get_media(name: str, thumb: int = 0) -> FileResponse:
+async def get_media(name: str) -> FileResponse:
     """控制台发出的图片；用查询参数令牌鉴权，方便 img 标签直接加载。"""
     if not MEDIA_NAME.match(name):
         raise HTTPException(status_code=404, detail="图片不存在")
@@ -823,9 +689,6 @@ async def get_media(name: str, thumb: int = 0) -> FileResponse:
         path = cache_dir("botops") / "thumbs" / name
     if not path.is_file():
         raise HTTPException(status_code=404, detail="图片不存在")
-    if thumb:
-        async with _media_slots:
-            path = await asyncio.to_thread(_thumb_path, path)
     await asyncio.to_thread(touch, path)
     return FileResponse(path)
 
@@ -873,22 +736,19 @@ def _client_segments(
     raw = item.get("segments")
     if not isinstance(raw, list) or not raw:
         return _legacy_segments(item, media)
-    result: list[dict[str, Any]] = []
-    for segment in raw:
-        if not isinstance(segment, dict):
-            continue
-        kind = str(segment.get("type") or "")
-        if kind in SEGMENT_MEDIA_TYPES:
-            entry = _media_entry(segment, token)
-            if entry is not None:
-                result.append(entry)
-        elif kind in {"text", "markdown", "mention", "reply", "face", "forward"}:
-            result.append(dict(segment))
-        elif kind == "card":
-            content = dict(segment.get("content") or {})
-            if content.get("pic_url"):
-                content["pic_url"] = f"/fxbot/botops/proxy?src={quote(content['pic_url'], safe='')}&token={token}"
-            result.append({"type": "card", "content": content})
+    return [_client_segment(segment, token) for segment in raw if isinstance(segment, dict)]
+
+
+def _client_segment(segment: dict[str, Any], token: str) -> dict[str, Any]:
+    kind = str(segment.get("type") or "unknown")
+    if kind in SEGMENT_MEDIA_TYPES:
+        return _media_entry(segment, token) or {"type": kind, "src": ""}
+    result = dict(segment)
+    if kind == "reply":
+        result["segments"] = [_client_segment(part, token) for part in segment.get("segments", [])]
+    elif kind == "forward":
+        result["items"] = [[_client_segment(part, token) for part in row]
+                           for row in segment.get("items", [])]
     return result
 
 
@@ -900,6 +760,14 @@ def _client_message(item: dict[str, Any], bot: Any, token: str) -> dict[str, Any
     ]
     data["media"] = media
     data["segments"] = _client_segments(item, media, token)
+    reply = data.get("reply")
+    if isinstance(reply, dict) and reply.get("index"):
+        data["reply"] = reply = {**reply, "msg_idx": str(reply["index"])}
+    if isinstance(reply, dict) and reply.get("segments"):
+        data["reply"] = {**reply, "segments": [_client_segment(part, token) for part in reply["segments"]]}
+        for part in data["segments"]:
+            if part.get("type") == "reply":
+                part["segments"] = data["reply"]["segments"]
     data["can_recall"] = bool(bot is not None and _can_recall(bot, item))
     if data.get("message_id") == "":
         data["message_id"] = None

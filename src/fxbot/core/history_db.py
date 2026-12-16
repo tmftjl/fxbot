@@ -1,4 +1,4 @@
-"""有限历史：独立读连接、串行短写事务与近期页缓存。"""
+"""长期文本归档、限时富媒体缓存与近期页缓存。"""
 
 from __future__ import annotations
 
@@ -13,9 +13,9 @@ from collections import OrderedDict
 from dataclasses import dataclass
 
 from ..db.resources import SQLiteDatabase
+from ..config import get_manager
+from .history_payload import MEMORY_SECONDS, media_cache_hours, text_archive
 
-HISTORY_BYTES = 300 * 1024 * 1024
-HISTORY_DAYS = 7
 Key = tuple[str, str, str, str]
 
 SCHEMA = """
@@ -39,6 +39,14 @@ CREATE TABLE IF NOT EXISTS history_activity (
 CREATE TABLE IF NOT EXISTS history_state (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS history_activity_age ON history_activity(last_seen);
 CREATE INDEX IF NOT EXISTS history_conversation_age ON history(platform,bot_id,kind,target_id,created_at);
+CREATE TABLE IF NOT EXISTS history_rich (
+    id INTEGER PRIMARY KEY, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS history_rich_expiry ON history_rich(expires_at);
+CREATE TABLE IF NOT EXISTS history_counts (
+    platform TEXT NOT NULL, bot_id TEXT NOT NULL, kind TEXT NOT NULL, target_id TEXT NOT NULL,
+    message_count INTEGER NOT NULL, PRIMARY KEY(platform,bot_id,kind,target_id)
+);
 """
 
 ACTIVITY_UPSERT = """
@@ -62,6 +70,10 @@ class HistoryDatabase:
         self._cache_lock = threading.Lock()
         self._loading: dict[Key, set[_PendingPage]] = {}
         self._recent: OrderedDict[Key, tuple[list[dict[str, Any]], int, bool]] = OrderedDict()
+        self._rich_memory: dict[int, dict[str, Any]] = {}
+        self._rich_keys: dict[int, Key] = {}
+        self._media_cache_hours = media_cache_hours()
+        self._unsubscribe_config = get_manager().subscribe(self._reload_cache_config)
         with self.database.write() as connection:
             if connection.execute("SELECT 1 FROM history_state WHERE name='activity_v1'").fetchone() is None:
                 rows = connection.execute(
@@ -91,6 +103,77 @@ class HistoryDatabase:
                     "AND h.kind=history_activity.kind AND h.target_id=history_activity.target_id)"
                 )
                 connection.execute("INSERT INTO history_state VALUES ('activity_time_v2',1)")
+        self._migrate_archive()
+
+    def _reload_cache_config(self) -> None:
+        self._media_cache_hours = media_cache_hours()
+
+    def _migrate_archive(self) -> None:
+        with self.database.read() as connection:
+            migrated = connection.execute("SELECT 1 FROM history_state WHERE name='text_archive_v1'").fetchone()
+        if migrated:
+            return
+        last_id = 0
+        hours = self._media_cache_hours
+        while True:
+            with self.database.write() as connection:
+                rows = connection.execute(
+                    "SELECT id,payload,platform,bot_id,kind,target_id FROM history WHERE id>? ORDER BY id LIMIT 500", (last_id,)
+                ).fetchall()
+                if not rows:
+                    connection.execute(
+                        "INSERT OR REPLACE INTO history_counts SELECT platform,bot_id,kind,target_id,COUNT(*) "
+                        "FROM history GROUP BY platform,bot_id,kind,target_id"
+                    )
+                    connection.execute("INSERT INTO history_state VALUES ('text_archive_v1',1)")
+                    break
+                for row in rows:
+                    item = json.loads(row["payload"])
+                    key = (row["platform"], row["bot_id"], row["kind"], row["target_id"])
+                    self._store_rich(connection, key, item, hours)
+                    connection.execute("UPDATE history SET payload=? WHERE id=?", (
+                        json.dumps(text_archive(item), ensure_ascii=False), row["id"],
+                    ))
+                last_id = rows[-1]["id"]
+
+    def _store_rich(self, connection: sqlite3.Connection, key: Key, item: dict[str, Any], hours: int) -> None:
+        now = time.time()
+        if item["created_at"] >= now - MEMORY_SECONDS:
+            with self._cache_lock:
+                self._rich_memory[item["id"]] = deepcopy(item)
+                self._rich_keys[item["id"]] = key
+        expires = item["created_at"] + hours * 3600
+        if hours and expires > now:
+            connection.execute("INSERT OR REPLACE INTO history_rich VALUES (?,?,?,?)", (
+                item["id"], item["created_at"], expires, json.dumps(item, ensure_ascii=False),
+            ))
+
+    def _restore_rich(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not items:
+            return items
+        now = time.time()
+        hours = self._media_cache_hours
+        rich: dict[int, dict[str, Any]] = {}
+        if hours:
+            ids = [item["id"] for item in items]
+            with self.database.read() as connection:
+                rows = connection.execute(
+                    f"SELECT id,payload FROM history_rich WHERE id IN ({','.join('?' for _ in ids)}) "
+                    "AND expires_at>? AND created_at>=?", (*ids, now, now - hours * 3600),
+                ).fetchall()
+            rich = {row["id"]: json.loads(row["payload"]) for row in rows}
+        with self._cache_lock:
+            for item in items:
+                memory = self._rich_memory.get(item["id"])
+                if memory is not None and memory["created_at"] >= now - MEMORY_SECONDS:
+                    rich[item["id"]] = deepcopy(memory)
+        result = []
+        for archived in items:
+            item = rich.get(archived["id"], archived)
+            item["revision"] = archived["revision"]
+            item["recalled"] = archived["recalled"]
+            result.append(item)
+        return result
 
     @staticmethod
     def _name(key: Key, item: dict[str, Any]) -> str:
@@ -117,28 +200,22 @@ class HistoryDatabase:
     def activities(self) -> list[dict[str, Any]]:
         with self.database.read() as connection:
             rows = connection.execute(
-                "SELECT platform,bot_id,kind,target_id,activity_id,last_seen,name "
-                "FROM history_activity WHERE last_seen>=?",
-                (int(time.time()) - HISTORY_DAYS * 86400,),
+                "SELECT platform,bot_id,kind,target_id,activity_id,last_seen,name FROM history_activity",
             ).fetchall()
         return [dict(row) for row in rows]
 
     def summaries(self, platform: str, bot_id: str) -> list[dict[str, Any]]:
         """按会话汇总当前 Bot 的保留期消息数和最后一条消息负载。"""
-        cutoff = int(time.time()) - HISTORY_DAYS * 86400
         with self.database.read() as connection:
             rows = connection.execute(
                 """
-                SELECT a.kind AS kind, a.target_id AS target_id, a.last_seen AS last_seen,
-                       a.name AS activity_name, h.payload AS payload,
-                       (SELECT COUNT(*) FROM history c
-                        WHERE c.platform=a.platform AND c.bot_id=a.bot_id AND c.kind=a.kind
-                          AND c.target_id=a.target_id AND c.created_at>=?) AS message_count
-                FROM history_activity a
-                LEFT JOIN history h ON h.id=a.activity_id
-                WHERE a.platform=? AND a.bot_id=? AND a.last_seen>=?
-                """,
-                (cutoff, platform, bot_id, cutoff),
+                SELECT a.kind, a.target_id, a.last_seen, a.name AS activity_name, h.payload,
+                       COALESCE(c.message_count,0) AS message_count
+                FROM history_activity a LEFT JOIN history h ON h.id=a.activity_id
+                LEFT JOIN history_counts c ON c.platform=a.platform AND c.bot_id=a.bot_id
+                    AND c.kind=a.kind AND c.target_id=a.target_id
+                WHERE a.platform=? AND a.bot_id=?
+                """, (platform, bot_id),
             ).fetchall()
         return [dict(row) for row in rows]
 
@@ -148,6 +225,7 @@ class HistoryDatabase:
     def append_many(self, records: list[tuple[Key, dict[str, Any]]]) -> list[dict[str, Any]]:
         inserted = []
         committed = []
+        hours = self._media_cache_hours
         with self.database.write() as connection:
             for key, item in records:
                 cursor = connection.execute(
@@ -157,29 +235,31 @@ class HistoryDatabase:
                         *key,
                         item["message_id"],
                         item["created_at"],
-                        json.dumps(item, ensure_ascii=False, separators=(",", ":")),
+                        json.dumps(text_archive(item), ensure_ascii=False, separators=(",", ":")),
                         item["revision"],
                     ),
                 )
                 if cursor.rowcount:
+                    connection.execute(
+                        "INSERT INTO history_counts VALUES (?,?,?,?,1) "
+                        "ON CONFLICT(platform,bot_id,kind,target_id) DO UPDATE SET message_count=message_count+1",
+                        key,
+                    )
+                    self._store_rich(connection, key, item, hours)
                     inserted.append(item)
                     committed.append((key, item))
                     connection.execute(
                         ACTIVITY_UPSERT, (*key, item["id"], item["created_at"], self._name(key, item), item["revision"])
                     )
-            over_budget = self._used_bytes(connection) > HISTORY_BYTES - 16 * 1024 * 1024
             if inserted:
                 connection.execute(
                     "UPDATE history_state SET value=MAX(value,?) WHERE name='high_water'",
                     (max(item["revision"] for item in inserted),),
                 )
         self._update_cache(committed)
-        if over_budget:
-            self.prune()
         return inserted
 
     def _update_cache(self, records: list[tuple[Key, dict[str, Any]]]) -> None:
-        cutoff_time = int(time.time()) - HISTORY_DAYS * 86400
         with self._cache_lock:
             self._cancel_pending({key for key, _ in records})
             for key, item in records:
@@ -187,65 +267,58 @@ class HistoryDatabase:
                 if cached is None:
                     continue
                 items, cursor, complete = cached
-                by_id = {row["id"]: row for row in items if row["created_at"] >= cutoff_time}
+                by_id = {row["id"]: row for row in items}
                 old = by_id.get(item["id"])
                 if old is not None and old["revision"] > item["revision"]:
                     continue
-                if item["created_at"] < cutoff_time:
-                    by_id.pop(item["id"], None)
-                elif not item["recalled"] or item["id"] in by_id:
-                    by_id[item["id"]] = deepcopy(item)
+                if not item["recalled"] or item["id"] in by_id:
+                    by_id[item["id"]] = text_archive(item)
                 ordered = sorted(by_id.values(), key=lambda row: row["id"], reverse=True)
-                cutoff = ordered[99]["id"] if len(ordered) >= 100 else None
                 self._recent[key] = (
-                    self._expire_media(ordered[:101], cutoff),
+                    ordered[:101],
                     max(cursor, item["revision"]),
                     complete and len(ordered) <= 101,
                 )
 
     def close(self) -> None:
+        if self._unsubscribe_config is not None:
+            self._unsubscribe_config()
+            self._unsubscribe_config = None
         self._invalidate()
+        with self._cache_lock:
+            self._rich_memory.clear()
+            self._rich_keys.clear()
 
     def drop_platform(self, platform: str) -> None:
         """丢弃某个平台的旧历史，供适配器接管时清理默认库。"""
         with self.database.write() as connection:
+            connection.execute("DELETE FROM history_rich WHERE id IN (SELECT id FROM history WHERE platform=?)", (platform,))
             connection.execute("DELETE FROM history WHERE platform=?", (platform,))
             connection.execute("DELETE FROM history_activity WHERE platform=?", (platform,))
+            connection.execute("DELETE FROM history_counts WHERE platform=?", (platform,))
         self._invalidate()
+        with self._cache_lock:
+            self._forget_rich({key for key in self._rich_keys.values() if key[0] == platform})
 
     def remove(self, key: Key) -> None:
         with self.database.write() as connection:
+            connection.execute("DELETE FROM history_rich WHERE id IN (SELECT id FROM history WHERE platform=? AND bot_id=? AND kind=? AND target_id=?)", key)
             connection.execute("DELETE FROM history WHERE platform=? AND bot_id=? AND kind=? AND target_id=?", key)
             connection.execute(
                 "DELETE FROM history_activity WHERE platform=? AND bot_id=? AND kind=? AND target_id=?", key
             )
+            connection.execute(
+                "DELETE FROM history_counts WHERE platform=? AND bot_id=? AND kind=? AND target_id=?", key
+            )
         self._invalidate({key})
+        with self._cache_lock:
+            self._forget_rich({key})
 
-    @staticmethod
-    def _expire_media(items: list[dict[str, Any]], cutoff: int | None) -> list[dict[str, Any]]:
-        for item in items:
-            if cutoff is None or item["id"] >= cutoff:
-                continue
-            segments = item.get("segments")
-            has_segment_media = isinstance(segments, list) and any(
-                isinstance(segment, dict) and segment.get("type") in {"image", "video", "voice", "file"}
-                for segment in segments
-            )
-            item["media_expired"] = bool(
-                item.get("media") or item.get("images") or item.get("chat_record")
-                or item.get("forward") or has_segment_media
-            )
-            item["media"] = []
-            if isinstance(segments, list):
-                # 过期媒体保留段位置但清空来源，前端显示失效占位。
-                item["segments"] = [
-                    ({key: value for key, value in segment.items() if key not in {"src", "thumb"}} | {"src": ""}
-                     if isinstance(segment, dict)
-                     and segment.get("type") in {"image", "video", "voice", "file"}
-                     else segment)
-                    for segment in segments
-                ]
-        return items
+    def _forget_rich(self, keys: set[Key]) -> None:
+        removed = [identity for identity, key in self._rich_keys.items() if key in keys]
+        for identity in removed:
+            self._rich_memory.pop(identity, None)
+            self._rich_keys.pop(identity, None)
 
     def page(
         self,
@@ -256,22 +329,24 @@ class HistoryDatabase:
         *,
         ascending: bool = False,
     ) -> tuple[list[dict[str, Any]], int, bool]:
-        cutoff_time = int(time.time()) - HISTORY_DAYS * 86400
         latest = before is None and after is None and not ascending
         pending = _PendingPage()
+        cached_result = None
         with self._cache_lock:
             cached = self._recent.get(key) if latest else None
             if cached:
                 items, cursor, complete = cached
-                fresh = [item for item in items if item["created_at"] >= cutoff_time]
+                fresh = items
                 if len(fresh) >= limit or complete:
                     self._recent.move_to_end(key)
-                    return deepcopy(fresh[:limit]), cursor, True
-            if latest:
+                    cached_result = (deepcopy(fresh[:limit]), cursor)
+            if latest and cached_result is None:
                 self._loading.setdefault(key, set()).add(pending)
+        if cached_result is not None:
+            return self._restore_rich(cached_result[0]), cached_result[1], True
         try:
             count = max(101, limit) if latest else limit
-            items, cursor = self._read_page(key, count, before, after, cutoff_time, ascending=ascending)
+            items, cursor = self._read_page(key, count, before, after, ascending=ascending)
             if latest:
                 with self._cache_lock:
                     if pending.valid:
@@ -279,7 +354,7 @@ class HistoryDatabase:
                         self._recent.move_to_end(key)
                         while len(self._recent) > 128:
                             self._recent.popitem(last=False)
-            return items[:limit], cursor, False
+            return self._restore_rich(items[:limit]), cursor, False
         finally:
             if latest:
                 with self._cache_lock:
@@ -294,12 +369,11 @@ class HistoryDatabase:
         count: int,
         before: int | None,
         after: int | None,
-        cutoff_time: int,
         *,
         ascending: bool = False,
     ) -> tuple[list[dict[str, Any]], int]:
-        where = "platform=? AND bot_id=? AND kind=? AND target_id=? AND created_at>=?"
-        params: list[Any] = [*key, cutoff_time]
+        where = "platform=? AND bot_id=? AND kind=? AND target_id=?"
+        params: list[Any] = [*key]
         if before is not None:
             where += " AND id<?"
             params.append(before)
@@ -317,12 +391,7 @@ class HistoryDatabase:
                 f"SELECT payload FROM history WHERE {where} ORDER BY id {order} LIMIT ?",
                 (*params, count),
             ).fetchall()
-            cutoff = connection.execute(
-                "SELECT id FROM history WHERE platform=? AND bot_id=? AND kind=? AND target_id=? "
-                "AND created_at>=? ORDER BY id DESC LIMIT 1 OFFSET 99",
-                (*key, cutoff_time),
-            ).fetchone()
-        return self._expire_media([json.loads(row[0]) for row in rows], cutoff[0] if cutoff else None), cursor
+        return [json.loads(row[0]) for row in rows], cursor
 
     def messages(
         self, key: Key, limit: int, before: int | None = None, after: int | None = None
@@ -340,16 +409,31 @@ class HistoryDatabase:
     def find_by_media(self, key: Key, fileid: str, before: int, limit: int = 2) -> list[dict[str, Any]]:
         """按图片 fileid 找引用原文；QQ 的 ref_msg_idx 可能和原消息 msg_idx 不一致。"""
         cutoff = before - 86400
-        with self.database.read() as connection:
-            rows = connection.execute(
-                "SELECT payload FROM history WHERE platform=? AND bot_id=? AND kind=? AND target_id=? "
-                "AND created_at BETWEEN ? AND ? AND EXISTS ("
-                "SELECT 1 FROM json_each(json_extract(payload,'$.media')) "
-                "WHERE instr(json_extract(value,'$.src'), ?) > 0) "
-                "ORDER BY created_at DESC, id DESC LIMIT ?",
-                (*key, cutoff, before, fileid, limit),
-            ).fetchall()
-        return [json.loads(row[0]) for row in rows]
+        now = time.time()
+        found: dict[int, dict[str, Any]] = {}
+        with self._cache_lock:
+            for identity, item in self._rich_memory.items():
+                if (self._rich_keys.get(identity) == key
+                        and max(cutoff, now - MEMORY_SECONDS) <= item["created_at"] <= before
+                        and any(fileid in str(value.get("src") or "") for value in item.get("media", [])
+                                if isinstance(value, dict))):
+                    found[identity] = deepcopy(item)
+        hours = self._media_cache_hours
+        if hours:
+            with self.database.read() as connection:
+                rows = connection.execute(
+                    "SELECT r.payload FROM history h JOIN history_rich r ON r.id=h.id "
+                    "WHERE h.platform=? AND h.bot_id=? AND h.kind=? AND h.target_id=? "
+                    "AND h.created_at BETWEEN ? AND ? AND r.expires_at>? AND r.created_at>=? AND EXISTS ("
+                    "SELECT 1 FROM json_each(json_extract(r.payload,'$.media')) "
+                    "WHERE instr(json_extract(value,'$.src'), ?) > 0) "
+                    "ORDER BY h.created_at DESC, h.id DESC LIMIT ?",
+                    (*key, cutoff, before, now, now - hours * 3600, fileid, limit),
+                ).fetchall()
+            for row in rows:
+                item = json.loads(row[0])
+                found[item["id"]] = item
+        return sorted(found.values(), key=lambda item: item["id"], reverse=True)[:limit]
 
     def find_by_text(self, key: Key, text: str, before: int, limit: int = 2) -> list[dict[str, Any]]:
         """按引用里的一段原文找历史消息，作为索引不一致时的兜底。"""
@@ -372,17 +456,19 @@ class HistoryDatabase:
             conditions.append(("json_extract(payload,'$.msg_idx')=?", index))
         if not conditions:
             return None
-        cutoff = int(time.time()) - HISTORY_DAYS * 86400
         with self.database.read() as connection:
             for condition, value in conditions:
                 row = connection.execute(
                     "SELECT payload FROM history WHERE platform=? AND bot_id=? AND kind=? AND target_id=? "
-                    f"AND created_at>=? AND {condition} ORDER BY id DESC LIMIT 1",
-                    (*key, cutoff, value),
+                    f"AND {condition} ORDER BY id DESC LIMIT 1",
+                    (*key, value),
                 ).fetchone()
                 if row is not None:
-                    return json.loads(row[0])
-        return None
+                    item = json.loads(row[0])
+                    break
+            else:
+                return None
+        return self._restore_rich([item])[0]
 
     def recall(self, platform: str, bot_id: str, message_id: str, revision: int) -> list[tuple[Key, dict[str, Any]]]:
         changed = []
@@ -407,7 +493,7 @@ class HistoryDatabase:
                 changed.append((key, item))
             connection.execute("UPDATE history_state SET value=MAX(value,?) WHERE name='high_water'", (revision,))
         self._update_cache(changed)
-        return changed
+        return [(key, self._restore_rich([item])[0]) for key, item in changed]
 
     def cursor(self, key: Key) -> int:
         with self.database.read() as connection:
@@ -418,91 +504,53 @@ class HistoryDatabase:
         return int(row[0]) if row else 0
 
     def changes(self, key: Key, cursor: int, limit: int = 101) -> list[dict[str, Any]]:
-        cutoff_time = int(time.time()) - HISTORY_DAYS * 86400
         with self.database.read() as connection:
             rows = connection.execute(
                 "SELECT payload FROM history WHERE platform=? AND bot_id=? AND kind=? AND target_id=? "
-                "AND revision>? AND created_at>=? ORDER BY revision LIMIT ?",
-                (*key, cursor, cutoff_time, limit),
+                "AND revision>? ORDER BY revision LIMIT ?", (*key, cursor, limit),
             ).fetchall()
-            cutoff = connection.execute(
-                "SELECT id FROM history WHERE platform=? AND bot_id=? AND kind=? AND target_id=? "
-                "AND created_at>=? ORDER BY id DESC LIMIT 1 OFFSET 99",
-                (*key, cutoff_time),
-            ).fetchone()
-        return self._expire_media([json.loads(row[0]) for row in rows], cutoff[0] if cutoff else None)
+        return self._restore_rich([json.loads(row[0]) for row in rows])
 
     def media_sources(self) -> set[str]:
-        # 每个会话按复合索引截取 100 条；一次 SQL 返回媒体字段，避免逐会话往返和解析正文。
-        with self.database.read() as connection:
-            rows = connection.execute(
-                """
-                SELECT json_extract(h.payload,'$.media') AS media FROM history_activity a
-                JOIN history h ON h.id IN (
-                    SELECT recent.id FROM history recent
-                    WHERE recent.platform=a.platform AND recent.bot_id=a.bot_id
-                      AND recent.kind=a.kind AND recent.target_id=a.target_id
-                      AND recent.created_at>=?
-                    ORDER BY recent.id DESC LIMIT 100
-                )
-                WHERE json_array_length(h.payload,'$.media')>0
-                """,
-                (int(time.time()) - HISTORY_DAYS * 86400,),
-            ).fetchall()
-        sources: set[str] = set()
-        for row in rows:
-            for value in json.loads(row["media"]):
-                if isinstance(value, str):
-                    sources.add(value)
-                elif isinstance(value, dict):
-                    for field in ("src", "thumb"):
-                        reference = value.get(field)
-                        if isinstance(reference, str) and reference:
-                            sources.add(reference)
-        return sources
+        # 新媒体不再下载；仅保留迁移前仍有效的本地引用。
+        hours = self._media_cache_hours
+        items = []
+        if hours:
+            with self.database.read() as connection:
+                rows = connection.execute(
+                    "SELECT payload FROM history_rich WHERE expires_at>? AND created_at>=?",
+                    (time.time(), time.time() - hours * 3600),
+                ).fetchall()
+            items.extend(json.loads(row[0]) for row in rows)
+        with self._cache_lock:
+            items.extend(deepcopy(item) for item in self._rich_memory.values()
+                         if item["created_at"] >= time.time() - MEMORY_SECONDS)
+        def sources(value):
+            if isinstance(value, dict):
+                for key, child in value.items():
+                    if key in {"src", "thumb"} and isinstance(child, str):
+                        yield child
+                    else:
+                        yield from sources(child)
+            elif isinstance(value, list):
+                for child in value:
+                    yield from sources(child)
+        return {source for item in items for source in sources(item)}
 
     def prune(self) -> None:
-        cutoff = int(time.time()) - HISTORY_DAYS * 86400
-        while True:
-            with self.database.write() as connection:
-                over = self._used_bytes(connection) > HISTORY_BYTES - 16 * 1024 * 1024
-                rows = connection.execute(
-                    "SELECT id,platform,bot_id,kind,target_id FROM history "
-                    + ("" if over else "WHERE created_at<? ")
-                    + ("ORDER BY id LIMIT 500" if over else "ORDER BY created_at,id LIMIT 500"),
-                    () if over else (cutoff,),
-                ).fetchall()
-                if not rows:
-                    break
-                connection.executemany("DELETE FROM history WHERE id=?", [(row["id"],) for row in rows])
-                keys = {(row["platform"], row["bot_id"], row["kind"], row["target_id"]) for row in rows}
-                for key in keys:
-                    latest = connection.execute(
-                        "SELECT payload FROM history WHERE platform=? AND bot_id=? AND kind=? AND target_id=? "
-                        "ORDER BY id DESC LIMIT 1",
-                        key,
-                    ).fetchone()
-                    if latest is None:
-                        connection.execute(
-                            "DELETE FROM history_activity WHERE platform=? AND bot_id=? AND kind=? AND target_id=?",
-                            key,
-                        )
-                    else:
-                        item = json.loads(latest[0])
-                        connection.execute(
-                            "UPDATE history_activity SET activity_id=?,last_seen=(SELECT MAX(created_at) FROM history "
-                            "WHERE platform=? AND bot_id=? AND kind=? AND target_id=?),name=? "
-                            "WHERE platform=? AND bot_id=? AND kind=? AND target_id=?",
-                            (item["id"], *key, self._name(key, item), *key),
-                        )
-            self._invalidate(keys)
+        now = time.time()
+        hours = self._media_cache_hours
+        with self.database.write() as connection:
+            if hours:
+                connection.execute("DELETE FROM history_rich WHERE expires_at<=? OR created_at<?",
+                                   (now, now - hours * 3600))
+            else:
+                connection.execute("DELETE FROM history_rich")
+        with self._cache_lock:
+            self._rich_memory = {key: item for key, item in self._rich_memory.items()
+                                 if item["created_at"] >= now - MEMORY_SECONDS}
+            self._rich_keys = {identity: key for identity, key in self._rich_keys.items()
+                               if identity in self._rich_memory}
 
     def maintain(self) -> None:
         self.database.maintain()
-
-    @staticmethod
-    def _used_bytes(connection: sqlite3.Connection) -> int:
-        return (
-            connection.execute("PRAGMA page_count").fetchone()[0]
-            - connection.execute("PRAGMA freelist_count").fetchone()[0]
-        ) * connection.execute("PRAGMA page_size").fetchone()[0]

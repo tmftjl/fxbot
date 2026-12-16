@@ -1,4 +1,4 @@
-import { api, getToken, wsUrl, type RequestOptions } from './client'
+import { api, wsUrl, type RequestOptions } from './client'
 
 export type BotOpsKind = 'group' | 'private'
 export type BotOpsKindFilter = BotOpsKind | 'all'
@@ -46,6 +46,7 @@ export interface BotOpsMember {
 export interface BotOpsMedia {
   type: 'image' | 'video' | 'voice' | 'file'
   src: string
+  url?: string
   name?: string
   size?: number
   thumb?: string
@@ -55,16 +56,19 @@ export interface BotOpsMedia {
 
 export type MsgSeg =
   | { type: 'text'; text: string }
-  | { type: 'markdown'; content: string }
+  | { type: 'markdown'; content: string; template?: unknown }
   | { type: 'card'; content: { title?: string; description?: string; pic_url?: string; url?: string } }
   | { type: 'mention'; user_id: string; name: string }
-  | { type: 'reply'; message_id?: string; text?: string; user_name?: string }
-  | { type: 'image'; src: string; thumb?: string; width?: number; height?: number }
-  | { type: 'video'; src: string; name?: string; size?: number }
-  | { type: 'voice'; src: string; name?: string; size?: number }
-  | { type: 'file'; src: string; name?: string; size?: number }
+  | { type: 'reply'; message_id?: string; text?: string; user_name?: string; segments?: MsgSeg[] }
+  | { type: 'image'; src: string; url?: string; thumb?: string; width?: number; height?: number }
+  | { type: 'video'; src: string; url?: string; name?: string; size?: number }
+  | { type: 'voice'; src: string; url?: string; name?: string; size?: number }
+  | { type: 'file'; src: string; url?: string; name?: string; size?: number }
   | { type: 'face'; text: string }
-  | { type: 'forward'; id?: string; count?: number }
+  | { type: 'forward'; id?: string; count?: number; items?: MsgSeg[][]; expired?: boolean }
+  | { type: 'button'; content?: Record<string, unknown>; raw?: unknown; expired?: boolean }
+  | { type: 'ark'; content?: Record<string, unknown>; expired?: boolean }
+  | { type: 'unknown'; kind?: string; text?: string; raw?: unknown }
 
 export interface BotOpsSender {
   id: string
@@ -78,6 +82,7 @@ export interface BotOpsReply {
   msg_idx?: string
   text?: string
   user_name?: string
+  segments?: MsgSeg[]
 }
 
 export interface BotOpsMessage {
@@ -89,7 +94,7 @@ export interface BotOpsMessage {
   message_id: string | null
   msg_idx?: string
   direction: 'in' | 'out'
-  /** 新版响应字段；实际后端仍主要返回扁平的 user_id/user_name。 */
+  /** 保存接收时可获得的发送者信息；旧历史可能只有扁平字段。 */
   sender?: BotOpsSender
   user_id?: string
   user_name?: string
@@ -111,6 +116,7 @@ export interface BotOpsMessage {
 }
 
 export interface BotOpsForwardNode {
+  segments?: MsgSeg[]
   user_id?: string
   name?: string
   text?: string
@@ -220,12 +226,6 @@ export type BotOpsWsFrame =
   | { type: 'activity'; data: BotOpsActivity[] }
   | { type: 'error'; detail: string }
 
-function mediaProxyUrl(src: string, thumb = false): string {
-  return `/fxbot/botops/proxy?src=${encodeURIComponent(src)}&token=${encodeURIComponent(getToken())}${
-    thumb ? '&thumb=1' : ''
-  }`
-}
-
 export const botOpsApi = {
   bots: (refresh = false, options?: RequestOptions) =>
     api.get<{ bots: BotOpsBot[] }>('/botops/bots', {
@@ -297,6 +297,5 @@ export const botOpsApi = {
   pin: (payload: SendTarget & { pinned: boolean }) =>
     api.post<{ ok: boolean; pinned: boolean }>('/botops/pin', payload),
 
-  mediaProxyUrl,
   wsUrl: () => wsUrl('/botops/ws'),
 }

@@ -100,7 +100,7 @@ def parse_message(value: Any) -> Message:
         elif kind == "forward":
             if not isinstance(data.get("id"), str) or not data["id"]:
                 raise ValueError("转发段必须包含明确的 ID")
-            segment = MessageSegment("forward", {"id": data["id"]})
+            segment = MessageSegment("forward", data)
         else:
             segment = MessageSegment(f"onebot11:{kind}", data)
         segments.append(segment)

@@ -502,7 +502,8 @@ NapCat 使用 `reverseOrder=True` 与 `message_seq`，不通过动作失败切�
 
 - 自行注册事件前置钩子和发送记录器，把入站、出站消息写入 `data/db/history.db`；
 - 所有平台共用一张表，按 `(platform, bot_id, kind, target_id)` 分区；
-- 消息保留 7 天、整库 300MB；入站缩略图 200MB，出站原媒体 300MB；
+- 文本及身份、引用关系长期保存；富媒体默认仅保留运行期 12 小时，可配置持久缓存 1–8760 小时；
+- 远程媒体保留原链接，浏览器直接加载，不为历史下载原文件或生成缩略图；详见 [Bot 操作台](bot-ops.md)；
 - 插件和后台任务通过 `context.app_services.history` 只读调用
   `page`、`changes`、`activities`、`find_reply`；
 - 写入方法不对外暴露，由核心服务自己调用。

@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowDown,
@@ -19,6 +19,7 @@ import { toast } from 'sonner'
 
 import { Composer, type ComposerHandle } from '@/components/session-chat/Composer'
 import { MessageRow } from '@/components/session-chat/MessageRow'
+import { SegmentView } from '@/components/session-chat/SegmentView'
 import { SessionList } from '@/components/session-chat/SessionList'
 import {
   AlertDialog,
@@ -223,12 +224,15 @@ export default function BotOpsPage() {
   const highlightTimerRef = useRef<number | undefined>(undefined)
 
   const scrollRef = useRef<HTMLDivElement | null>(null)
+  const messageContentRef = useRef<HTMLDivElement | null>(null)
   const pinnedRef = useRef(true)
   const [pinned, setPinned] = useState(true)
   const unreadRef = useRef(0)
   const [unread, setUnread] = useState(0)
   const pendingAnchorRef = useRef<{ height: number; top: number } | null>(null)
   const pendingBottomRef = useRef(false)
+  const smoothBottomRef = useRef(false)
+  const autoScrollingRef = useRef(false)
   const mediaFrameRef = useRef(0)
 
   /* --------------------------------- WS ---------------------------------- */
@@ -295,15 +299,25 @@ export default function BotOpsPage() {
     const map = messagesMapRef.current
     if (mode === 'replace') map.clear()
     let added = 0
+    let changed = mode === 'replace'
+    const appended: BotOpsMessage[] = []
+    let requiresSort = mode === 'replace' || mode === 'older'
+    const lastId = messagesRef.current.at(-1)?.id ?? 0
     for (const item of items) {
       if (!item || typeof item.id !== 'number') continue
       const old = map.get(item.id)
-      if (old && old.revision > item.revision) continue
+      if (old && old.revision >= item.revision) continue
+      changed = true
+      if (!old) appended.push(item)
+      if (!old && item.id <= lastId) requiresSort = true
       if (!old && mode === 'incoming') added += 1
       map.set(item.id, item)
     }
-    let list = Array.from(map.values()).sort((left, right) => left.id - right.id)
-    if (mode === 'incoming' && list.length > MAX_MESSAGES) {
+    if (!changed) return
+    let list = requiresSort
+      ? Array.from(map.values()).sort((left, right) => left.id - right.id)
+      : [...messagesRef.current.map((item) => map.get(item.id)!), ...appended.sort((a, b) => a.id - b.id)]
+    if (mode === 'incoming' && pinnedRef.current && list.length > MAX_MESSAGES) {
       const dropped = list.slice(0, list.length - MAX_MESSAGES)
       for (const item of dropped) map.delete(item.id)
       list = list.slice(-MAX_MESSAGES)
@@ -327,6 +341,7 @@ export default function BotOpsPage() {
       pendingBottomRef.current = true
     } else if (mode === 'incoming') {
       if (pinnedRef.current) {
+        smoothBottomRef.current = true
         pendingBottomRef.current = true
       } else if (added > 0) {
         unreadRef.current += added
@@ -642,6 +657,8 @@ export default function BotOpsPage() {
     setPinned(true)
     pendingAnchorRef.current = null
     pendingBottomRef.current = false
+    autoScrollingRef.current = false
+    smoothBottomRef.current = false
     membersRef.current = []
     membersKeyRef.current = ''
     setMembers([])
@@ -693,6 +710,8 @@ export default function BotOpsPage() {
     setPinned(true)
     pendingAnchorRef.current = null
     pendingBottomRef.current = false
+    autoScrollingRef.current = false
+    smoothBottomRef.current = false
     setHighlightedId(null)
     membersRef.current = []
     membersKeyRef.current = ''
@@ -904,7 +923,8 @@ export default function BotOpsPage() {
   function scrollToBottom() {
     const box = scrollRef.current
     if (!box) return
-    box.scrollTop = box.scrollHeight
+    autoScrollingRef.current = true
+    box.scrollTo({ top: box.scrollHeight, behavior: 'smooth' })
     pinnedRef.current = true
     setPinned(true)
     unreadRef.current = 0
@@ -915,6 +935,8 @@ export default function BotOpsPage() {
     const box = scrollRef.current
     if (!box) return
     const distance = box.scrollHeight - box.scrollTop - box.clientHeight
+    if (autoScrollingRef.current && distance > 8) return
+    autoScrollingRef.current = false
     const nextPinned = distance <= 80
     if (nextPinned !== pinnedRef.current) {
       pinnedRef.current = nextPinned
@@ -980,7 +1002,10 @@ export default function BotOpsPage() {
       mediaLoadQueuedRef.current = false
       if (!pinnedRef.current) return
       const box = scrollRef.current
-      if (box) box.scrollTop = box.scrollHeight
+      if (box) {
+        autoScrollingRef.current = true
+        box.scrollTo({ top: box.scrollHeight, behavior: 'smooth' })
+      }
     })
   }
 
@@ -990,7 +1015,15 @@ export default function BotOpsPage() {
     if (pendingBottomRef.current) {
       pendingBottomRef.current = false
       pendingAnchorRef.current = null
-      box.scrollTop = box.scrollHeight
+      if (smoothBottomRef.current) {
+        smoothBottomRef.current = false
+        autoScrollingRef.current = true
+        mediaFrameRef.current = window.requestAnimationFrame(() => {
+          if (pinnedRef.current) box.scrollTo({ top: box.scrollHeight, behavior: 'smooth' })
+        })
+      } else {
+        box.scrollTop = box.scrollHeight
+      }
       return
     }
     const anchor = pendingAnchorRef.current
@@ -1083,16 +1116,16 @@ export default function BotOpsPage() {
     setConfirm({ kind: 'recall', message })
   }
 
-  async function openForward(seg: Extract<MsgSeg, { type: 'forward' }>, message: BotOpsMessage) {
+  async function openForward(seg: Extract<MsgSeg, { type: 'forward' }>, message?: BotOpsMessage) {
     const bot = selectedBot
-    const forwardId = seg.id || message.forward_id
+    const forwardId = seg.id || message?.forward_id
     if (!bot || !forwardId) return
     const sessionKey = activeSessionRef.current?.key || ''
     setForward({
       open: true,
       loading: true,
       error: '',
-      title: `${senderName(message)} 的合并转发`,
+      title: message ? `${senderName(message)} 的合并转发` : '合并转发',
       nodes: [],
     })
     try {
@@ -1108,6 +1141,39 @@ export default function BotOpsPage() {
       }))
     }
   }
+
+  const rowHandlersRef = useRef({ quoteMessage, mentionMessage, requestRecall, jumpReply, openForward, handleMediaLoad })
+  rowHandlersRef.current = { quoteMessage, mentionMessage, requestRecall, jumpReply, openForward, handleMediaLoad }
+  const rowHandlers = useMemo(() => ({
+    onQuote: (message: BotOpsMessage) => rowHandlersRef.current.quoteMessage(message),
+    onMention: (message: BotOpsMessage) => rowHandlersRef.current.mentionMessage(message),
+    onRecall: (message: BotOpsMessage) => rowHandlersRef.current.requestRecall(message),
+    onJumpReply: (message: BotOpsMessage) => rowHandlersRef.current.jumpReply(message),
+    onOpenForward: (seg: Extract<MsgSeg, { type: 'forward' }>, message: BotOpsMessage) => {
+      void rowHandlersRef.current.openForward(seg, message)
+    },
+    onMediaLoad: () => rowHandlersRef.current.handleMediaLoad(),
+  }), [])
+
+  const sessionHandlersRef = useRef({ openSession, togglePin, fetchSessions })
+  sessionHandlersRef.current = { openSession, togglePin, fetchSessions }
+  const sessionHandlers = useMemo(() => ({
+    onSelect: (session: BotOpsSession) => { void sessionHandlersRef.current.openSession(session) },
+    onTogglePin: (session: BotOpsSession) => sessionHandlersRef.current.togglePin(session),
+    onLoadMore: () => { void sessionHandlersRef.current.fetchSessions('more') },
+    onRetry: () => {
+      sessionsCursorRef.current = null
+      void sessionHandlersRef.current.fetchSessions('reset')
+    },
+  }), [])
+
+  useEffect(() => {
+    const content = messageContentRef.current
+    if (!content) return
+    const observer = new ResizeObserver(() => rowHandlersRef.current.handleMediaLoad())
+    observer.observe(content)
+    return () => observer.disconnect()
+  }, [activeSession?.key])
 
   /* --------------------------------- 群成员 --------------------------------- */
   function memberCacheKey(): string {
@@ -1496,13 +1562,7 @@ export default function BotOpsPage() {
             loadingMore={sessionsLoadingMore}
             error={sessionsError}
             hasMore={sessionsHasMore}
-            onSelect={(session) => void openSession(session)}
-            onTogglePin={togglePin}
-            onLoadMore={() => void fetchSessions('more')}
-            onRetry={() => {
-              sessionsCursorRef.current = null
-              void fetchSessions('reset')
-            }}
+            {...sessionHandlers}
           />
         </div>
       </div>
@@ -1639,9 +1699,12 @@ export default function BotOpsPage() {
               <div
                 ref={scrollRef}
                 onScroll={handleScroll}
+                onWheel={() => { autoScrollingRef.current = false }}
+                onTouchStart={() => { autoScrollingRef.current = false }}
+                onPointerDown={() => { autoScrollingRef.current = false }}
                 className="botops-message-scroll min-h-0 flex-1 overflow-y-auto px-1 py-2"
               >
-                <div className="w-full">
+                <div ref={messageContentRef} className="w-full">
                   <div className="flex items-center justify-center py-1 text-2xs text-muted-foreground">
                     {loadingOlder ? (
                       <>
@@ -1700,12 +1763,7 @@ export default function BotOpsPage() {
                           bot={selectedBot}
                           isGroup={isGroup}
                           highlighted={highlightedId === message.id}
-                          onQuote={quoteMessage}
-                          onMention={mentionMessage}
-                          onRecall={requestRecall}
-                          onJumpReply={jumpReply}
-                          onOpenForward={(seg, row) => void openForward(seg, row)}
-                          onMediaLoad={handleMediaLoad}
+                          {...rowHandlers}
                         />
                       </Fragment>
                     )
@@ -1936,15 +1994,15 @@ export default function BotOpsPage() {
                   </span>
                   {node.user_id && <span>({node.user_id})</span>}
                 </div>
-                {node.text && <p className="whitespace-pre-wrap break-words">{node.text}</p>}
-                {(node.media || []).length > 0 && (
+                {node.segments?.length ? node.segments.map((part, index) => <SegmentView key={index} seg={part}
+                    onOpenForward={(segment) => void openForward(segment)} />)
+                  : node.text && <p className="whitespace-pre-wrap break-words">{node.text}</p>}
+                {!node.segments?.length && (node.media || []).length > 0 && (
                   <div className="mt-1 flex flex-wrap gap-2">
                     {(node.media || []).map((media, mediaIndex) => {
                       const type = media.type || 'image'
-                      const display = /^https?:/i.test(media.src)
-                        ? botOpsApi.mediaProxyUrl(media.src, type === 'image')
-                        : ''
-                      const full = /^https?:/i.test(media.src) ? botOpsApi.mediaProxyUrl(media.src) : ''
+                      const display = media.src
+                      const full = media.src
                       if (!display) return null
                       if (type === 'video') {
                         return (

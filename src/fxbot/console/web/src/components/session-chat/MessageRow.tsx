@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { memo, useMemo, useState } from 'react'
 import {
   AtSign,
   Bot,
@@ -12,7 +12,7 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 
-import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
+import { ChatAvatar } from './ChatAvatar'
 import { Badge } from '@/components/ui/badge'
 import {
   Dialog,
@@ -86,13 +86,9 @@ function timestampOf(message: BotOpsMessage): number {
 
 function formatTime(value: number): string {
   if (!value) return ''
-  return new Date(value * 1000).toLocaleString('zh-CN', {
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  })
+  const date = new Date(value * 1000)
+  const pad = (part: number) => String(part).padStart(2, '0')
+  return `${pad(date.getMonth() + 1)}/${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
 }
 
 function plainText(message: BotOpsMessage): string {
@@ -129,7 +125,7 @@ function plainText(message: BotOpsMessage): string {
   return parts.join(' ').trim() || (message.text || '').trim()
 }
 
-export function MessageRow({
+export const MessageRow = memo(function MessageRow({
   message,
   bot,
   isGroup,
@@ -194,12 +190,9 @@ export function MessageRow({
         setMenuOpen(true)
       }}
     >
-      <Avatar className="mt-0.5 h-8 w-8 shrink-0 border border-border/40">
-        {avatar && <AvatarImage src={avatar} alt={name} />}
-        <AvatarFallback className="text-xs">
+      <ChatAvatar src={avatar} name={name} className="mt-0.5 h-8 w-8">
           {out ? <Bot className="h-4 w-4" /> : initialOf(name)}
-        </AvatarFallback>
-      </Avatar>
+      </ChatAvatar>
 
       <div className={cn('min-w-0 max-w-[min(80%,760px)]', out && 'flex flex-col items-end')}>
         <div className={cn('mb-0.5 flex max-w-full items-center gap-1.5 text-2xs text-muted-foreground', out && 'flex-row-reverse')}>
@@ -271,8 +264,10 @@ export function MessageRow({
             {replySegments.map((seg, index) => (
               <SegmentView
                 key={`reply-${index}`}
-                seg={seg}
+                seg={{ ...seg, segments: seg.segments || message.reply?.segments }}
                 onJumpReply={() => onJumpReply(message)}
+                onOpenForward={(forward) => onOpenForward(forward, message)}
+                onMediaLoad={onMediaLoad}
               />
             ))}
           </div>
@@ -287,7 +282,7 @@ export function MessageRow({
           )}
         >
           {bodySegments.length > 0 ? (
-            <div className="flex max-w-full flex-wrap items-end gap-x-1.5 gap-y-1">
+            <div className="min-w-0 max-w-full whitespace-pre-wrap break-words">
               {bodySegments.map((seg, index) => {
                 const actual =
                   seg.type === 'forward' && !seg.id && message.forward_id
@@ -327,10 +322,10 @@ export function MessageRow({
             </DialogDescription>
           </DialogHeader>
           <pre className="max-h-[65vh] overflow-auto rounded-md bg-muted/60 p-3 text-xs leading-relaxed">
-            {JSON.stringify(message, null, 2)}
+            {rawOpen ? JSON.stringify(message, null, 2) : null}
           </pre>
         </DialogContent>
       </Dialog>
     </div>
   )
-}
+})

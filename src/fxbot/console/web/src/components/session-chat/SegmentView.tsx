@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { memo, useEffect, useMemo, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import {
@@ -13,7 +13,6 @@ import {
 
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { cn } from '@/lib/utils'
-import { getToken } from '@/lib/api/client'
 import type { MsgSeg } from '@/lib/api/botops'
 
 interface SegmentViewProps {
@@ -77,19 +76,14 @@ function ImageSegmentView({
   if (attempt >= sources.length) return <Expired label="图片" />
 
   const source = sources[attempt] ?? seg.src
-  const maxWidth = compact ? 160 : 320
-  const width = seg.width && seg.width > 0 ? Math.min(seg.width, maxWidth) : compact ? 140 : 220
-  // 没有尺寸时也预留比例，避免图片加载后撑高列表、破坏滚动锚点。
-  const ratio = seg.width && seg.height && seg.width > 0 && seg.height > 0
-    ? `${seg.width} / ${seg.height}`
-    : '4 / 3'
+  const maxWidth = compact ? 120 : 320
 
   return (
     <>
       <button
         type="button"
         className="my-0.5 block overflow-hidden rounded-lg border border-border/40 bg-muted/30 text-left"
-        style={{ width: `${width}px`, maxWidth: '100%', aspectRatio: ratio }}
+        style={{ maxWidth: `min(100%, ${maxWidth}px)` }}
         onClick={() => setPreview(true)}
         title="点击查看大图"
       >
@@ -98,7 +92,10 @@ function ImageSegmentView({
           alt={seg.thumb ? '图片缩略图' : '图片消息'}
           loading="lazy"
           decoding="async"
-          className="block h-full w-full object-contain"
+          className="block h-auto max-w-full"
+          width={seg.width}
+          height={seg.height}
+          referrerPolicy="no-referrer"
           onLoad={onMediaLoad}
           onError={() => {
             setAttempt((value) => value + 1)
@@ -112,6 +109,7 @@ function ImageSegmentView({
           <DialogDescription className="sr-only">按 Esc 或点击遮罩关闭</DialogDescription>
           <img
             src={seg.src}
+            referrerPolicy="no-referrer"
             alt="图片消息"
             className="mx-auto max-h-[80vh] w-auto max-w-full object-contain"
           />
@@ -130,7 +128,8 @@ function VideoSegmentView({
 }) {
   const [failed, setFailed] = useState(false)
   useEffect(() => setFailed(false), [seg.src])
-  if (!seg.src || failed) return <Expired label="视频" />
+  if (!seg.src) return <Expired label="视频" />
+  if (failed) return <MediaLink src={seg.src} label="在新窗口打开视频" />
   return (
     <div className="my-1">
       <video
@@ -157,7 +156,8 @@ function VideoSegmentView({
 function VoiceSegmentView({ seg }: { seg: Extract<MsgSeg, { type: 'voice' }> }) {
   const [failed, setFailed] = useState(false)
   useEffect(() => setFailed(false), [seg.src])
-  if (!seg.src || failed) return <Expired label="语音" />
+  if (!seg.src) return <Expired label="语音" />
+  if (failed) return <MediaLink src={seg.src} label="在新窗口打开语音" />
   return (
     <div className="my-1 flex items-center gap-2">
       <Mic className="h-4 w-4 shrink-0 text-muted-foreground" />
@@ -186,6 +186,9 @@ function FileSegmentView({ seg }: { seg: Extract<MsgSeg, { type: 'file' }> }) {
   return (
     <a
       href={seg.src}
+      target="_blank"
+      rel="noopener noreferrer"
+      referrerPolicy="no-referrer"
       download={seg.name || undefined}
       className="inline-flex items-center gap-2 rounded-md border border-border/60 bg-background/70 px-2 py-1.5 text-xs text-foreground transition-colors hover:border-primary/40 hover:bg-primary/5"
     >
@@ -201,7 +204,117 @@ function FileSegmentView({ seg }: { seg: Extract<MsgSeg, { type: 'file' }> }) {
   )
 }
 
-export function SegmentView({
+function MediaLink({ src, label }: { src: string; label: string }) {
+  return <a href={src} target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer"
+    className="my-1 block text-xs text-primary underline">{label}</a>
+}
+
+const markdownComponents = {
+  a: ({ children, href }: { children?: React.ReactNode; href?: string }) =>
+    <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>,
+  img: ({ src, alt }: { src?: string; alt?: string }) => {
+    const dimensions = [...(alt || '').matchAll(/#(\d+)px/g)].map((match) => Number(match[1]))
+    return <img src={src} alt={alt || ''} loading="lazy" decoding="async" referrerPolicy="no-referrer"
+      style={{ width: dimensions[0], height: dimensions[1] }} className="h-auto max-h-80 max-w-full rounded" />
+  },
+}
+type MarkdownNode = { type: string; value?: string; children?: MarkdownNode[] }
+function remarkSoftBreaks() {
+  return (tree: MarkdownNode) => {
+    const visit = (node: MarkdownNode) => {
+      if (!node.children) return
+      node.children = node.children.flatMap((child) => {
+        if (child.type === 'text' && child.value?.includes('\n')) {
+          return child.value.split(/\r?\n/).flatMap((value, index) =>
+            index ? [{ type: 'break' }, { type: 'text', value }] : [{ type: 'text', value }])
+        }
+        visit(child)
+        return [child]
+      })
+    }
+    visit(tree)
+  }
+}
+const markdownPlugins = [remarkGfm, remarkSoftBreaks]
+
+function MarkdownSegment({ content, template }: { content: string; template?: unknown }) {
+  const [command, setCommand] = useState('')
+  const source = useMemo(() => content
+    .replace(/\[([^\]\n]+)\]\(mqqapi:\/\/aio\/inlinecmd\?([^\n)]+)\)/g,
+      (_all, label: string, query: string) => `[${label}](#inlinecmd:${encodeURIComponent(new URLSearchParams(query).get('command') || '')})`), [content])
+  if (!content) return <details className="my-1 text-xs"><summary>Markdown 模板</summary>
+    <pre className="max-h-40 overflow-auto whitespace-pre-wrap">{JSON.stringify(template, null, 2)}</pre></details>
+  return <div className="prose prose-sm my-1 min-w-0 max-w-full break-words dark:prose-invert"
+    onClick={(event) => {
+      const href = (event.target as HTMLElement).closest('a')?.getAttribute('href') || ''
+      if (!href.startsWith('#inlinecmd:')) return
+      event.preventDefault()
+      setCommand(decodeURIComponent(href.slice('#inlinecmd:'.length)))
+    }}>
+    <ReactMarkdown remarkPlugins={markdownPlugins} components={markdownComponents}>{source}</ReactMarkdown>
+    <Dialog open={!!command} onOpenChange={(open) => !open && setCommand('')}>
+      <DialogContent><DialogTitle>内联命令</DialogTitle><DialogDescription>按钮携带的命令内容</DialogDescription>
+        <pre className="whitespace-pre-wrap break-all">{command}</pre></DialogContent>
+    </Dialog>
+  </div>
+}
+
+function ForwardSegment({ seg, onOpenForward }: {
+  seg: Extract<MsgSeg, { type: 'forward' }>
+  onOpenForward?: SegmentViewProps['onOpenForward']
+}) {
+  const [open, setOpen] = useState(false)
+  const items = seg.items || []
+  const embedded = items.length > 0
+  const enabled = embedded || (!!seg.id && !!onOpenForward)
+  return <div className="my-1 max-w-full rounded-lg border border-border/60 bg-background/70">
+    <button type="button" disabled={!enabled}
+      onClick={() => embedded ? setOpen((value) => !value) : onOpenForward?.(seg)}
+      className="flex w-full items-center gap-2 px-2.5 py-2 text-left text-xs hover:bg-muted/50 disabled:opacity-60">
+      <Layers className="h-4 w-4 shrink-0 text-primary" />
+      <span>合并转发{seg.count ? `（${seg.count} 条）` : ''}{seg.expired ? ' · 缓存已过期' : ''}</span>
+      <ChevronRight className={cn('ml-auto h-3.5 w-3.5 transition-transform', open && 'rotate-90')} />
+    </button>
+    {open && <div className="max-h-80 space-y-2 overflow-y-auto border-t p-2">
+      {items.map((row, index) => <div key={index} className="rounded bg-muted/40 p-2 text-xs">
+        {row.map((part, partIndex) => <SegmentView key={partIndex} seg={part} onOpenForward={onOpenForward} />)}
+      </div>)}
+    </div>}
+  </div>
+}
+
+type ButtonData = {
+  id?: string; text?: string; data?: string; action?: number; style?: number
+  render_data?: { label?: string; visited_label?: string; style?: number }
+  action_data?: { type?: number; data?: string }
+}
+function ButtonSegment({ seg }: { seg: Extract<MsgSeg, { type: 'button' }> }) {
+  const [selected, setSelected] = useState<ButtonData | null>(null)
+  const content = seg.content || {}
+  const keyboard = (content.keyboard || content) as { rows?: Array<{ buttons?: ButtonData[] } | ButtonData[]> }
+  const rows = keyboard.rows || []
+  if (seg.expired) return <span className="my-1 block text-xs text-muted-foreground">[按钮缓存已过期]</span>
+  if (!rows.length) return <details className="my-1 text-xs"><summary>按钮消息</summary>
+    <pre className="max-h-40 overflow-auto whitespace-pre-wrap">{JSON.stringify(seg.raw, null, 2)}</pre></details>
+  const link = selected?.action_data?.type === 0 ? selected.action_data.data : selected?.action === 0 ? selected.data : ''
+  return <div className="my-1 space-y-1.5">
+    {rows.map((row, index) => <div key={index} className="flex flex-wrap gap-2">
+      {(Array.isArray(row) ? row : row.buttons || []).map((button, buttonIndex) =>
+        <button type="button" key={button.id || buttonIndex} onClick={() => setSelected(button)}
+          className="min-w-0 flex-1 rounded border border-primary/40 px-3 py-1.5 text-xs text-primary hover:bg-primary/10">
+          {button.render_data?.label || button.text || button.data || '按钮'}
+        </button>)}
+    </div>)}
+    <Dialog open={selected !== null} onOpenChange={(open) => !open && setSelected(null)}>
+      <DialogContent><DialogTitle>按钮数据</DialogTitle><DialogDescription>查看消息按钮携带的原始数据</DialogDescription>
+        <pre className="max-h-64 overflow-auto whitespace-pre-wrap">{JSON.stringify(selected, null, 2)}</pre>
+        {link && /^https?:\/\//i.test(link) && <MediaLink src={link} label="打开链接" />}
+      </DialogContent>
+    </Dialog>
+  </div>
+}
+
+export const SegmentView = memo(function SegmentView({
   seg,
   compact,
   onOpenForward,
@@ -210,16 +323,25 @@ export function SegmentView({
 }: SegmentViewProps) {
   switch (seg.type) {
     case 'markdown':
-      return <div className="prose prose-sm min-w-0 max-w-full break-words dark:prose-invert">
-        <ReactMarkdown remarkPlugins={[remarkGfm]} components={{
-          a: ({ children, href }) => <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>,
-          img: ({ src, alt }) => <img src={src && /^https?:\/\//i.test(src) ? `/fxbot/botops/proxy?src=${encodeURIComponent(src)}&token=${encodeURIComponent(getToken())}` : undefined}
-            alt={alt || ''} onLoad={onMediaLoad} className="max-h-80 max-w-full rounded" />,
-        }}>{seg.content}</ReactMarkdown>
+      return <MarkdownSegment content={seg.content} template={seg.template} />
+    case 'button':
+      return <ButtonSegment seg={seg} />
+    case 'ark': {
+      const content = seg.content || {}
+      const ark = (content.ark || content) as { template_id?: number; kv?: Array<{ key: string; value?: unknown; obj?: unknown }> }
+      return <div className="my-1 rounded border bg-muted/30 p-2 text-xs">
+        <strong>Ark 卡片{ark.template_id ? ` · ${ark.template_id}` : ''}</strong>
+        {seg.expired ? <p>缓存已过期</p> : ark.kv?.length ? <dl>
+          {ark.kv.map((item, index) => <div key={index} className="mt-1 break-all">
+            <dt className="text-muted-foreground">{item.key}</dt><dd>{typeof item.value === 'string' ? item.value : JSON.stringify(item.value ?? item.obj)}</dd>
+          </div>)}
+        </dl> : <pre className="max-h-40 overflow-auto whitespace-pre-wrap">{JSON.stringify(content, null, 2)}</pre>}
       </div>
+    }
     case 'card': {
       const content = <>
-        {seg.content.pic_url && <img src={seg.content.pic_url} alt="" className="max-h-48 w-full rounded-t-md object-cover" onLoad={onMediaLoad} />}
+        {seg.content.pic_url && <img src={seg.content.pic_url} alt="" loading="lazy" decoding="async" referrerPolicy="no-referrer"
+          className="max-h-48 w-full rounded-t-md object-cover" onLoad={onMediaLoad} />}
         <div className="space-y-1 p-3">
           {seg.content.title && <strong className="block text-sm">{seg.content.title}</strong>}
           {seg.content.description && <p className="whitespace-pre-wrap text-xs text-muted-foreground">{seg.content.description}</p>}
@@ -227,103 +349,44 @@ export function SegmentView({
         </div>
       </>
       return seg.content.url && /^https?:\/\//i.test(seg.content.url)
-        ? <a href={seg.content.url} target="_blank" rel="noopener noreferrer" className="block max-w-[320px] overflow-hidden rounded-md border bg-background/60">{content}</a>
-        : <div className="max-w-[320px] overflow-hidden rounded-md border bg-background/60">{content}</div>
+        ? <a href={seg.content.url} target="_blank" rel="noopener noreferrer" className="my-1 block max-w-[320px] overflow-hidden rounded-md border bg-background/60">{content}</a>
+        : <div className="my-1 max-w-[320px] overflow-hidden rounded-md border bg-background/60">{content}</div>
     }
     case 'text':
-      return (
-        <span className="min-w-0 max-w-full whitespace-pre-wrap break-words">{seg.text}</span>
-      )
-
+      return <span className="whitespace-pre-wrap break-words">{seg.text}</span>
     case 'mention':
-      return (
-        <span className="rounded bg-primary/10 px-1 font-medium text-primary">
-          @{seg.user_id === 'all' ? '全体成员' : seg.name || seg.user_id}
-        </span>
-      )
-
-    case 'reply': {
-      const name = seg.user_name || '原消息'
-      const content = seg.text?.trim() || '引用了一条消息'
-      return (
-        <button
-          type="button"
-          className="flex w-full items-start gap-1.5 rounded-md border-l-2 border-primary/40 bg-muted/60 px-2 py-1 text-left text-2xs text-muted-foreground transition-colors hover:bg-muted"
-          onClick={() => onJumpReply?.(seg)}
-          title="跳转到原消息"
-        >
+      return <span className="mx-0.5 rounded bg-primary/10 px-1 font-medium text-primary">
+        @{seg.user_id === 'all' ? '全体成员' : seg.name || seg.user_id}
+      </span>
+    case 'reply':
+      return <div className="my-1 rounded-md border-l-2 border-primary/40 bg-muted/60 px-2 py-1 text-2xs text-muted-foreground">
+        <button type="button" className="flex w-full items-start gap-1.5 text-left" onClick={() => onJumpReply?.(seg)}>
           <Quote className="mt-0.5 h-3 w-3 shrink-0" />
-          <span className="min-w-0">
-            <span className="mr-1 font-semibold text-foreground/80">{name}</span>
-            <span className="line-clamp-2 break-words">{content}</span>
-          </span>
-          <ChevronRight className="ml-auto mt-0.5 h-3 w-3 shrink-0 opacity-60" />
+          <span className="min-w-0"><strong>{seg.user_name || '原消息'} </strong>
+            <span className="line-clamp-2 break-words">{seg.text?.trim() || '引用了一条消息'}</span></span>
+          <ChevronRight className="ml-auto h-3 w-3 shrink-0" />
         </button>
-      )
-    }
-
+        {seg.segments?.filter((part) => !['reply', 'text'].includes(part.type)).map((part, index) =>
+          <SegmentView key={index} seg={part} compact onOpenForward={onOpenForward} onMediaLoad={onMediaLoad} />)}
+      </div>
     case 'image':
       return <ImageSegmentView seg={seg} compact={compact} onMediaLoad={onMediaLoad} />
-
     case 'video':
       return <VideoSegmentView seg={seg} onMediaLoad={onMediaLoad} />
-
     case 'voice':
       return <VoiceSegmentView seg={seg} />
-
     case 'file':
-      return <FileSegmentView seg={seg} />
-
+      return <div className="my-1"><FileSegmentView seg={seg} /></div>
     case 'face':
       return <span className="text-base leading-none">{seg.text || '[表情]'}</span>
-
-    case 'forward': {
-      const count = seg.count && seg.count > 0 ? seg.count : undefined
-      const enabled = !!seg.id && !!onOpenForward
-      return (
-        <button
-          type="button"
-          disabled={!enabled}
-          onClick={() => onOpenForward?.(seg)}
-          className={cn(
-            'flex w-full max-w-[300px] items-center gap-2 rounded-lg border border-border/60 bg-background/70 px-2.5 py-2 text-left text-xs transition-colors',
-            enabled ? 'hover:border-primary/40 hover:bg-primary/5' : 'opacity-60',
-          )}
-          title={enabled ? '展开合并转发详情' : '缺少转发 ID，无法展开'}
-        >
-          <Layers className="h-4 w-4 shrink-0 text-primary" />
-          <span className="min-w-0">
-            <span className="block font-medium">合并转发{count ? `（${count} 条）` : ''}</span>
-            <span className="block text-2xs text-muted-foreground">
-              {enabled ? '仅查看详情，控制台不提供发送合并转发' : '无法展开此转发'}
-            </span>
-          </span>
-          <ChevronRight className="ml-auto h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-        </button>
-      )
-    }
-
-    default:
-      return null
+    case 'forward':
+      return <ForwardSegment seg={seg} onOpenForward={onOpenForward} />
+    case 'unknown':
+      return <details className="my-1 text-xs text-muted-foreground"><summary>{seg.text || `[${seg.kind || '未知消息'}]`}</summary>
+        <pre className="max-h-40 overflow-auto whitespace-pre-wrap">{JSON.stringify(seg.raw, null, 2)}</pre></details>
   }
-}
+})
 
 export function mediaLabel(seg: MsgSeg): string {
-  switch (seg.type) {
-    case 'image':
-    case 'video':
-    case 'voice':
-    case 'file':
-      return MEDIA_LABEL[seg.type]
-    case 'face':
-      return seg.text || '表情'
-    case 'forward':
-      return '合并转发'
-    case 'reply':
-      return '引用'
-    case 'mention':
-      return `@${seg.name || seg.user_id}`
-    default:
-      return ''
-  }
+  return seg.type in MEDIA_LABEL ? MEDIA_LABEL[seg.type as keyof typeof MEDIA_LABEL] : seg.type
 }

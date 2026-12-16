@@ -1240,6 +1240,14 @@ def system_config_tab() -> dict[str, Any]:
     """插件配置页只保留会员与系统卡片。"""
     tab = _all_config_tab()
     tab["cards"] = [card for card in tab["cards"] if not str(card["key"]).startswith("chat")]
+    tab["cards"].append({
+        "key": "history", "title": "消息历史", "schemas": [{
+            "field": "media_cache_hours", "label": "富媒体缓存时长（小时）",
+            "component": "InputNumber", "default": 0,
+            "componentProps": {"min": 0, "max": 8760},
+            "helpMessage": "文本长期保存。0 表示富媒体仅在运行期保留 12 小时；开启后原链接与消息段落库，到期清理，最长一年。",
+        }],
+    })
     return tab
 
 

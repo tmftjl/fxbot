@@ -8,6 +8,7 @@ import asyncio
 from contextlib import asynccontextmanager
 
 from loguru import logger
+from starlette.middleware.gzip import GZipMiddleware
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 
@@ -68,6 +69,7 @@ def create_app(settings: Settings, services: Runtime | None = None) -> FastAPI:
             await runtime.stop()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
     app.state.runtime = runtime
     app.state.services = services
     # 令牌、QQ 凭证和账号开关可由控制台热更新；监听地址仍需重启生效。
