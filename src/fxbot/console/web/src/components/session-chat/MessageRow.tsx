@@ -179,16 +179,15 @@ export const MessageRow = memo(function MessageRow({
 
   return (
     <ContextMenu>
-      <ContextMenuTrigger asChild>
-    <div
-      data-message-id={message.id}
-      className={cn(
-        'group flex gap-2 rounded-lg px-3 py-2 transition-colors',
-        out && 'flex-row-reverse',
-        recalled && 'opacity-60',
-        highlighted && 'bg-primary/10 ring-1 ring-inset ring-primary/20',
-      )}
-    >
+      <div
+        data-message-id={message.id}
+        className={cn(
+          'group flex gap-2 rounded-lg px-3 py-2 transition-colors',
+          out && 'flex-row-reverse',
+          recalled && 'opacity-60',
+          highlighted && 'bg-primary/10 ring-1 ring-inset ring-primary/20',
+        )}
+      >
       <ChatAvatar src={avatar} name={name} className="mt-0.5 h-8 w-8">
           {out ? <Bot className="h-4 w-4" /> : initialOf(name)}
       </ChatAvatar>
@@ -216,6 +215,7 @@ export const MessageRow = memo(function MessageRow({
           )}
         </div>
 
+        <ContextMenuTrigger asChild>
         <div
           className={cn(
             'w-fit max-w-full text-sm leading-relaxed',
@@ -268,9 +268,9 @@ export const MessageRow = memo(function MessageRow({
             </div>
           )}
         </div>
+        </ContextMenuTrigger>
       </div>
-    </div>
-      </ContextMenuTrigger>
+      </div>
       <ContextMenuContent className="w-44">
         <ContextMenuItem disabled={!canQuote} onSelect={() => onQuote(message)}>
           <Quote className="mr-2 h-3.5 w-3.5" />

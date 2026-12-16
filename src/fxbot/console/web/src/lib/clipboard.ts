@@ -10,11 +10,11 @@ export async function copyText(value: string): Promise<boolean> {
 
   const previousActive =
     document.activeElement instanceof HTMLElement ? document.activeElement : null
-  // 挂到当前弹层容器内，避免 Radix FocusScope 把焦点抢走导致 execCommand 假成功
+  // 必须挂进 Radix FocusScope 自己的容器（菜单 role="menu" / 弹窗 role="dialog"），
+  // 挂到 body 或 popper 外层 wrapper 都会被焦点陷阱抢回焦点，execCommand 假成功
   const container =
-    previousActive?.closest(
-      '[role="dialog"], [role="alertdialog"], [data-radix-popper-content-wrapper]',
-    ) ?? document.body
+    previousActive?.closest('[role="dialog"], [role="alertdialog"], [role="menu"]') ??
+    document.body
 
   const textarea = document.createElement('textarea')
   textarea.value = value
