@@ -217,7 +217,7 @@ def _forward_content(data: dict[str, Any], depth: int, *, outbound: bool = False
         nodes = [{"content": content}]
     if not isinstance(nodes, list):
         return {}
-    result: dict[str, Any] = {"count": len(nodes), "items": []}
+    result: dict[str, Any] = {"count": len(nodes), "items": [], "authors": []}
     if depth >= 3:
         return result
     for node in nodes[:100]:
@@ -264,6 +264,10 @@ def _forward_content(data: dict[str, Any], depth: int, *, outbound: bool = False
             parsed = _inbound_segments(parts, depth=depth + 1)[0]
         if parsed:
             result["items"].append(parsed)
+            node_data = node.get("data", node) if isinstance(node, dict) else {}
+            sender = node_data.get("sender") or {}
+            result["authors"].append(str(node_data.get("name") or node_data.get("nickname")
+                                          or sender.get("card") or sender.get("nickname") or ""))
     return result
 
 
@@ -854,7 +858,8 @@ class HistoryStore:
                 except Exception:
                     logger.opt(exception=True).warning("[History] 读取转发正文失败，保留转发 ID")
                 else:
-                    content = [{"content": node.get("segments", [])} for node in nodes]
+                    content = [{"content": node.get("segments", []), "name": node.get("name") or node.get("user_id")}
+                               for node in nodes]
                     part = MessageSegment("forward", {**part.data, "messages": content})
             parts.append(part)
         message = Message(parts)

@@ -65,7 +65,7 @@ export type MsgSeg =
   | { type: 'voice'; src: string; url?: string; name?: string; size?: number }
   | { type: 'file'; src: string; url?: string; name?: string; size?: number }
   | { type: 'face'; text: string }
-  | { type: 'forward'; id?: string; count?: number; items?: MsgSeg[][]; expired?: boolean }
+  | { type: 'forward'; id?: string; count?: number; items?: MsgSeg[][]; authors?: string[]; expired?: boolean }
   | { type: 'button'; content?: Record<string, unknown>; raw?: unknown; expired?: boolean }
   | { type: 'ark'; content?: Record<string, unknown>; expired?: boolean }
   | { type: 'unknown'; kind?: string; text?: string; raw?: unknown }

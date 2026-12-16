@@ -2,18 +2,15 @@ import { memo, useEffect, useMemo, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import {
-  ChevronRight,
   Download,
   FileText,
   ImageOff,
-  Layers,
   Mic,
   ArrowUpToLine,
   Quote,
 } from 'lucide-react'
 
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
-import { cn } from '@/lib/utils'
 import type { MsgSeg } from '@/lib/api/botops'
 
 interface SegmentViewProps {
@@ -245,7 +242,7 @@ const markdownPlugins = [remarkGfm, remarkSoftBreaks]
 function replyTime(timestamp?: number): string {
   if (!timestamp) return ''
   const date = new Date(timestamp * 1000)
-  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
+  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}:${String(date.getSeconds()).padStart(2, '0')}`
 }
 
 function MarkdownSegment({ content, template }: { content: string; template?: unknown }) {
@@ -270,6 +267,22 @@ function MarkdownSegment({ content, template }: { content: string; template?: un
   </div>
 }
 
+function forwardSummary(parts: MsgSeg[]): string {
+  return parts.map((part) => {
+    switch (part.type) {
+      case 'text': return part.text
+      case 'markdown': return part.content.replace(/[#*_`]/g, '')
+      case 'mention': return `@${part.name || part.user_id}`
+      case 'image': return '[图片]'
+      case 'video': return '[视频]'
+      case 'voice': return '[语音]'
+      case 'file': return `[文件] ${part.name || ''}`
+      case 'forward': return '[聊天记录]'
+      default: return '[消息]'
+    }
+  }).join('').replace(/\s+/g, ' ').trim()
+}
+
 function ForwardSegment({ seg, onOpenForward }: {
   seg: Extract<MsgSeg, { type: 'forward' }>
   onOpenForward?: SegmentViewProps['onOpenForward']
@@ -278,20 +291,47 @@ function ForwardSegment({ seg, onOpenForward }: {
   const items = (seg.items || []).filter((row) => row.length > 0)
   const embedded = items.length > 0
   const enabled = embedded || (!!seg.id && !!onOpenForward)
-  return <div className="my-1 max-w-full rounded-lg border border-border/60 bg-background/70">
+  const authors = [...new Set((seg.authors || []).filter(Boolean))]
+  const title = authors.length === 1 ? `${authors[0]}的聊天记录` : '群聊的聊天记录'
+  return <>
     <button type="button" disabled={!enabled}
-      onClick={() => embedded ? setOpen((value) => !value) : onOpenForward?.(seg)}
-      className="flex w-full items-center gap-2 px-2.5 py-2 text-left text-xs hover:bg-muted/50 disabled:opacity-60">
-      <Layers className="h-4 w-4 shrink-0 text-primary" />
-      <span>合并转发{seg.count ? `（${seg.count} 条）` : ''}{seg.expired ? ' · 缓存已过期' : ''}</span>
-      <ChevronRight className={cn('ml-auto h-3.5 w-3.5 transition-transform', open && 'rotate-90')} />
+      onClick={() => embedded ? setOpen(true) : onOpenForward?.(seg)}
+      className="my-1 block w-[280px] max-w-full overflow-hidden rounded-xl border border-border/50 bg-card text-left shadow-sm disabled:opacity-60">
+      <div className="px-3.5 pb-3 pt-3">
+        <div className="mb-2 truncate text-sm font-medium text-foreground">{title}</div>
+        <div className="space-y-1 text-xs leading-relaxed text-muted-foreground">
+          {items.slice(0, 3).map((row, index) => <p key={index} className="truncate">
+            {seg.authors?.[index] ? `${seg.authors[index]}：` : ''}{forwardSummary(row)}
+          </p>)}
+          {!embedded && <p>{seg.expired ? '本地记录已释放' : '点击查看聊天记录'}</p>}
+        </div>
+      </div>
+      <div className="flex items-center justify-between border-t border-border/40 px-3.5 py-1.5 text-[11px] text-muted-foreground">
+        <span>聊天记录</span><span>{seg.count || items.length || ''}{seg.count || items.length ? ' 条' : ''}</span>
+      </div>
     </button>
-    {open && <div className="max-h-80 space-y-2 overflow-y-auto border-t p-2">
-      {items.map((row, index) => <div key={index} className="rounded bg-muted/40 p-2 text-xs">
-        {row.map((part, partIndex) => <SegmentView key={partIndex} seg={part} onOpenForward={onOpenForward} />)}
-      </div>)}
-    </div>}
-  </div>
+    <Dialog open={open} onOpenChange={setOpen}>
+      <DialogContent className="flex max-h-[85dvh] max-w-2xl flex-col gap-0 overflow-hidden p-0 sm:p-0">
+        <div className="shrink-0 border-b px-5 py-4">
+          <DialogTitle className="text-base">{title}</DialogTitle>
+          <DialogDescription className="mt-1 text-xs">{seg.count || items.length} 条聊天记录</DialogDescription>
+        </div>
+        <div className="min-h-0 space-y-5 overflow-y-auto bg-muted/30 px-4 py-5">
+          {items.map((row, index) => <div key={index} className="flex items-start gap-2.5">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-muted text-xs text-muted-foreground">
+              {(seg.authors?.[index] || '聊').slice(0, 1)}
+            </div>
+            <div className="min-w-0 flex-1">
+              {!!seg.authors?.[index] && <div className="mb-1 text-xs text-muted-foreground">{seg.authors[index]}</div>}
+              <div className="w-fit max-w-full rounded-xl bg-card px-3 py-2 text-sm leading-relaxed">
+                {row.map((part, partIndex) => <SegmentView key={partIndex} seg={part} onOpenForward={onOpenForward} />)}
+              </div>
+            </div>
+          </div>)}
+        </div>
+      </DialogContent>
+    </Dialog>
+  </>
 }
 
 type ButtonData = {

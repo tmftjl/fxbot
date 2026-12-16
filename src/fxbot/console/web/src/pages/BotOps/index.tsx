@@ -1968,10 +1968,10 @@ export default function BotOpsPage() {
         open={forward.open}
         onOpenChange={(open) => setForward((state) => ({ ...state, open }))}
       >
-        <DialogContent className="max-w-2xl">
-          <DialogHeader>
-            <DialogTitle>{forward.title || '合并转发'}</DialogTitle>
-            <DialogDescription>仅查看转发详情，控制台不提供发送合并转发。</DialogDescription>
+        <DialogContent className="max-w-2xl gap-0 overflow-hidden p-0 sm:p-0">
+          <DialogHeader className="border-b px-5 py-4">
+            <DialogTitle>{forward.title || '聊天记录'}</DialogTitle>
+            <DialogDescription>{forward.nodes.length} 条聊天记录</DialogDescription>
           </DialogHeader>
           {forward.loading && (
             <div className="flex items-center justify-center py-8 text-sm text-muted-foreground">
@@ -1985,9 +1985,9 @@ export default function BotOpsPage() {
           {!forward.loading && !forward.error && forward.nodes.length === 0 && (
             <p className="py-6 text-center text-sm text-muted-foreground">转发内容为空或无法展开</p>
           )}
-          <div className="max-h-[60vh] space-y-2 overflow-y-auto">
+          <div className="max-h-[65dvh] space-y-5 overflow-y-auto bg-muted/30 px-4 py-5">
             {forward.nodes.map((node, index) => (
-              <div key={index} className="rounded-lg border border-border/50 bg-muted/30 px-3 py-2 text-sm">
+              <div key={index} className="w-fit max-w-full rounded-xl bg-card px-3 py-2 text-sm">
                 <div className="mb-1 flex items-center gap-1.5 text-xs text-muted-foreground">
                   <span className="font-medium text-foreground/80">
                     {node.name || node.user_id || '未知用户'}

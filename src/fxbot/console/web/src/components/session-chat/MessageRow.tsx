@@ -153,7 +153,7 @@ export const MessageRow = memo(function MessageRow({
   )
   const bodySegments = segments.filter((seg) => seg.type !== 'reply')
   const hasMedia = bodySegments.some((seg) =>
-    ['image', 'video', 'voice', 'file'].includes(seg.type),
+    ['image', 'video', 'voice', 'file', 'forward'].includes(seg.type),
   )
   const canQuote = !!message.message_id && !recalled
   const canMention = isGroup && !out && !!userId && !recalled
