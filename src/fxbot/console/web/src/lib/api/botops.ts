@@ -59,8 +59,8 @@ export type MsgSeg =
   | { type: 'markdown'; content: string; template?: unknown }
   | { type: 'card'; content: { title?: string; description?: string; pic_url?: string; url?: string } }
   | { type: 'mention'; user_id: string; name: string }
-  | { type: 'reply'; message_id?: string; text?: string; user_name?: string; segments?: MsgSeg[] }
-  | { type: 'image'; src: string; url?: string; thumb?: string; width?: number; height?: number }
+  | { type: 'reply'; message_id?: string; text?: string; user_name?: string; timestamp?: number; segments?: MsgSeg[] }
+  | { type: 'image'; src: string; url?: string; thumb?: string; width?: number; height?: number; expired?: boolean }
   | { type: 'video'; src: string; url?: string; name?: string; size?: number }
   | { type: 'voice'; src: string; url?: string; name?: string; size?: number }
   | { type: 'file'; src: string; url?: string; name?: string; size?: number }
@@ -78,6 +78,7 @@ export interface BotOpsSender {
 }
 
 export interface BotOpsReply {
+  timestamp?: number
   message_id?: string
   msg_idx?: string
   text?: string

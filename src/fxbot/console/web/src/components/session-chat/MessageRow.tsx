@@ -262,27 +262,27 @@ export const MessageRow = memo(function MessageRow({
           </DropdownMenu>
         </div>
 
-        {replySegments.length > 0 && (
-          <div className="mb-1 w-full max-w-[420px] space-y-1">
-            {replySegments.map((seg, index) => (
-              <SegmentView
-                key={`reply-${index}`}
-                seg={{ ...seg, segments: seg.segments || message.reply?.segments }}
-                onJumpReply={() => onJumpReply(message)}
-                onOpenForward={(forward) => onOpenForward(forward, message)}
-                onMediaLoad={onMediaLoad}
-              />
-            ))}
-          </div>
-        )}
-
         <div
           className={cn(
             'w-fit max-w-full text-sm leading-relaxed',
-            !hasMedia && 'rounded-lg border px-3 py-2',
-            !hasMedia && (out ? 'border-primary/20 bg-primary/10' : 'border-border/40 bg-muted/50'),
+            !hasMedia && 'rounded-2xl px-3 py-2.5',
+            !hasMedia && (replySegments.length > 0 ? 'bg-card' : out ? 'border border-primary/20 bg-primary/10' : 'border border-border/40 bg-muted/50'),
           )}
         >
+          {replySegments.length > 0 && (
+            <div className="mb-3 max-w-[360px] space-y-2">
+              {replySegments.map((seg, index) => (
+                <SegmentView
+                  key={`reply-${index}`}
+                  seg={{ ...seg, timestamp: seg.timestamp || message.reply?.timestamp,
+                    segments: seg.segments || message.reply?.segments }}
+                  onJumpReply={() => onJumpReply(message)}
+                  onOpenForward={(forward) => onOpenForward(forward, message)}
+                  onMediaLoad={onMediaLoad}
+                />
+              ))}
+            </div>
+          )}
           {bodySegments.length > 0 ? (
             <div className="min-w-0 max-w-full whitespace-pre-wrap break-words">
               {bodySegments.map((seg, index) => {

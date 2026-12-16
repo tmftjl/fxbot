@@ -24,7 +24,7 @@ from fastapi.responses import FileResponse
 
 from ..auth import sse_auth, bearer_auth, get_console_token
 from ...core import Message, Capability, SessionTarget, MessageSegment
-from ...core.media import touch, dimensions
+from ...core.media import touch, dimensions, image_preview
 from ...core.types import UnsupportedCapability
 from ...core.history import serialize_segments
 from ...core.errors import BotOffline, ActionFailed
@@ -251,6 +251,8 @@ def _media_entry(value: Any, token: str) -> dict[str, Any] | None:
     if kind not in {"image", "video", "voice", "file"}:
         kind = "image"
     entry = {"type": kind, "src": ""}
+    if data.get("expired"):
+        entry["expired"] = True
     if kind in {"file", "video", "voice", "image"}:
         name = str(data.get("name") or "")
         if name:
@@ -261,12 +263,18 @@ def _media_entry(value: Any, token: str) -> dict[str, Any] | None:
     if not src:
         return entry
     original = src
-    if src.startswith("local:"):
+    if src.startswith("preview:"):
+        if image_preview(src.removeprefix("preview:")) is None:
+            entry["expired"] = True
+            return entry
+        src = f"/fxbot/botops/preview/{src.removeprefix('preview:')}?token={token}"
+    elif src.startswith("local:"):
         src = f"/fxbot/botops/media/{src[len('local:'):]}?token={token}"
     elif not src.startswith(("http://", "https://", "data:image/")):
         return entry
     entry["src"] = src
-    entry["url"] = original
+    if not original.startswith("preview:"):
+        entry["url"] = original
     entry.update(dimensions(data))
     return entry
 
@@ -679,6 +687,17 @@ async def set_pinned(request: Request, payload: dict[str, Any]) -> dict[str, Any
     return {"ok": True, "pinned": pinned}
 
 
+@media_router.get("/preview/{identity}")
+async def get_preview(identity: str) -> Response:
+    if not re.fullmatch(r"[0-9a-f]{64}", identity):
+        raise HTTPException(404, "预览不存在")
+    preview = image_preview(identity)
+    if preview is None:
+        raise HTTPException(404, "运行期预览已释放")
+    content, mime = preview
+    return Response(content, media_type=mime, headers={"Cache-Control": "private, no-store"})
+
+
 @media_router.get("/media/{name}")
 async def get_media(name: str) -> FileResponse:
     """控制台发出的图片；用查询参数令牌鉴权，方便 img 标签直接加载。"""
@@ -736,7 +755,24 @@ def _client_segments(
     raw = item.get("segments")
     if not isinstance(raw, list) or not raw:
         return _legacy_segments(item, media)
-    return [_client_segment(segment, token) for segment in raw if isinstance(segment, dict)]
+    media_by_kind: dict[str, list[dict[str, Any]]] = {}
+    for entry in media:
+        media_by_kind.setdefault(entry["type"], []).append(entry)
+    positions: dict[str, int] = {}
+    result = []
+    for segment in raw:
+        if not isinstance(segment, dict):
+            continue
+        rendered = _client_segment(segment, token)
+        kind = str(segment.get("type") or "")
+        if kind in SEGMENT_MEDIA_TYPES:
+            index = positions.get(kind, 0)
+            positions[kind] = index + 1
+            candidates = media_by_kind.get(kind, [])
+            if not rendered.get("src") and index < len(candidates):
+                rendered = {**rendered, **candidates[index]}
+        result.append(rendered)
+    return result
 
 
 def _client_segment(segment: dict[str, Any], token: str) -> dict[str, Any]:
@@ -761,6 +797,12 @@ def _client_message(item: dict[str, Any], bot: Any, token: str) -> dict[str, Any
     data["media"] = media
     data["segments"] = _client_segments(item, media, token)
     reply = data.get("reply")
+    if isinstance(reply, dict):
+        for part in data["segments"]:
+            if part.get("type") == "reply":
+                for field in ("timestamp", "user_name", "text"):
+                    if not part.get(field) and reply.get(field):
+                        part[field] = reply[field]
     if isinstance(reply, dict) and reply.get("index"):
         data["reply"] = reply = {**reply, "msg_idx": str(reply["index"])}
     if isinstance(reply, dict) and reply.get("segments"):

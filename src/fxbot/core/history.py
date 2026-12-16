@@ -11,6 +11,7 @@ from hashlib import sha256
 from pathlib import Path
 from collections import deque
 from dataclasses import field, dataclass
+from io import BytesIO
 from urllib.parse import parse_qs, urlparse
 
 from loguru import logger
@@ -20,6 +21,8 @@ from .media import (
     MEDIA_BYTES,
     THUMB_BYTES,
     dimensions,
+    cache_image_preview,
+    prune_image_previews,
 )
 from .types import Event, MessageSegment
 from .history_db import HistoryDatabase
@@ -58,7 +61,7 @@ def _media_value(source: Any, kind: str, size: dict[str, int] | None = None) -> 
     """把消息段来源转成媒体引用；无法展示时返回 None。"""
     if isinstance(source, str) and source.startswith("link://"):
         source = source.removeprefix("link://")
-    if isinstance(source, str) and source.startswith(("http://", "https://", "data:image/")):
+    if isinstance(source, str) and source.startswith(("http://", "https://", "data:image/", "preview:")):
         entry = {"type": kind, "src": source}
         if kind == "image":
             entry.update(size or {})
@@ -322,6 +325,8 @@ def _apply_reply_segment(segments: list[dict[str, Any]], reply: dict[str, Any] |
     }
     if reply.get("segments"):
         values["segments"] = reply["segments"]
+    if reply.get("timestamp"):
+        values["timestamp"] = reply["timestamp"]
     if not values:
         return
     for segment in segments:
@@ -336,7 +341,7 @@ def _outbound_segment_specs(
     sources: list[tuple[str, Any]],
     sizes: list[dict[str, int]],
 ) -> tuple[list[dict[str, Any]], int]:
-    """把出站消息段转成模板；媒体段只记录来源索引，写库线程再落盘。"""
+    """把出站消息段转成模板；媒体段记录来源索引。"""
     specs: list[dict[str, Any]] = []
     images = 0
     for segment in segments:
@@ -388,7 +393,7 @@ def _outbound_segment_specs(
                 if type(size) is int and size >= 0:
                     spec["size"] = size
             source = data.get("file") or data.get("url")
-            if isinstance(source, (bytes, str, Path)) and source:
+            if isinstance(source, (bytes, bytearray, memoryview, BytesIO, str, Path)) and source:
                 spec["_source_index"] = len(sources)
                 sources.append((media_kind, source))
                 sizes.append(dimensions(data))
@@ -659,6 +664,7 @@ class HistoryStore:
             if quoted is None:
                 continue
             reply["segments"] = [part for part in quoted.get("segments", []) if part.get("type") != "reply"]
+            reply["timestamp"] = quoted.get("created_at", 0)
             preview = self._message_preview(quoted)
             if preview and not reply.get("text"):
                 reply["text"] = preview
@@ -802,6 +808,7 @@ class HistoryStore:
         while True:
             try:
                 await asyncio.to_thread(self._db.prune)
+                prune_image_previews()
                 if time.monotonic() - self._last_history_maintenance >= 3600:
                     await asyncio.to_thread(self._db.maintain)
                     self._last_history_maintenance = time.monotonic()
@@ -840,6 +847,11 @@ class HistoryStore:
         sources: list[tuple[str, Any]] = []
         sizes: list[dict[str, int]] = []
         specs, images = _outbound_segment_specs(message.segments, sources, sizes)
+        # 返回发送调用方前取走临时文件内容，防止调用方清理文件后历史队列读不到。
+        for index, (kind, source) in enumerate(sources):
+            if kind == "image" and _media_value(source, kind) is None:
+                preview = await asyncio.to_thread(cache_image_preview, source)
+                sources[index] = (kind, preview)
         item = Outbound(
             platform=bot.platform,
             bot_id=bot.bot_id,
@@ -1044,6 +1056,7 @@ class HistoryStore:
             return reply
         updated = dict(reply)
         updated["segments"] = [part for part in item.get("segments", []) if part.get("type") != "reply"]
+        updated["timestamp"] = item.get("created_at", 0)
         preview = self._message_preview(item)
         if preview and not updated.get("text"):
             updated["text"] = preview

@@ -8,7 +8,6 @@ import {
   ImageOff,
   Layers,
   Mic,
-  Quote,
 } from 'lucide-react'
 
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
@@ -42,11 +41,11 @@ function sizeText(size?: number): string {
   return `${(size / 1024 / 1024 / 1024).toFixed(1)} GB`
 }
 
-function Expired({ label }: { label: string }) {
+function Expired({ label, expired = false }: { label: string; expired?: boolean }) {
   return (
     <span className="inline-flex items-center gap-1 rounded-md border border-dashed border-border/70 bg-muted/40 px-2 py-1 text-xs text-muted-foreground">
       <ImageOff className="h-3.5 w-3.5" />
-      {label}已失效或暂不可用
+      {label}{expired ? '缓存已过期' : '暂无可用预览'}
     </span>
   )
 }
@@ -74,7 +73,7 @@ function ImageSegmentView({
     setNaturalWidth(0)
   }, [seg.src, seg.thumb])
 
-  if (!seg.src) return <Expired label="图片" />
+  if (!seg.src) return <Expired label="图片" expired={seg.expired} />
   if (attempt >= sources.length) return <Expired label="图片" />
 
   const source = sources[attempt] ?? seg.src
@@ -242,6 +241,12 @@ function remarkSoftBreaks() {
 }
 const markdownPlugins = [remarkGfm, remarkSoftBreaks]
 
+function replyTime(timestamp?: number): string {
+  if (!timestamp) return ''
+  const date = new Date(timestamp * 1000)
+  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
+}
+
 function MarkdownSegment({ content, template }: { content: string; template?: unknown }) {
   const [command, setCommand] = useState('')
   const source = useMemo(() => content
@@ -364,12 +369,16 @@ export const SegmentView = memo(function SegmentView({
         @{seg.user_id === 'all' ? '全体成员' : seg.name || seg.user_id}
       </span>
     case 'reply':
-      return <div className="my-1 rounded-md border-l-2 border-primary/40 bg-muted/60 px-2 py-1 text-2xs text-muted-foreground">
-        <button type="button" className="flex w-full items-start gap-1.5 text-left" onClick={() => onJumpReply?.(seg)}>
-          <Quote className="mt-0.5 h-3 w-3 shrink-0" />
-          <span className="min-w-0"><strong>{seg.user_name || '原消息'} </strong>
-            <span className="line-clamp-2 break-words">{seg.text?.trim() || '引用了一条消息'}</span></span>
-          <ChevronRight className="ml-auto h-3 w-3 shrink-0" />
+      return <div className="rounded-lg bg-black/[0.07] px-3 py-2.5 text-sm text-foreground/85 dark:bg-white/10">
+        <button type="button" className="block w-full text-left" onClick={() => onJumpReply?.(seg)} title="跳转到原消息">
+          <span className="mb-1.5 flex min-w-0 items-center gap-2">
+            <span className="min-w-0 truncate font-medium">{seg.user_name || '原消息'}</span>
+            {!!seg.timestamp && <span className="shrink-0 tabular-nums">{replyTime(seg.timestamp)}</span>}
+            <span className="ml-auto shrink-0 pl-3 text-xl leading-none" aria-hidden="true">↥</span>
+          </span>
+          <span className="line-clamp-3 whitespace-pre-wrap break-words leading-relaxed">
+            {seg.text?.trim() || '引用了一条消息'}
+          </span>
         </button>
         {seg.segments?.filter((part) => !['reply', 'text'].includes(part.type)).map((part, index) =>
           <SegmentView key={index} seg={part} compact onOpenForward={onOpenForward} onMediaLoad={onMediaLoad} />)}
