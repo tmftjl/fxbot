@@ -317,6 +317,9 @@ class QQClient:
             identity = {"channel_id" if route == "channels" else "guild_id": target_id}
             result = await action(**identity, **payload)
         else:
+            if "markdown" in advanced:
+                # QQ 默认忽略图片转存失败；要求平台明确拒绝缺图的消息。
+                advanced["markdown"].setdefault("force_verify_image_resource", True)
             msg_type = (
                 4
                 if "embed" in advanced

@@ -42,7 +42,6 @@ import { Calendar as CalendarComponent } from '@/components/ui/calendar';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import {
   BAR_RADIUS_RIGHT,
-  BAR_THICKNESS,
   barFill,
   compactTick,
   EChartsWrapper,
@@ -184,25 +183,16 @@ const MONTHLY_AUDIENCE_SERIES = [
 /** 常驻刷新的间隔。页面切到后台时暂停，回到前台立刻补一次。 */
 const REFRESH_INTERVAL_MS = 60_000;
 
-/**
- * 图表高度带。行高 DAY_ROW_HEIGHT 同时定住「一根条占多高」，
- * 所以卡片高度跟着行数走时，条粗细天然稳定，不需要再按行数单独调宽。
- * 下限 DAY_CHART_MIN 只保证 0~1 行时轴和标签还放得下，别再往上兜 ——
- * 之前压到 130 就是为了让 2 行的图「有存在感」，结果两条细条浮在 40px 空白里。
- */
 const SPARK_HEIGHT = 124;
-const DAY_ROW_HEIGHT = 26;
-const DAY_CHART_MIN = 104;
-/** 上限是「一屏」的硬约束：群组一多就封顶，不把页面顶出一条折线。 */
-const DAY_CHART_MAX = 300;
+const DAY_ROW_HEIGHT = 16;
+const DAY_BAR_THICKNESS = 8;
+const DAY_CHART_HEIGHT = 360;
 /** 近 60 天总量条形图占满整行后的高度：宽是高的十几倍，压太扁就成了装饰线条。 */
 const RECENT_TREND_HEIGHT = 132;
 
 type DayBlockKey = 'command' | 'group' | 'personal';
 
-/** 展开态按这张卡自己的行数算高：2 行就别留一大片空白，几十行也铺得开。
- *  行高沿用 DAY_ROW_HEIGHT，展开前后的条粗细才对得上。
- *  外层限制视口高度，明细在卡片内滚动，保证每行至少 26px。 */
+/** 展开明细随条数增长，通过页面滚动查看，不增加卡片内滚动条。 */
 function expandedDayHeight(rows: number): number {
   return Math.max(rows * DAY_ROW_HEIGHT + 96, 200);
 }
@@ -272,14 +262,12 @@ function DayBlock({
       {/* key 跟着展开态走：echarts-for-react 只在 window resize 时 resize，
           容器被 grid 改成 12 列、图表变高之后它仍按旧尺寸渲染，会被裁掉一块。
           换 key 强制重建实例，它会拿新容器的尺寸重新初始化。 */}
-      <div className="overflow-y-auto" style={{ maxHeight: expanded ? 600 : compactHeight }}>
         <EChartsWrapper
           key={expanded ? 'expanded' : 'compact'}
           option={option}
-          height={expandedDayHeight(expanded ? rows : Math.min(rows, 20))}
+          height={expanded ? expandedDayHeight(rows) : compactHeight}
           onEvents={onEvents}
         />
-      </div>
     </DataBlock>
   );
 }
@@ -1023,7 +1011,7 @@ export default function Dashboard() {
              十几条不同颜色的横条看着像彩虹。统一吃主题主色。 */
           data: rankedUsage.map((d) => d.count),
           itemStyle: { color: barFill(ramp[0]), borderRadius: BAR_RADIUS_RIGHT },
-          barMaxWidth: BAR_THICKNESS,
+          barMaxWidth: DAY_BAR_THICKNESS,
           emphasis: { focus: 'series' },
         },
       ],
@@ -1131,7 +1119,7 @@ export default function Dashboard() {
           type: 'bar' as const,
           stack: 'total',
           data: cells.map((row) => row[index]),
-          barMaxWidth: BAR_THICKNESS,
+          barMaxWidth: DAY_BAR_THICKNESS,
           itemStyle: { color: colors[index] },
           emphasis: { focus: 'series' as const },
         })),
@@ -1162,16 +1150,7 @@ export default function Dashboard() {
     [buildStackOption, personalSeries, personalTriggerVisibility, expandedDay],
   );
 
-  // 三张按日图并排在同一行：取三者所需高度的最大值，行底才齐平。
-  // 行数少就整体缩矮 —— 这是唯一能同时消掉空白又不把条撑粗的办法。
-  const dayChartHeight = useMemo(() => {
-    const needed = Math.max(
-      dailyCommandUsage.length * DAY_ROW_HEIGHT + 56,
-      dailyGroupTriggers.length * DAY_ROW_HEIGHT + 88,
-      dailyPersonalTriggers.length * DAY_ROW_HEIGHT + 88,
-    );
-    return Math.min(Math.max(needed, DAY_CHART_MIN), DAY_CHART_MAX);
-  }, [dailyCommandUsage.length, dailyGroupTriggers.length, dailyPersonalTriggers.length]);
+  const dayChartHeight = DAY_CHART_HEIGHT;
 
   /* 按日图的明细视图。同一时刻只展开一张：三张同时展开会把页面拉成三四屏，
      概览本身就没意义了；一次看一张，要横向比较靠上面那些月度小倍数。

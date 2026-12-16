@@ -69,6 +69,7 @@ class MessageMarkdown(BaseModel):
     custom_template_id: str | None = None
     params: list[MessageMarkdownParams] | None = None
     content: str | None = None
+    force_verify_image_resource: bool | None = None
 
 
 class Permission(BaseModel):
