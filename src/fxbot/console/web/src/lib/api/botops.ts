@@ -65,7 +65,7 @@ export type MsgSeg =
   | { type: 'voice'; src: string; url?: string; name?: string; size?: number }
   | { type: 'file'; src: string; url?: string; name?: string; size?: number }
   | { type: 'face'; text: string }
-  | { type: 'forward'; id?: string; count?: number; items?: MsgSeg[][]; authors?: string[]; expired?: boolean }
+  | { type: 'forward'; id?: string; count?: number; items?: MsgSeg[][]; authors?: string[]; user_ids?: string[]; avatars?: string[]; expired?: boolean }
   | { type: 'button'; content?: Record<string, unknown>; raw?: unknown; expired?: boolean }
   | { type: 'ark'; content?: Record<string, unknown>; expired?: boolean }
   | { type: 'unknown'; kind?: string; text?: string; raw?: unknown }
@@ -135,6 +135,15 @@ export interface SessionsResponse {
 
 export interface MessagesResponse {
   items: BotOpsMessage[]
+  next_before: number | null
+  has_more: boolean
+  cursor: number
+}
+
+export interface LocateMessageResponse {
+  found: boolean
+  items: BotOpsMessage[]
+  target_id: number | null
   next_before: number | null
   has_more: boolean
   cursor: number
@@ -260,6 +269,21 @@ export const botOpsApi = {
         after_id: query.after_id ?? undefined,
       },
     }),
+
+  locateMessage: (
+    query: {
+      platform: string
+      bot_id: string
+      group_id: string
+      kind: BotOpsKind
+      message_id?: string
+      msg_idx?: string
+      before?: number
+      after?: number
+    },
+    options?: RequestOptions,
+  ) =>
+    api.get<LocateMessageResponse>('/botops/messages/locate', { ...options, query }),
 
   changes: (
     query: { platform: string; bot_id: string; target_id: string; kind: BotOpsKind; cursor: number },

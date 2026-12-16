@@ -7,10 +7,12 @@ import {
   ImageOff,
   Mic,
   ArrowUpToLine,
+  MessagesSquare,
   Quote,
 } from 'lucide-react'
 
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
+import { cn } from '@/lib/utils'
 import type { MsgSeg } from '@/lib/api/botops'
 
 interface SegmentViewProps {
@@ -283,6 +285,49 @@ function forwardSummary(parts: MsgSeg[]): string {
   }).join('').replace(/\s+/g, ' ').trim()
 }
 
+function forwardAvatarUrl(userId?: string, explicit?: string): string {
+  if (explicit) return explicit
+  if (userId && /^\d{5,}$/.test(userId)) {
+    return `https://q1.qlogo.cn/g?b=qq&nk=${encodeURIComponent(userId)}&s=100`
+  }
+  return ''
+}
+
+export function ForwardAvatar({
+  name,
+  userId,
+  avatar,
+  className,
+}: {
+  name?: string
+  userId?: string
+  avatar?: string
+  className?: string
+}) {
+  const [failed, setFailed] = useState(false)
+  const src = forwardAvatarUrl(userId, avatar)
+  const initial = (name || userId || '聊').trim().slice(0, 1) || '聊'
+  return (
+    <div
+      className={cn(
+        'relative flex shrink-0 items-center justify-center overflow-hidden rounded-full bg-muted text-xs text-muted-foreground',
+        className,
+      )}
+    >
+      <span>{initial}</span>
+      {src && !failed && (
+        <img
+          src={src}
+          alt={name || '头像'}
+          referrerPolicy="no-referrer"
+          className="absolute inset-0 h-full w-full object-cover"
+          onError={() => setFailed(true)}
+        />
+      )}
+    </div>
+  )
+}
+
 function ForwardSegment({ seg, onOpenForward }: {
   seg: Extract<MsgSeg, { type: 'forward' }>
   onOpenForward?: SegmentViewProps['onOpenForward']
@@ -291,17 +336,24 @@ function ForwardSegment({ seg, onOpenForward }: {
   const items = (seg.items || []).filter((row) => row.length > 0)
   const embedded = items.length > 0
   const enabled = embedded || (!!seg.id && !!onOpenForward)
-  const authors = [...new Set((seg.authors || []).filter(Boolean))]
-  const title = authors.length === 1 ? `${authors[0]}的聊天记录` : '群聊的聊天记录'
+  const authors = seg.authors || []
+  const userIds = seg.user_ids || []
+  const avatars = seg.avatars || []
+  const named = [...new Set(authors.filter(Boolean))]
+  const title = named.length === 1 ? `${named[0]}的聊天记录` : '群聊的聊天记录'
+  const hasMeta = authors.some(Boolean) || userIds.some(Boolean)
   return <>
     <button type="button" disabled={!enabled}
-      onClick={() => embedded ? setOpen(true) : onOpenForward?.(seg)}
+      onClick={() => {
+        if (seg.id && onOpenForward && (!embedded || !hasMeta)) onOpenForward(seg)
+        else if (embedded) setOpen(true)
+      }}
       className="my-1 block w-[280px] max-w-full overflow-hidden rounded-xl border border-border/50 bg-card text-left shadow-sm disabled:opacity-60">
       <div className="px-3.5 pb-3 pt-3">
         <div className="mb-2 truncate text-sm font-medium text-foreground">{title}</div>
         <div className="space-y-1 text-xs leading-relaxed text-muted-foreground">
           {items.slice(0, 3).map((row, index) => <p key={index} className="truncate">
-            {seg.authors?.[index] ? `${seg.authors[index]}：` : ''}{forwardSummary(row)}
+            {authors[index] ? `${authors[index]}：` : ''}{forwardSummary(row)}
           </p>)}
           {!embedded && <p>{seg.expired ? '本地记录已释放' : '点击查看聊天记录'}</p>}
         </div>
@@ -317,17 +369,18 @@ function ForwardSegment({ seg, onOpenForward }: {
           <DialogDescription className="mt-1 text-xs">{seg.count || items.length} 条聊天记录</DialogDescription>
         </div>
         <div className="min-h-0 space-y-5 overflow-y-auto bg-muted/30 px-4 py-5">
-          {items.map((row, index) => <div key={index} className="flex items-start gap-2.5">
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-muted text-xs text-muted-foreground">
-              {(seg.authors?.[index] || '聊').slice(0, 1)}
-            </div>
-            <div className="min-w-0 flex-1">
-              {!!seg.authors?.[index] && <div className="mb-1 text-xs text-muted-foreground">{seg.authors[index]}</div>}
-              <div className="w-fit max-w-full rounded-xl bg-card px-3 py-2 text-sm leading-relaxed">
-                {row.map((part, partIndex) => <SegmentView key={partIndex} seg={part} onOpenForward={onOpenForward} />)}
+          {items.map((row, index) => {
+            const name = authors[index] || userIds[index] || '未知用户'
+            return <div key={index} className="flex items-start gap-2.5">
+              <ForwardAvatar name={name} userId={userIds[index]} avatar={avatars[index]} className="mt-0.5 h-8 w-8" />
+              <div className="min-w-0 flex-1">
+                <div className="mb-1 text-xs text-muted-foreground">{name}</div>
+                <div className="w-fit max-w-full rounded-xl bg-card px-3 py-2 text-sm leading-relaxed">
+                  {row.map((part, partIndex) => <SegmentView key={partIndex} seg={part} onOpenForward={onOpenForward} />)}
+                </div>
               </div>
             </div>
-          </div>)}
+          })}
         </div>
       </DialogContent>
     </Dialog>
@@ -409,7 +462,22 @@ export const SegmentView = memo(function SegmentView({
       return <span className="mx-0.5 rounded bg-primary/10 px-1 font-medium text-primary">
         @{seg.user_id === 'all' ? '全体成员' : seg.name || seg.user_id}
       </span>
-    case 'reply':
+    case 'reply': {
+      const rawText = seg.text?.trim() || ''
+      const forwardPart = (seg.segments || []).find((part) => part.type === 'forward')
+      const recordMatch = rawText.match(/^\[?((?:群聊|QQ用户)的聊天记录|合并转发|聊天记录)\]?$/)
+      const isChatRecord = Boolean(forwardPart) || Boolean(recordMatch)
+      const recordTitle = (() => {
+        if (forwardPart?.type === 'forward') {
+          const named = [...new Set((forwardPart.authors || []).filter(Boolean))]
+          return named.length === 1 ? `${named[0]}的聊天记录` : '群聊的聊天记录'
+        }
+        if (recordMatch) {
+          const value = recordMatch[1]
+          return value === '合并转发' || value === '聊天记录' ? '聊天记录' : value
+        }
+        return '聊天记录'
+      })()
       return (
         <div className="w-full min-w-0 rounded-md bg-foreground/[0.045] px-2.5 py-1.5 text-left text-muted-foreground dark:bg-white/[0.07]">
           <button
@@ -430,16 +498,24 @@ export const SegmentView = memo(function SegmentView({
                   <span className="shrink-0 text-2xs tabular-nums">{replyTime(seg.timestamp)}</span>
                 )}
               </span>
-              <span className="mt-0.5 line-clamp-2 max-w-[320px] break-words text-xs leading-snug text-foreground/70">
-                {seg.text?.trim() || '引用了一条消息'}
-              </span>
+              {isChatRecord ? (
+                <span className="mt-0.5 flex items-center gap-1.5 text-xs leading-snug text-foreground/70">
+                  <MessagesSquare className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                  <span className="truncate">{recordTitle}</span>
+                </span>
+              ) : (
+                <span className="mt-0.5 line-clamp-2 max-w-[320px] break-words text-xs leading-snug text-foreground/70">
+                  {rawText || '引用了一条消息'}
+                </span>
+              )}
             </span>
             <ArrowUpToLine className="mt-0.5 h-3.5 w-3.5 shrink-0 text-foreground/60" />
           </button>
-          {seg.segments?.filter((part) => !['reply', 'text'].includes(part.type)).map((part, index) =>
+          {seg.segments?.filter((part) => !['reply', 'text', 'forward'].includes(part.type)).map((part, index) =>
             <SegmentView key={index} seg={part} compact onOpenForward={onOpenForward} onMediaLoad={onMediaLoad} />)}
         </div>
       )
+    }
     case 'image':
       return <ImageSegmentView seg={seg} compact={compact} onMediaLoad={onMediaLoad} />
     case 'video':

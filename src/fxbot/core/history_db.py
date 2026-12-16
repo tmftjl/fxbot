@@ -470,6 +470,63 @@ class HistoryDatabase:
                 return None
         return self._restore_rich([item])[0]
 
+    def locate(
+        self,
+        key: Key,
+        message_id: str = "",
+        index: str = "",
+        before: int = 20,
+        after: int = 20,
+    ) -> dict[str, Any] | None:
+        """定位被引用消息及其前后上下文，返回按时间升序的消息与补史游标。"""
+        conditions = []
+        if message_id:
+            conditions.append(("message_id=?", message_id))
+        if index:
+            conditions.append(("json_extract(payload,'$.msg_idx')=?", index))
+        if not conditions:
+            return None
+        where = "platform=? AND bot_id=? AND kind=? AND target_id=?"
+        with self.database.read() as connection:
+            target = None
+            for condition, value in conditions:
+                row = connection.execute(
+                    f"SELECT id, payload FROM history WHERE {where} AND {condition} ORDER BY id DESC LIMIT 1",
+                    (*key, value),
+                ).fetchone()
+                if row is not None:
+                    target = row
+                    break
+            if target is None:
+                return None
+            target_id = int(target["id"])
+            older = connection.execute(
+                f"SELECT id, payload FROM history WHERE {where} AND id<=? ORDER BY id DESC LIMIT ?",
+                (*key, target_id, max(1, min(before, 50))),
+            ).fetchall()
+            newer = connection.execute(
+                f"SELECT id, payload FROM history WHERE {where} AND id>? ORDER BY id ASC LIMIT ?",
+                (*key, target_id, max(0, min(after, 50))),
+            ).fetchall()
+            oldest_id = int(older[-1]["id"]) if older else target_id
+            has_more = connection.execute(
+                f"SELECT 1 FROM history WHERE {where} AND id<? LIMIT 1",
+                (*key, oldest_id),
+            ).fetchone() is not None
+            cursor_row = connection.execute(
+                "SELECT revision FROM history_activity WHERE platform=? AND bot_id=? AND kind=? AND target_id=?",
+                key,
+            ).fetchone()
+        items = [json.loads(row["payload"]) for row in reversed(older)]
+        items.extend(json.loads(row["payload"]) for row in newer)
+        return {
+            "items": self._restore_rich(items),
+            "target_id": target_id,
+            "next_before": oldest_id if has_more else None,
+            "has_more": has_more,
+            "cursor": int(cursor_row[0]) if cursor_row else 0,
+        }
+
     def recall(self, platform: str, bot_id: str, message_id: str, revision: int) -> list[tuple[Key, dict[str, Any]]]:
         changed = []
         with self.database.write() as connection:

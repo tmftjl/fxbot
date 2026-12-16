@@ -1074,6 +1074,53 @@ async def list_messages(
     return {"items": serialized, "next_before": next_before, "has_more": has_more, "cursor": cursor}
 
 
+@router.get("/messages/locate")
+async def locate_message(
+    request: Request,
+    platform: str,
+    bot_id: str,
+    group_id: str,
+    kind: str = "group",
+    message_id: str = "",
+    msg_idx: str = "",
+    before: int = 20,
+    after: int = 20,
+) -> dict[str, Any]:
+    """按被引用消息的 message_id / msg_idx 定位，返回附近上下文。"""
+    if kind not in {"group", "private"}:
+        raise HTTPException(status_code=400, detail="kind 必须是 group 或 private")
+    if not message_id.strip() and not msg_idx.strip():
+        raise HTTPException(status_code=400, detail="缺少原消息标识")
+    history = runtime_for(request).history
+    result = await asyncio.to_thread(
+        history.locate,
+        (platform, bot_id, kind, group_id),
+        message_id=message_id.strip(),
+        index=msg_idx.strip(),
+        before=before,
+        after=after,
+    )
+    if result is None:
+        return {"found": False, "items": [], "target_id": None, "next_before": None, "has_more": False, "cursor": 0}
+    bot = next(
+        (
+            candidate
+            for candidate in runtime_for(request).application.bots
+            if (candidate.platform, candidate.bot_id) == (platform, bot_id)
+        ),
+        None,
+    )
+    token = get_console_token()
+    return {
+        "found": True,
+        "items": [_client_message(item, bot, token) for item in result["items"]],
+        "target_id": result["target_id"],
+        "next_before": result["next_before"],
+        "has_more": result["has_more"],
+        "cursor": result["cursor"],
+    }
+
+
 @router.get("/changes")
 async def message_changes(request: Request, platform: str, bot_id: str, target_id: str,
                           kind: str = "group", cursor: int = 0) -> dict[str, Any]:

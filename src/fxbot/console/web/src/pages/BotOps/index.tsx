@@ -19,7 +19,7 @@ import { toast } from 'sonner'
 
 import { Composer, type ComposerHandle } from '@/components/session-chat/Composer'
 import { MessageRow } from '@/components/session-chat/MessageRow'
-import { SegmentView } from '@/components/session-chat/SegmentView'
+import { ForwardAvatar, SegmentView } from '@/components/session-chat/SegmentView'
 import { SessionList } from '@/components/session-chat/SessionList'
 import {
   AlertDialog,
@@ -1054,35 +1054,85 @@ export default function BotOpsPage() {
     }
   }
 
-  function jumpReply(message: BotOpsMessage) {
+  async function jumpReply(message: BotOpsMessage) {
     const replySegment = (message.segments || []).find(
       (seg): seg is Extract<MsgSeg, { type: 'reply' }> => seg.type === 'reply',
     )
     const reply = message.reply || replySegment
     if (!reply) return
+    const messageId = reply.message_id || ''
     const msgIdx = message.reply?.msg_idx || ''
-    const target = messagesRef.current.find(
-      (item) =>
-        (!!reply.message_id && item.message_id === reply.message_id) ||
-        (!!msgIdx && item.msg_idx === msgIdx),
-    )
+    const findLoaded = () =>
+      messagesRef.current.find(
+        (item) =>
+          (!!messageId && item.message_id === messageId) ||
+          (!!msgIdx && item.msg_idx === msgIdx),
+      )
+    const highlightTarget = (target: BotOpsMessage, delay = 0) => {
+      const scrollTo = () => {
+        const element = scrollRef.current?.querySelector<HTMLElement>(`[data-message-id="${target.id}"]`)
+        if (!element) return
+        element.scrollIntoView({ block: 'center', behavior: 'smooth' })
+        setHighlightedId(target.id)
+        if (highlightTimerRef.current !== undefined) window.clearTimeout(highlightTimerRef.current)
+        highlightTimerRef.current = window.setTimeout(() => {
+          setHighlightedId(null)
+          highlightTimerRef.current = undefined
+        }, 1600)
+      }
+      if (delay > 0) window.setTimeout(scrollTo, delay)
+      else scrollTo()
+    }
+
+    let target = findLoaded()
     if (!target) {
-      toast.info('原消息不在当前已加载的记录中')
-      return
+      const session = activeSessionRef.current
+      const bot = botRef.current
+      if (!session || !bot || (!messageId && !msgIdx)) {
+        toast.info('原消息不在当前已加载的记录中')
+        return
+      }
+      const version = conversationVersionRef.current
+      try {
+        const data = await botOpsApi.locateMessage({
+          platform: bot.platform,
+          bot_id: bot.bot_id,
+          group_id: session.target_id,
+          kind: session.kind,
+          message_id: messageId || undefined,
+          msg_idx: msgIdx || undefined,
+        })
+        if (version !== conversationVersionRef.current) return
+        if (!data.found || data.target_id == null) {
+          toast.info('原消息不在当前已加载的记录中')
+          return
+        }
+        const list = [...data.items].sort((left, right) => left.id - right.id)
+        const map = messagesMapRef.current
+        map.clear()
+        for (const item of list) map.set(item.id, item)
+        messagesRef.current = list
+        setMessages(list)
+        cursorRef.current = Math.max(cursorRef.current, Number(data.cursor) || 0)
+        nextBeforeRef.current = data.next_before
+        hasOlderRef.current = Boolean(data.has_more)
+        setHasOlder(Boolean(data.has_more))
+        pinnedRef.current = false
+        setPinned(false)
+        target = list.find((item) => item.id === data.target_id)
+        if (!target) {
+          toast.info('原消息不在当前已加载的记录中')
+          return
+        }
+        highlightTarget(target, 40)
+        return
+      } catch (error) {
+        if (version !== conversationVersionRef.current) return
+        toast.error(getApiErrorMessage(error, '定位原消息失败'))
+        return
+      }
     }
-    const box = scrollRef.current
-    const element = box?.querySelector<HTMLElement>(`[data-message-id="${target.id}"]`)
-    if (!element) {
-      toast.info('原消息不在当前已加载的记录中')
-      return
-    }
-    element.scrollIntoView({ block: 'center', behavior: 'smooth' })
-    setHighlightedId(target.id)
-    if (highlightTimerRef.current !== undefined) window.clearTimeout(highlightTimerRef.current)
-    highlightTimerRef.current = window.setTimeout(() => {
-      setHighlightedId(null)
-      highlightTimerRef.current = undefined
-    }, 1600)
+    highlightTarget(target)
   }
 
   function quoteMessage(message: BotOpsMessage) {
@@ -1986,61 +2036,69 @@ export default function BotOpsPage() {
             <p className="py-6 text-center text-sm text-muted-foreground">转发内容为空或无法展开</p>
           )}
           <div className="max-h-[65dvh] space-y-5 overflow-y-auto bg-muted/30 px-4 py-5">
-            {forward.nodes.map((node, index) => (
-              <div key={index} className="w-fit max-w-full rounded-xl bg-card px-3 py-2 text-sm">
-                <div className="mb-1 flex items-center gap-1.5 text-xs text-muted-foreground">
-                  <span className="font-medium text-foreground/80">
-                    {node.name || node.user_id || '未知用户'}
-                  </span>
-                  {node.user_id && <span>({node.user_id})</span>}
-                </div>
-                {node.segments?.length ? node.segments.map((part, index) => <SegmentView key={index} seg={part}
-                    onOpenForward={(segment) => void openForward(segment)} />)
-                  : node.text && <p className="whitespace-pre-wrap break-words">{node.text}</p>}
-                {!node.segments?.length && (node.media || []).length > 0 && (
-                  <div className="mt-1 flex flex-wrap gap-2">
-                    {(node.media || []).map((media, mediaIndex) => {
-                      const type = media.type || 'image'
-                      const display = media.src
-                      const full = media.src
-                      if (!display) return null
-                      if (type === 'video') {
-                        return (
-                          <video
-                            key={mediaIndex}
-                            src={full}
-                            controls
-                            preload="none"
-                            className="max-h-[260px] max-w-full rounded-md bg-black"
-                          />
-                        )
-                      }
-                      if (type === 'voice') {
-                        return <audio key={mediaIndex} src={full} controls preload="none" className="h-9 max-w-[240px]" />
-                      }
-                      return (
-                        <a key={mediaIndex} href={full} target="_blank" rel="noopener noreferrer">
-                          <img
-                            src={display}
-                            alt="转发图片"
-                            loading="lazy"
-                            className="max-h-[220px] max-w-[220px] rounded-md border border-border/40 object-contain"
-                            onError={(event) => {
-                              event.currentTarget.style.display = 'none'
-                            }}
-                          />
-                        </a>
-                      )
-                    })}
+            {forward.nodes.map((node, index) => {
+              const name = node.name || node.user_id || '未知用户'
+              return (
+                <div key={index} className="flex items-start gap-2.5">
+                  <ForwardAvatar
+                    name={name}
+                    userId={typeof node.user_id === 'string' ? node.user_id : undefined}
+                    avatar={typeof node.avatar === 'string' ? node.avatar : undefined}
+                    className="mt-0.5 h-8 w-8"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="mb-1 text-xs text-muted-foreground">{name}</div>
+                    <div className="w-fit max-w-full rounded-xl bg-card px-3 py-2 text-sm leading-relaxed">
+                      {node.segments?.length ? node.segments.map((part, index) => <SegmentView key={index} seg={part}
+                          onOpenForward={(segment) => void openForward(segment)} />)
+                        : node.text && <p className="whitespace-pre-wrap break-words">{node.text}</p>}
+                      {!node.segments?.length && (node.media || []).length > 0 && (
+                        <div className="mt-1 flex flex-wrap gap-2">
+                          {(node.media || []).map((media, mediaIndex) => {
+                            const type = media.type || 'image'
+                            const display = media.src
+                            const full = media.src
+                            if (!display) return null
+                            if (type === 'video') {
+                              return (
+                                <video
+                                  key={mediaIndex}
+                                  src={full}
+                                  controls
+                                  preload="none"
+                                  className="max-h-[260px] max-w-full rounded-md bg-black"
+                                />
+                              )
+                            }
+                            if (type === 'voice') {
+                              return <audio key={mediaIndex} src={full} controls preload="none" className="h-9 max-w-[240px]" />
+                            }
+                            return (
+                              <a key={mediaIndex} href={full} target="_blank" rel="noopener noreferrer">
+                                <img
+                                  src={display}
+                                  alt="转发图片"
+                                  loading="lazy"
+                                  className="max-h-[220px] max-w-[220px] rounded-md border border-border/40 object-contain"
+                                  onError={(event) => {
+                                    event.currentTarget.style.display = 'none'
+                                  }}
+                                />
+                              </a>
+                            )
+                          })}
+                        </div>
+                      )}
+                      {(node.forwards || []).length > 0 && (
+                        <p className="mt-1 text-2xs text-muted-foreground">
+                          含 {node.forwards?.length} 个嵌套转发，仅显示当前层内容
+                        </p>
+                      )}
+                    </div>
                   </div>
-                )}
-                {(node.forwards || []).length > 0 && (
-                  <p className="mt-1 text-2xs text-muted-foreground">
-                    含 {node.forwards?.length} 个嵌套转发，仅显示当前层内容
-                  </p>
-                )}
-              </div>
-            ))}
+                </div>
+              )
+            })}
           </div>
         </DialogContent>
       </Dialog>

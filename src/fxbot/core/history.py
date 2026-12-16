@@ -217,7 +217,7 @@ def _forward_content(data: dict[str, Any], depth: int, *, outbound: bool = False
         nodes = [{"content": content}]
     if not isinstance(nodes, list):
         return {}
-    result: dict[str, Any] = {"count": len(nodes), "items": [], "authors": []}
+    result: dict[str, Any] = {"count": len(nodes), "items": [], "authors": [], "user_ids": [], "avatars": []}
     if depth >= 3:
         return result
     for node in nodes[:100]:
@@ -265,9 +265,20 @@ def _forward_content(data: dict[str, Any], depth: int, *, outbound: bool = False
         if parsed:
             result["items"].append(parsed)
             node_data = node.get("data", node) if isinstance(node, dict) else {}
-            sender = node_data.get("sender") or {}
-            result["authors"].append(str(node_data.get("name") or node_data.get("nickname")
-                                          or sender.get("card") or sender.get("nickname") or ""))
+            sender = node_data.get("sender") if isinstance(node_data.get("sender"), dict) else {}
+            user_id = node_data.get("user_id") or sender.get("user_id") or node_data.get("uin") or ""
+            name = (
+                node_data.get("name")
+                or node_data.get("nickname")
+                or sender.get("card")
+                or sender.get("nickname")
+                or node_data.get("card")
+                or ""
+            )
+            avatar = sender.get("avatar") or node_data.get("avatar") or ""
+            result["authors"].append(str(name))
+            result["user_ids"].append(str(user_id))
+            result["avatars"].append(str(avatar))
     return result
 
 
@@ -735,6 +746,20 @@ class HistoryStore:
     def activities(self) -> list[dict[str, Any]]:
         """返回所有平台的会话活动摘要。"""
         return self._db.activities()
+
+    def locate(
+        self,
+        key: tuple[str, str, str, str],
+        message_id: str = "",
+        index: str = "",
+        before: int = 20,
+        after: int = 20,
+    ) -> dict[str, Any] | None:
+        """按消息 ID / 引用索引定位消息及上下文，供控制台引用跳转。"""
+        result = self._db.locate(key, message_id=message_id, index=index, before=before, after=after)
+        if result is not None:
+            self._enrich_replies(key, result["items"])
+        return result
 
     def find_reply(
         self,
