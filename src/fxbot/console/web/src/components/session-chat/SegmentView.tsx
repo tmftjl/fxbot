@@ -8,6 +8,7 @@ import {
   ImageOff,
   Layers,
   Mic,
+  ArrowUpToLine,
   Quote,
 } from 'lucide-react'
 
@@ -393,7 +394,7 @@ export const SegmentView = memo(function SegmentView({
                 {seg.text?.trim() || '引用了一条消息'}
               </span>
             </span>
-            <ChevronRight className="mt-0.5 h-3.5 w-3.5 shrink-0 opacity-50" />
+            <ArrowUpToLine className="mt-0.5 h-3.5 w-3.5 shrink-0 text-foreground/60" />
           </button>
           {seg.segments?.filter((part) => !['reply', 'text'].includes(part.type)).map((part, index) =>
             <SegmentView key={index} seg={part} compact onOpenForward={onOpenForward} onMediaLoad={onMediaLoad} />)}
