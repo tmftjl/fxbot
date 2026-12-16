@@ -73,6 +73,7 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import { ApiError, getApiErrorMessage } from '@/lib/api/client'
+import { copyText } from '@/lib/clipboard'
 import {
   adaptersApi,
   type AdapterConfigResponse,
@@ -550,10 +551,9 @@ export default function AdaptersPage() {
 
   async function copyEndpoint() {
     if (!onebotEndpoint) return
-    try {
-      await navigator.clipboard.writeText(onebotEndpoint)
+    if (await copyText(onebotEndpoint)) {
       toast.success('已复制 OneBot 连接地址')
-    } catch {
+    } else {
       toast.error('复制失败，请手动选择地址')
     }
   }

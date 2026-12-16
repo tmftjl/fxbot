@@ -18,6 +18,7 @@ import { getApiErrorMessage } from '@/lib/api/client'
 import { membershipApi, type MembershipCode } from '@/lib/api/account'
 import { cn } from '@/lib/utils'
 
+import { copyText } from '@/lib/clipboard'
 import { formatDateTime, type DurationUnit } from './datetime'
 
 interface CodesPanelProps {
@@ -25,32 +26,6 @@ interface CodesPanelProps {
   loading: boolean
   error: string | null
   onRefresh: () => void | Promise<void>
-}
-
-async function copyText(value: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(value)
-      return true
-    }
-  } catch {
-    // 回退到 execCommand
-  }
-  try {
-    const textarea = document.createElement('textarea')
-    textarea.value = value
-    textarea.style.position = 'fixed'
-    textarea.style.opacity = '0'
-    textarea.style.left = '-9999px'
-    document.body.appendChild(textarea)
-    textarea.focus()
-    textarea.select()
-    const ok = document.execCommand('copy')
-    document.body.removeChild(textarea)
-    return ok
-  } catch {
-    return false
-  }
 }
 
 export function CodesPanel({ codes, loading, error, onRefresh }: CodesPanelProps) {

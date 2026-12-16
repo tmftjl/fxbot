@@ -5,7 +5,6 @@ import {
   Code2,
   Copy,
   CornerUpLeft,
-  MoreHorizontal,
   Quote,
   RotateCcw,
   Undo2,
@@ -22,12 +21,13 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from '@/components/ui/dropdown-menu'
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuSeparator,
+  ContextMenuTrigger,
+} from '@/components/ui/context-menu'
+import { copyText } from '@/lib/clipboard'
 import { cn } from '@/lib/utils'
 import type { BotOpsBot, BotOpsMessage, MsgSeg } from '@/lib/api/botops'
 import { SegmentView } from './SegmentView'
@@ -137,7 +137,6 @@ export const MessageRow = memo(function MessageRow({
   onOpenForward,
   onMediaLoad,
 }: MessageRowProps) {
-  const [menuOpen, setMenuOpen] = useState(false)
   const [rawOpen, setRawOpen] = useState(false)
   const name = senderName(message)
   const avatar = avatarOf(message, bot)
@@ -171,15 +170,16 @@ export const MessageRow = memo(function MessageRow({
       toast.info('这条消息没有可复制的文本')
       return
     }
-    try {
-      await navigator.clipboard.writeText(content)
+    if (await copyText(content)) {
       toast.success('已复制消息内容')
-    } catch {
+    } else {
       toast.error('复制失败，请手动选择文本')
     }
   }
 
   return (
+    <ContextMenu>
+      <ContextMenuTrigger asChild>
     <div
       data-message-id={message.id}
       className={cn(
@@ -188,10 +188,6 @@ export const MessageRow = memo(function MessageRow({
         recalled && 'opacity-60',
         highlighted && 'bg-primary/10 ring-1 ring-inset ring-primary/20',
       )}
-      onContextMenu={(event) => {
-        event.preventDefault()
-        setMenuOpen(true)
-      }}
     >
       <ChatAvatar src={avatar} name={name} className="mt-0.5 h-8 w-8">
           {out ? <Bot className="h-4 w-4" /> : initialOf(name)}
@@ -218,48 +214,6 @@ export const MessageRow = memo(function MessageRow({
               媒体已过期
             </Badge>
           )}
-          <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>
-            <DropdownMenuTrigger asChild>
-              <button
-                type="button"
-                aria-label="消息操作"
-                className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-muted-foreground opacity-100 transition-opacity hover:bg-muted focus-visible:opacity-100 data-[state=open]:opacity-100 lg:opacity-0 lg:group-hover:opacity-100"
-              >
-                <MoreHorizontal className="h-3.5 w-3.5" />
-              </button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align={out ? 'end' : 'start'} className="w-44">
-              <DropdownMenuItem disabled={!canQuote} onSelect={() => onQuote(message)}>
-                <Quote className="mr-2 h-3.5 w-3.5" />
-                引用
-              </DropdownMenuItem>
-              <DropdownMenuItem disabled={!canMention} onSelect={() => onMention(message)}>
-                <AtSign className="mr-2 h-3.5 w-3.5" />
-                @ {name}
-              </DropdownMenuItem>
-              <DropdownMenuItem onSelect={() => void copy()}>
-                <Copy className="mr-2 h-3.5 w-3.5" />
-                复制
-              </DropdownMenuItem>
-              <DropdownMenuItem onSelect={() => setRawOpen(true)}>
-                <Code2 className="mr-2 h-3.5 w-3.5" />
-                查看原始消息
-              </DropdownMenuItem>
-              <DropdownMenuItem disabled={!canJump} onSelect={() => onJumpReply(message)}>
-                <CornerUpLeft className="mr-2 h-3.5 w-3.5" />
-                跳转引用
-              </DropdownMenuItem>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem
-                disabled={!canRecall}
-                className="text-destructive focus:text-destructive"
-                onSelect={() => onRecall(message)}
-              >
-                <Undo2 className="mr-2 h-3.5 w-3.5" />
-                {message.message_id ? '撤回消息' : '撤回（缺少消息 ID）'}
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
         </div>
 
         <div
@@ -315,6 +269,39 @@ export const MessageRow = memo(function MessageRow({
           )}
         </div>
       </div>
+    </div>
+      </ContextMenuTrigger>
+      <ContextMenuContent className="w-44">
+        <ContextMenuItem disabled={!canQuote} onSelect={() => onQuote(message)}>
+          <Quote className="mr-2 h-3.5 w-3.5" />
+          引用
+        </ContextMenuItem>
+        <ContextMenuItem disabled={!canMention} onSelect={() => onMention(message)}>
+          <AtSign className="mr-2 h-3.5 w-3.5" />
+          @ {name}
+        </ContextMenuItem>
+        <ContextMenuItem onSelect={() => void copy()}>
+          <Copy className="mr-2 h-3.5 w-3.5" />
+          复制
+        </ContextMenuItem>
+        <ContextMenuItem onSelect={() => setRawOpen(true)}>
+          <Code2 className="mr-2 h-3.5 w-3.5" />
+          查看原始消息
+        </ContextMenuItem>
+        <ContextMenuItem disabled={!canJump} onSelect={() => onJumpReply(message)}>
+          <CornerUpLeft className="mr-2 h-3.5 w-3.5" />
+          跳转引用
+        </ContextMenuItem>
+        <ContextMenuSeparator />
+        <ContextMenuItem
+          disabled={!canRecall}
+          className="text-destructive focus:text-destructive"
+          onSelect={() => onRecall(message)}
+        >
+          <Undo2 className="mr-2 h-3.5 w-3.5" />
+          {message.message_id ? '撤回消息' : '撤回（缺少消息 ID）'}
+        </ContextMenuItem>
+      </ContextMenuContent>
 
       <Dialog open={rawOpen} onOpenChange={setRawOpen}>
         <DialogContent className="max-w-3xl">
@@ -329,6 +316,6 @@ export const MessageRow = memo(function MessageRow({
           </pre>
         </DialogContent>
       </Dialog>
-    </div>
+    </ContextMenu>
   )
 })
