@@ -54,6 +54,7 @@ class OpenAIProvider(ChatProvider):
             api_key=config["api_key"],
             base_url=config["base_url"],
             timeout=float(config["timeout"]),
+            max_retries=int(config.get("max_retries", 2)),
             http_client=local_http_client(config["base_url"], float(config["timeout"])),
         )
         self.model_name = str(config["model"])

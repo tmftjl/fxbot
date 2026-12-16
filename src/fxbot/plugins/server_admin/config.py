@@ -117,6 +117,7 @@ def cc_api_provider_config() -> dict[str, object]:
         "api_key": values["cc_api_key"] or "not-configured",
         "model": values["cc_api_model"],
         "timeout": 120,
+        "max_retries": 0,
     }
 
 

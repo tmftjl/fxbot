@@ -382,6 +382,7 @@ class PermissionPolicyTests(unittest.IsolatedAsyncioTestCase):
             "api_key": "secret",
             "model": "probe-model",
             "timeout": 120,
+            "max_retries": 0,
         }
 
         class FakeProvider:
@@ -847,6 +848,8 @@ class CcApiEngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(provider_config["provider_type"], "chat")
         self.assertEqual(provider_config["api_key"], "not-configured")
         self.assertEqual(provider_config["model"], "deepseek-chat")
+        self.assertEqual(provider_config["timeout"], 120)
+        self.assertEqual(provider_config["max_retries"], 0)
         with patch.object(config, "REG", SimpleNamespace(load=Mock(return_value={}), _last_error="bad")):
             values = config.cc_api_config()
             self.assertEqual(values["cc_api_base_url"], config.DEFAULTS["cc_api_base_url"])
