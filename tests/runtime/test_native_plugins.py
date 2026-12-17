@@ -180,6 +180,17 @@ class NativePluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(lookups, [100])
         self.assertEqual(self.mutations(), [("delete_msg", {"message_id": 999})])
 
+    async def test_recall_rejects_protected_sender_without_member_lookup(self):
+        self.auth.configuration.get_system.return_value = {
+            "system": {"superusers": ["onebot11:100:private:400"], "bot_admins": []}
+        }
+        result = await self.service.execute(self.bot, self.event, "recall_msg", user_id="400", message_id="999")
+        self.assertFalse(result.success)
+        self.assertEqual(result.message, "你权限太低了，杂口杂口~~")
+        lookups = [params["user_id"] for action, params in self.calls if action == "get_group_member_info"]
+        self.assertEqual(lookups, [100])
+        self.assertEqual(self.mutations(), [])
+
     async def test_unknown_role_does_not_mutate(self):
         self.roles["400"] = None
         result = await self.service.execute(self.bot, self.event, "kick_member", user_id="400")

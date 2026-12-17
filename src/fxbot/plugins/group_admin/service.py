@@ -110,6 +110,8 @@ class GroupAdminService:
                 operator = ""
                 if own not in {"owner", "admin"}:
                     raise Rejected("Bot 没有群管理权限")
+                if action == "recall_msg" and user_id and self.protected(event.target, user_id):
+                    raise Rejected("你权限太低了，杂口杂口~~")
             else:
                 own, operator = await self._roles(bot, event, user_id, self_action)
             if action in {"set_admin", "unset_admin"}:
