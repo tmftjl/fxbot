@@ -43,6 +43,7 @@ from .recorder import (
 )
 from .exception import MemeGeneratorException
 from .protection import protection_manager
+from ...core.quote import quote_text, quoted_images, resolve_quote, reply_message_id
 from ...core.plugin import scheduled, on_command, on_message
 from ...utils.paths import cache_dir
 from ...core.matching import command_match
@@ -147,7 +148,7 @@ async def meme_trigger_rule(ctx: HandlerContext) -> bool:
         event.platform == "qq"
         and isinstance(qq_data, dict)
         and qq_data.get("message_type") == 103
-        and event.reply is None
+        and reply_message_id(event) is None
     ):
         while index < len(segments) and segments[index].type == "text" and not segments[index].text_value().strip():
             index += 1
@@ -299,23 +300,11 @@ async def _download_image_from_segment(bot, segment: MessageSegment) -> Optional
 
 async def _collect_reply_inputs(ctx: HandlerContext) -> tuple[list[str], list[bytes], bool]:
     event = ctx.event
-    if event.reply is None or Capability.REPLY not in ctx.bot.capabilities:
-        return [], [], False
-    try:
-        reply = await ctx.bot.capabilities.require(Capability.REPLY).get_reply(event)
-    except Exception:
-        logger.opt(exception=True).warning("读取引用消息失败")
-        return [], [], False
+    reply = await resolve_quote(ctx.bot, event)
     if reply is None:
         return [], [], False
 
-    sources: list[str | bytes] = []
-    for segment in reply.message.segments:
-        if segment.type != "image":
-            continue
-        source = segment.data.get("url") or segment.data.get("file") or segment.data.get("file_id")
-        if isinstance(source, (str, bytes)) and source:
-            sources.append(source)
+    sources = await quoted_images(ctx.bot, reply)
     images: list[bytes] = []
     for source in sources:
         try:
@@ -325,7 +314,8 @@ async def _collect_reply_inputs(ctx: HandlerContext) -> tuple[list[str], list[by
             continue
         if data:
             images.append(data)
-    return _message_texts(reply.message), images, bool(sources)
+    text = quote_text(reply)
+    return ([text] if text.strip() else []), images, bool(sources)
 
 
 def _reprioritize_protected_mentions(
@@ -390,7 +380,7 @@ async def extract_inputs(
     )
 
     has_actual_image = has_reply_image or any(segment.type == "image" for segment in msg.segments)
-    has_reply = event.reply is not None
+    has_reply = reply_message_id(event) is not None
     sender_avatar_url = _sender_avatar_url(ctx.bot, event.user_id)
 
     for segment in msg.segments:

@@ -7,7 +7,8 @@ import binascii
 
 import httpx
 
-from ...core import Event, BotClient, Capability, UnsupportedCapability
+from ...core import Event, BotClient, Capability
+from ...core.quote import RESOURCE_ERRORS, quoted_images, resolve_quote
 from ...utils.http import get_shared_async_client
 
 _MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024
@@ -17,20 +18,16 @@ async def image_sources(bot: BotClient, event: Event) -> list[str | bytes]:
     """返回当前消息与引用消息中的图片，按出现顺序去重。"""
     media = bot.capabilities.require(Capability.MEDIA)
     segments = [segment for segment in event.message.segments if segment.type == "image"]
-    if event.reply is not None:
-        try:
-            quoted = await bot.capabilities.require(Capability.REPLY).get_reply(event)
-        except UnsupportedCapability:
-            quoted = None
-        if quoted is not None:
-            segments.extend(segment for segment in quoted.message.segments if segment.type == "image")
     sources: list[str | bytes] = []
     for segment in segments:
         try:
             source = await media.resolve_media(segment)
-        except UnsupportedCapability:
+        except RESOURCE_ERRORS:
             continue
         if isinstance(source, (str, bytes)) and source and source not in sources:
+            sources.append(source)
+    for source in await quoted_images(bot, await resolve_quote(bot, event)):
+        if source not in sources:
             sources.append(source)
     return sources
 

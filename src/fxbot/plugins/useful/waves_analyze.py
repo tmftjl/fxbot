@@ -14,6 +14,7 @@ from loguru import logger
 from .media import image_sources, fetch_image_bytes
 from ...core import Message, HandlerContext, MessageSegment
 from .config import cfg_waves_analyze
+from ...core.quote import reply_message_id
 from ...utils.http import get_shared_async_client
 from ...core.plugin import on_regex
 
@@ -184,8 +185,8 @@ async def _handle_waves_analyze(context: HandlerContext) -> None:
 
     sources = await image_sources(context.bot, context.event)
     if not sources:
-        if context.event.reply is not None:
-            await context.finish("无法获取该引用图片，请引用最近20条消息内的图片")
+        if reply_message_id(context.event) is not None:
+            await context.finish("引用消息没有可读取的图片，请重新发送图片")
         await context.finish("未获取到图片，请发送带图片的消息或回复/引用带图消息")
 
     results = await asyncio.gather(

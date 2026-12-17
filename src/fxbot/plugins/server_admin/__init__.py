@@ -18,6 +18,7 @@ from .cc_service import (
     render_markdown_pngs,
 )
 from ...chat.media import load_images
+from ...core.quote import quote_text, quote_preview, resolve_quote, quote_snapshot
 from ...permission import is_superuser_event
 from ...core.plugin import PluginMetadata, on_regex
 from ...chat.message_adapter import image_sources_for_event
@@ -115,12 +116,6 @@ async def _handle_cc(context: HandlerContext) -> None:
         text = str(groups[0] or "").strip() if groups else ""
         key = session_key(context.event)
         lowered = text.lower()
-        sources = await image_sources_for_event(context.bot, context.event)
-        images = await load_images(sources) if sources else []
-        if not text and not images:
-            return
-        if not text:
-            lowered = ""
         if lowered in {"new", "reset"}:
             await context.send(await cc_manager.reset(key))
             return
@@ -174,10 +169,20 @@ async def _handle_cc(context: HandlerContext) -> None:
         if text.startswith("拒绝") or lowered in {"deny", "reject"}:
             await context.send(cc_manager.resolve(key, "reject_once"))
             return
+        quote = await resolve_quote(context.bot, context.event)
+        sources = await image_sources_for_event(context.bot, context.event, quote)
+        images = await load_images(sources) if sources else []
+        if not text and not images:
+            return
         application = getattr(getattr(context, "app_services", None), "application", None)
+        task = text
+        if quote is not None:
+            header = quote_preview({**quote_snapshot(quote), "text": ""})
+            body = quote_text(quote).strip()
+            task = f"{header}\n{body}\n\n[当前任务]\n{text}" if body else f"{header}\n\n[当前任务]\n{text}"
         started, message = await cc_manager.start(
             key,
-            text,
+            task,
             sender_for(context.bot, context.event),
             image_sender_for(context.bot, context.event),
             file_sender_for(context.bot, context.event),

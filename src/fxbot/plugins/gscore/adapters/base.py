@@ -22,6 +22,7 @@ from fxbot.core import (
     ApplicationServices,
     UnsupportedCapability,
 )
+from fxbot.core.quote import resolve_quote, reply_message_id, quote_image_segments
 from fxbot.core.errors import ActionFailed
 from fxbot.utils.paths import cache_dir
 from fxbot.permission.identity import is_superuser_event
@@ -316,7 +317,7 @@ class CoreAdapter(Adapter):
 
     async def _event_content(self, event: Event, bot: BotClient, reply_image: bool) -> list[WireMessage]:
         content: list[WireMessage] = []
-        if reply_image and event.reply is not None:
+        if reply_image and reply_message_id(event) is not None:
             content.extend(await self._reply_images(event, bot))
         message = event.original_message if event.original_message is not None else event.message
         stripped = False
@@ -357,17 +358,11 @@ class CoreAdapter(Adapter):
         return content
 
     async def _reply_images(self, event: Event, bot: BotClient) -> list[WireMessage]:
-        if Capability.REPLY not in bot.capabilities:
-            return []
-        try:
-            quoted = await bot.capabilities.require(Capability.REPLY).get_reply(event)
-        except (ActionFailed, UnsupportedCapability, TimeoutError, OSError, ValueError) as exc:
-            logger.debug("[gscore] 引用消息查询失败，忽略回复图片: {}", exc)
-            return []
+        quoted = await resolve_quote(bot, event)
         if quoted is None:
             return []
         images = []
-        for segment in quoted.message.segments:
+        for segment in quote_image_segments(quoted):
             if segment.type != "image":
                 continue
             reference = await self._wire_media(segment, bot)

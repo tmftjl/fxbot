@@ -21,6 +21,7 @@ from loguru import logger
 from ..core import Event, Message, Capability, SessionTarget, HandlerContext
 from ..config import ConfigManager
 from .processes import terminate_process
+from ..core.quote import reply_sender_id
 from ..utils.paths import data_dir, project_root
 from ..core.matcher import bind_matchers
 from ..core.commands import on_regex
@@ -414,8 +415,8 @@ def _split_targets(event: Event, text: str) -> tuple[list[str], str]:
         for segment in event.message.segments
         if segment.type == "mention" and segment.data.get("user_id") is not None
     ]
-    if event.reply is not None and event.reply.user_id:
-        targets.append(str(event.reply.user_id))
+    if sender_id := reply_sender_id(event):
+        targets.append(sender_id)
     targets.extend(re.findall(_TARGET_PATTERN, text))
     bot = str(event.bot_id)
     unique = [user for user in dict.fromkeys(targets) if user and user != bot]

@@ -15,6 +15,7 @@ from .codec import parse_event
 from ...core import ReplyTarget
 from .models import User
 from .recent import remember_event
+from ...core.quote import resolve_quote, mark_quote_failed
 
 GROUP_INFO_INTERVAL = 2.2
 """群信息按 30 QPM 限速查询，避免触发官方接口限流。"""
@@ -87,16 +88,17 @@ class QQEventStream:
                 return
             if event.is_message and event.reply is not None:
                 try:
-                    quoted = await self.client.get_reply(event)
-                    if quoted is not None:
-                        event = replace(
-                            event,
-                            reply=ReplyTarget(event.reply.message_id, quoted.sender_id, quoted.sender_name),
-                            to_me=event.to_me or quoted.sender_id == self.bot_user_id,
-                        )
+                    quoted = await resolve_quote(self.client, event)
                 except Exception:
-                    logger.opt(exception=True).warning("QQ 引用正文查询失败，继续分发当前消息")
-                    event = replace(event, reply=None)
+                    logger.opt(exception=True).warning("QQ 引用预取失败，继续分发当前消息")
+                    mark_quote_failed(self.client, event)
+                    quoted = None
+                if quoted is not None:
+                    event = replace(
+                        event,
+                        reply=ReplyTarget(event.reply.message_id, quoted.sender_id, quoted.sender_name),
+                        to_me=event.to_me or quoted.sender_id == self.bot_user_id,
+                    )
         remember_event(self.client, event)
         await self.application.router.dispatch(self.client, event)
         # 分发完成后再维护群目录，避免数据库 IO 改变事件处理顺序。

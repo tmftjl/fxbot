@@ -252,10 +252,10 @@ class NativeDeliveryTests(unittest.IsolatedAsyncioTestCase):
         bot = client()
         incoming = event(reply=ReplyTarget("20"))
         with (
-            patch.object(bot, "get_forward_ids", AsyncMock(side_effect=ValueError("bad response"))),
+            patch.object(bot, "get_reply", AsyncMock(side_effect=ValueError("bad response"))),
             patch.object(bot, "get_forward_messages", AsyncMock()) as read,
         ):
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(ToolError, "引用消息正文不可用"):
                 await view_forward_message_tool(ToolContext(), ToolRuntime(bot=bot, event=incoming), msg_id="20")
         read.assert_not_called()
 

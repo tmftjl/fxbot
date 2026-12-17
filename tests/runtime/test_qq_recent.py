@@ -66,6 +66,7 @@ class QQRecentReplyTests(unittest.IsolatedAsyncioTestCase):
         quoted = await self.bot.get_reply(event)
         self.assertEqual(quoted.message.plain_text(), "bot reply")
         self.assertEqual(quoted.sender_id, APP_ID)
+        self.assertEqual(quoted.message_id, "BOT_MSG")
 
     async def test_recent_incoming_message_resolves_quote_by_msg_index(self) -> None:
         source = payload("GROUP_MESSAGE_CREATE", content="original text")

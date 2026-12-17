@@ -13,7 +13,7 @@ from fxbot.core.plugins import PluginContext, load_plugins, discover_plugins
 from fxbot.core.application import Application
 
 from .db import init_database, close_database
-from .config import ConfigManager, SYSTEM_DEFAULTS, get_manager
+from .config import SYSTEM_DEFAULTS, ConfigManager, get_manager
 from .console import account, log_store, log_stream
 from .core.history import HistoryStore
 from .chat.lifecycle import ChatLifecycle
@@ -75,12 +75,12 @@ def create_runtime(settings: Settings) -> Runtime:
         # 同一进程只检查一次；只补缺失，不升级已装版本。冲突记录后继续装配。
         ensure_plugin_dependencies((definition.name for definition in plugins), plugins_dir())
         _dependencies_checked = True
-    application = Application()
     settings_state = SettingsState(settings)
     migrate_legacy_databases()
     drop_legacy_model_usage()
     bot_ops = BotOpsStore()
     history = HistoryStore()
+    application = Application(history=history)
     message_stats = MessageStats()
     application.add_send_observer(message_stats.record_send)
     application.add_send_recorder(history.record_send)

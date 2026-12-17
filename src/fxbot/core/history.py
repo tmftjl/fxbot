@@ -6,12 +6,13 @@ import json
 import time
 import asyncio
 import threading
+from io import BytesIO
+from copy import deepcopy
 from typing import Any
 from hashlib import sha256
 from pathlib import Path
 from collections import deque
-from dataclasses import field, dataclass, replace
-from io import BytesIO
+from dataclasses import field, replace, dataclass
 from urllib.parse import parse_qs, urlparse
 
 from loguru import logger
@@ -24,10 +25,12 @@ from .media import (
     cache_media_preview,
     prune_media_previews,
 )
+from .quote import forward_nodes, find_local_quote, reply_message_id, forward_node_message
 from .types import Event, Message, MessageSegment
-from .capabilities import Capability
 from .history_db import HistoryDatabase
 from ..utils.paths import data_dir, cache_dir
+from .capabilities import Capability
+from .history_payload import MEMORY_SECONDS
 
 HISTORY_NAME = "history.db"
 MESSAGES_PER_TARGET = 100
@@ -674,10 +677,10 @@ class HistoryStore:
         # 用时间戳做起点，进程重启后新消息 ID 仍大于旧 ID。
         self._sequence = max(int(time.time() * 1000), self._db.max_id())
         self._batch = threading.local()
+        self._pending_records: dict[int, tuple[tuple[str, str, str, str], dict[str, Any]]] = {}
 
     def _enrich_replies(self, key: tuple[str, str, str, str], items: list[dict[str, Any]]) -> None:
         """读取历史时补全引用原文，旧引用即使不在当前页也能显示文本。"""
-        history = self._db
         for item in items:
             reply = item.get("reply")
             if not isinstance(reply, dict):
@@ -697,7 +700,7 @@ class HistoryStore:
             message_id = str(reply.get("message_id") or "")
             if not index and not message_id:
                 continue
-            quoted = history.find_reply(key, message_id, index)
+            quoted = find_local_quote(self, key, message_id, index)
             if quoted is None:
                 continue
             reply["segments"] = [part for part in quoted.get("segments", []) if part.get("type") != "reply"]
@@ -756,7 +759,14 @@ class HistoryStore:
         after: int = 20,
     ) -> dict[str, Any] | None:
         """按消息 ID / 引用索引定位消息及上下文，供控制台引用跳转。"""
-        result = self._db.locate(key, message_id=message_id, index=index, before=before, after=after)
+        quoted = find_local_quote(self, key, message_id, index)
+        if quoted is None:
+            return None
+        result = self._db.locate(
+            key, message_id=str(quoted.get("message_id") or ""),
+            index="" if quoted.get("message_id") else str(quoted.get("msg_idx") or ""),
+            before=before, after=after
+        )
         if result is not None:
             self._enrich_replies(key, result["items"])
         return result
@@ -768,6 +778,18 @@ class HistoryStore:
         index: str = "",
     ) -> dict[str, Any] | None:
         """按消息 ID 或引用索引查找被引用消息，供插件补全引用文本。"""
+        if not message_id and not index:
+            return None
+        with self._lock:
+            pending = [item for item_key, item in self._pending_records.values() if item_key == key]
+            recent = [item for item in reversed(self._messages.get(key, ()))
+                      if item["created_at"] >= time.time() - MEMORY_SECONDS]
+            items = [*reversed(pending), *recent]
+            for field, value in (("message_id", message_id), ("msg_idx", index)):
+                if value:
+                    for item in items:
+                        if item.get(field) == value:
+                            return deepcopy(item)
         return self._db.find_reply(key, message_id, index)
 
     def remove(self, key: tuple[str, str, str, str]) -> None:
@@ -878,12 +900,13 @@ class HistoryStore:
             ):
                 try:
                     nodes = await asyncio.wait_for(
-                        bot.capabilities.require(Capability.FORWARD).get_forward_messages(part.data["id"]), 10,
+                        forward_nodes(bot, part), 10,
                     )
                 except Exception:
                     logger.opt(exception=True).warning("[History] 读取转发正文失败，保留转发 ID")
                 else:
-                    content = [{"content": node.get("segments", []), "name": node.get("name") or node.get("user_id")}
+                    content = [{"content": forward_node_message(node),
+                                "name": node.get("name") or node.get("user_id"), "user_id": node.get("user_id")}
                                for node in nodes]
                     part = MessageSegment("forward", {**part.data, "messages": content})
             parts.append(part)
@@ -901,15 +924,23 @@ class HistoryStore:
                         self._record_send_sync(item)
                 self._flush_batch()
             finally:
+                with self._lock:
+                    for _, item in self._batch.records:
+                        self._pending_records.pop(item["id"], None)
                 del self._batch.records
 
     def _flush_batch(self) -> None:
         records = self._batch.records
-        inserted = {item["id"] for item in self._db.append_many(records)}
-        for key, item in records:
-            if item["id"] in inserted:
-                self._publish(key, item)
-        records.clear()
+        try:
+            inserted = {item["id"] for item in self._db.append_many(records)}
+            for key, item in records:
+                if item["id"] in inserted:
+                    self._publish(key, item)
+        finally:
+            with self._lock:
+                for _, item in records:
+                    self._pending_records.pop(item["id"], None)
+            records.clear()
 
     async def _cleanup_loop(self) -> None:
         """定期清理到期富媒体缓存；文本归档不自动删除。"""
@@ -1085,7 +1116,7 @@ class HistoryStore:
     def _recent_items(self, key: tuple[str, str, str, str]) -> list[dict[str, Any]]:
         """按新到旧返回当前会话最近写入的内存消息快照。"""
         with self._lock:
-            pending = [item for item_key, item in getattr(self._batch, "records", []) if item_key == key]
+            pending = [item for item_key, item in self._pending_records.values() if item_key == key]
             buckets = [pending, self._messages.get(key)]
             return [item for bucket in buckets if bucket for item in reversed(bucket)]
 
@@ -1141,19 +1172,7 @@ class HistoryStore:
         message_id = str(reply.get("message_id") or "")
         if not index and not message_id:
             return None
-        with self._lock:
-            pending = [item for item_key, item in getattr(self._batch, "records", []) if item_key == key]
-            buckets = [pending, self._messages.get(key)]
-            for bucket in buckets:
-                if bucket is None:
-                    continue
-                for item in reversed(bucket):
-                    matched = (index and item.get("msg_idx") == index) or (
-                        message_id and item.get("message_id") == message_id
-                    )
-                    if matched:
-                        return item
-        return self._db.find_reply(key, message_id, index)
+        return find_local_quote(self, key, message_id, index)
 
     def _reply_from_cache(self, key: tuple[str, str, str, str], reply: Any) -> Any:
         """从同会话的近期缓存或持久历史补全引用摘要。"""
@@ -1201,12 +1220,15 @@ class HistoryStore:
         else:
             text, mentions, reply, forward = "", [], None, False
             ordered, media, images = [], [], 0
-        if reply is None and event.reply is not None:
-            reply = {"message_id": event.reply.message_id, "user_name": event.reply.user_name}
+        reference_id = reply_message_id(event)
+        if reference_id is not None:
+            reply = {**(reply or {}), "message_id": reference_id}
+            if event.reply is not None and event.reply.user_name:
+                reply["user_name"] = event.reply.user_name
         quoted = event.metadata.get("qq_reply")
         if isinstance(quoted, dict):
             reply = dict(reply or {})
-            reply.setdefault("message_id", event.reply.message_id if event.reply is not None else "")
+            reply.setdefault("message_id", reference_id or "")
             if quoted.get("msg_idx") is not None:
                 reply["index"] = str(quoted["msg_idx"])
             quote_text = _quote_text(quoted)
@@ -1337,10 +1359,17 @@ class HistoryStore:
                     "segments": list(segments or []),
                 }
             records = getattr(self._batch, "records", None)
+            with self._lock:
+                self._pending_records[item["id"]] = (key, item)
             if records is not None:
                 records.append((key, item))
-            elif self._db.append(key, item):
-                self._publish(key, item)
+            else:
+                try:
+                    if self._db.append(key, item):
+                        self._publish(key, item)
+                finally:
+                    with self._lock:
+                        self._pending_records.pop(item["id"], None)
 
     def _publish(self, key: tuple[str, str, str, str], item: dict[str, Any]) -> None:
         with self._lock:

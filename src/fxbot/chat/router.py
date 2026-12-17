@@ -21,6 +21,7 @@ from ..config import get_manager as get_config_manager
 from .service import chat_service, history_limit
 from .personas import effective_persona_name
 from .providers import provider_manager
+from ..core.quote import read_quote_snapshot
 from ..core.matcher import bind_matchers
 from .session_hooks import direct_reply_mode
 from .work_schedule import can_reply
@@ -34,7 +35,6 @@ from .message_adapter import (
     platform_for_bot,
     adapt_message_event,
     message_occurred_at,
-    read_quote_snapshot,
     cached_message_event,
     memory_image_sources,
     session_id_for_event,

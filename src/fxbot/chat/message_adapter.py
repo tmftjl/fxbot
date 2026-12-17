@@ -18,9 +18,15 @@ from .media import load_images, max_image_count
 from .types import MentionRef, ChatRequest, TriggerKind, InboundSegment
 from .voice import transcribe_event
 from ..utils.tz import now, to_naive_utc
-from ..utils.cache import cache
+from ..core.quote import (
+    quote_preview,
+    quoted_images,
+    resolve_quote,
+    quote_snapshot as _quote_snapshot,
+    reply_message_id,
+    read_quote_snapshot as read_quote_snapshot,
+)
 from .session_hooks import resolve_session_id
-from .message_context import quote_preview
 
 _RESOURCE_ERRORS = (UnsupportedCapability, ActionFailed, TimeoutError, OSError, httpx.HTTPError)
 _ADAPTATIONS = "_fxbot_chat_adaptations"
@@ -88,45 +94,13 @@ async def image_sources_for_event(
     """当前消息没有图片时才读取引用图片。"""
     entries = await _image_entries(bot, _segments(event))
     if not entries and reply is not None:
-        entries = await _image_entries(bot, reply.message.segments)
+        return (await quoted_images(bot, reply))[: max_image_count()]
     return list(dict.fromkeys(source for _, source, _ in entries))[: max_image_count()]
 
 
 async def memory_image_sources(bot: BotClient, event: Event) -> list[tuple[str, str | bytes]]:
     """仅登记当前消息原图，保留组件下标并排除表情。"""
     return [(path, source) for path, source, emoji in await _image_entries(bot, _segments(event)) if not emoji]
-
-
-def _quote_snapshot(reply: QuotedMessage | None) -> dict[str, str] | None:
-    if reply is None:
-        return None
-    return {
-        "message_id": reply.message_id,
-        "sender_id": reply.sender_id or "",
-        "sender_name": " ".join(reply.sender_name.split())[:32],
-        "text": " ".join(reply.message.plain_text().split())[:500],
-    }
-
-
-async def _reply_info(bot: BotClient, event: Event) -> QuotedMessage | None:
-    if event.reply is None or Capability.REPLY not in bot.capabilities:
-        return None
-    key = ("chat_reply_info", event.target.key(), event.reply.message_id)
-    saved = cache.get(key)
-    if saved is not None:
-        return saved["info"]
-    try:
-        info = await bot.capabilities.require(Capability.REPLY).get_reply(event)
-    except _RESOURCE_ERRORS:
-        logger.opt(exception=True).warning("[Chat] 引用消息暂不可读取")
-        return None
-    cache.set(key, {"info": info}, ttl=60)
-    return info
-
-
-async def read_quote_snapshot(bot: BotClient, event: Event) -> dict[str, str] | None:
-    """普通历史和 Focus 共用已验证的引用结果。"""
-    return _quote_snapshot(await _reply_info(bot, event))
 
 
 def mention_flags(bot: BotClient, event: Event) -> tuple[bool, bool]:
@@ -215,7 +189,7 @@ def event_identity(bot: BotClient, event: Event) -> MessageIdentity:
         session_id_for_event(bot, event),
         event.event_id,
         event.message_id,
-        event.reply.message_id if event.reply else None,
+        reply_message_id(event),
         dedupe_key,
         event.platform,
     )
@@ -250,7 +224,7 @@ async def _adapt_message_event(
     received_at = to_naive_utc(now())
     identity = event_identity(bot, event)
     group_id = event.target.target_id if event.is_group else None
-    reply = await _reply_info(bot, event) if include_quote else None
+    reply = await resolve_quote(bot, event) if include_quote else None
     mentions, voice_text, entries = await asyncio.gather(
         collect_mentions(bot, event, group_id, resolve_names=include_quote),
         transcribe_event(bot, event),
@@ -259,7 +233,7 @@ async def _adapt_message_event(
     memory_images = [(path, source) for path, source, emoji in entries if not emoji]
     image_entries = entries
     if not entries and reply is not None:
-        image_entries = await _image_entries(bot, reply.message.segments)
+        image_entries = [(str(i), source, False) for i, source in enumerate(await quoted_images(bot, reply))]
     sources = list(dict.fromkeys(source for _, source, _ in image_entries))[: max_image_count()]
     snapshot = _quote_snapshot(reply)
     return ChatRequest(

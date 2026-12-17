@@ -5,6 +5,7 @@ from __future__ import annotations
 from ...core import Event, Message, HandlerContext, MessageSegment
 from .config import is_enabled
 from .ui_schema import get_ui_schema
+from ...core.quote import reply_message_id
 from ...core.plugin import PluginMetadata, on_message
 
 __plugin_extensions__ = {"console.config": get_ui_schema}
@@ -25,16 +26,6 @@ repeat_message = on_message(
 )
 
 
-def _reply_id(event: Event) -> str | None:
-    """OneBot11 的引用在消息段里，QQ 只在 event.reply 上，两处都取。"""
-    for segment in event.message.segments:
-        if segment.type == "reply" and segment.data.get("message_id"):
-            return str(segment.data["message_id"])
-    if event.reply is not None and event.reply.message_id:
-        return str(event.reply.message_id)
-    return None
-
-
 def echo_of(event: Event) -> Message | None:
     """保留文字、图片、@ 和引用回复；@全体与其他消息段不复读。"""
     content: list[MessageSegment] = []
@@ -53,7 +44,7 @@ def echo_of(event: Event) -> Message | None:
                 content.append(MessageSegment.image(source))
     if not content:
         return None
-    reply_id = _reply_id(event)
+    reply_id = reply_message_id(event)
     if reply_id is not None:
         content.insert(0, MessageSegment.reply(reply_id))
     return Message(content)

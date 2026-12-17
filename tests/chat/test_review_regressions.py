@@ -267,7 +267,7 @@ class ReviewRegressions(unittest.IsolatedAsyncioTestCase):
         bot = SimpleNamespace(platform="test", bot_id="bot")
         incoming = event()
         with (
-            patch.object(message_adapter, "_reply_info", AsyncMock(return_value=None)),
+            patch.object(message_adapter, "resolve_quote", AsyncMock(return_value=None)),
             patch.object(message_adapter, "_image_entries", AsyncMock(return_value=[])) as images,
             patch.object(message_adapter, "transcribe_event", AsyncMock(return_value="voice")) as voice,
             patch.object(message_adapter, "collect_mentions", AsyncMock(return_value=[])),
@@ -306,7 +306,7 @@ class ReviewRegressions(unittest.IsolatedAsyncioTestCase):
             patch.object(router.normal_scheduler, "submit", AsyncMock()) as submit,
             patch.object(self.service, "record_group_message", AsyncMock()) as record,
             patch.object(router, "transcribe_event", AsyncMock()) as extra_voice,
-            patch.object(message_adapter, "_reply_info", AsyncMock(return_value=None)),
+            patch.object(message_adapter, "resolve_quote", AsyncMock(return_value=None)),
             patch.object(message_adapter, "collect_mentions", AsyncMock(return_value=[])),
             patch.object(message_adapter, "_image_entries", AsyncMock(return_value=[("1", "raw", False)])) as images,
             patch.object(message_adapter, "transcribe_event", AsyncMock(return_value="voice")) as voice,

@@ -33,6 +33,7 @@ from .models import Message as GuildMessage
 from .recent import recent_reply, remember_sent, cached_message as cached_item_message
 from .actions import QQ_API, QQActions
 from .message import markdown
+from ...core.quote import find_local_quote
 from ...core.context import current_event_context
 
 _FILE_TYPES: dict[str, Literal[1, 2, 3, 4]] = {"image": 1, "video": 2, "audio": 3, "voice": 3, "file": 4}
@@ -226,7 +227,9 @@ class QQClient:
                     sent += 1
             except Exception as error:
                 if sent:
-                    raise RuntimeError(f"已有 {sent} 条内容提交成功，其余内容结果未知，请核对历史，勿直接重发") from error
+                    raise RuntimeError(
+                        f"已有 {sent} 条内容提交成功，其余内容结果未知，请核对历史，勿直接重发"
+                    ) from error
                 raise
             return result
         content, advanced = [], {}
@@ -404,7 +407,7 @@ class QQClient:
             return None
         key = (self.platform, self.bot_id, event.target.kind, event.target.target_id)
         try:
-            return await asyncio.to_thread(self._history.find_reply, key, message_id, index or message_id)
+            return await asyncio.to_thread(find_local_quote, self._history, key, message_id, index or message_id)
         except Exception:
             logger.opt(exception=True).debug("[QQ] 引用历史查询失败")
             return None
@@ -450,7 +453,7 @@ class QQClient:
                 message.segments.extend(part for part in cached_message.segments if part.type == "image")
             sender = sender or cached.get("sender_id") or None
             name = name or str(cached.get("sender_name") or "")
-        message_id = event.reply.message_id
+        message_id = str(cached.get("id") or "") if cached is not None else event.reply.message_id
         item = await self._history_reply(event)
         if item is not None:
             message_id = str(item.get("message_id") or message_id or "")

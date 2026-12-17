@@ -802,6 +802,9 @@ class QQWebhookQueueTests(unittest.IsolatedAsyncioTestCase):
 
         async def capture(context):
             seen.append(context.event.reply)
+            from fxbot.core.quote import resolve_quote
+
+            self.assertIsNone(await resolve_quote(context.bot, context.event))
 
         self.app.router.message("quote-failure", capture)
         self.connection.events.bot_user_id = "BOT_USER"
@@ -810,7 +813,26 @@ class QQWebhookQueueTests(unittest.IsolatedAsyncioTestCase):
         frame["d"]["message_reference"] = {"message_id": "quoted"}
         self.connection.receive(frame)
         await self.drain()
-        self.assertEqual(seen, [None])
+        self.assertEqual([reply.message_id for reply in seen], ["quoted"])
+        self.assertEqual(self.connection.api.request.await_count, 1)
+
+    async def test_unexpected_quote_error_does_not_drop_event_or_retry(self):
+        from fxbot.core.quote import resolve_quote
+
+        seen = []
+
+        async def capture(context):
+            seen.append(context.event.reply.message_id)
+            self.assertIsNone(await resolve_quote(context.bot, context.event))
+
+        self.app.router.message("quote-unexpected", capture)
+        self.connection.events.bot_user_id = "BOT_USER"
+        self.connection.api.request = AsyncMock(side_effect=KeyError("bad reply"))
+        frame = payload("MESSAGE_CREATE", content="reply")
+        frame["d"]["message_reference"] = {"message_id": "quoted"}
+        self.connection.receive(frame)
+        await self.drain()
+        self.assertEqual(seen, ["quoted"])
         self.assertEqual(self.connection.api.request.await_count, 1)
 
     async def asyncSetUp(self):

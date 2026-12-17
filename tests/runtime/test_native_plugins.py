@@ -17,8 +17,8 @@ from fxbot.core import (
     Event,
     Router,
     Message,
-    Capability,
     ReplyTarget,
+    QuotedMessage,
     SessionTarget,
     HandlerContext,
     MessageSegment,
@@ -32,12 +32,12 @@ from fxbot.core.application import Application
 from fxbot.platforms.onebot11 import OneBot11Client, parse_event
 from fxbot.plugins.video_parser import matcher as video
 from tests.migration.test_onebot11 import payload
+from fxbot.permission.authorization import Authorizer
 from fxbot.plugins.entertain.config import validate_config as validate_entertain
 from fxbot.plugins.entertain.napcat import Likes
 from fxbot.plugins.entertain.welcome import Welcome
 from fxbot.plugins.video_parser.types import VideoResult
 from fxbot.plugins.group_admin.service import GroupAdminService
-from fxbot.permission.authorization import Authorizer
 from fxbot.plugins.video_parser.config import validate_config as validate_video
 from fxbot.plugins.video_parser.sender import _summary, send_image_result, send_video_result
 from fxbot.plugins.entertain.musicshare import Song, Music
@@ -279,10 +279,10 @@ class NativePluginTests(unittest.IsolatedAsyncioTestCase):
         await self.app.start()
         self.app.register(self.bot, close=AsyncMock())
         self.bot.get_reply = AsyncMock(
-            return_value=SimpleNamespace(
+            return_value=QuotedMessage(
                 message_id="12345",
                 sender_id="400",
-                user_name="目标",
+                sender_name="目标",
                 message=Message.text("原消息"),
             )
         )
@@ -1128,8 +1128,8 @@ class NativePluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("状态：直播中" in str(params) for _, params in self.calls))
 
     async def test_video_sender_reports_quota_failure_with_source_link(self):
-        from fxbot.core.capabilities import Capabilities
         from fxbot.core.errors import ActionFailed
+        from fxbot.core.capabilities import Capabilities
 
         class QuotaError(ActionFailed):
             def __init__(self) -> None:
@@ -1156,8 +1156,8 @@ class NativePluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("https://www.bilibili.com/video/BV1xx", fallback)
 
     async def test_video_sender_keeps_non_quota_failures(self):
-        from fxbot.core.capabilities import Capabilities
         from fxbot.core.errors import ActionFailed
+        from fxbot.core.capabilities import Capabilities
 
         path = self.root / "video.mp4"
         path.write_bytes(b"fake-video")

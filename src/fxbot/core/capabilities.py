@@ -21,6 +21,12 @@ class ReplyReader(Protocol):
     async def get_reply(self, event: Event) -> QuotedMessage | None: ...
 
 
+class LocalQuoteReader(Protocol):
+    def find_reply(
+        self, key: tuple[str, str, str, str], message_id: str = "", index: str = ""
+    ) -> dict[str, Any] | None: ...
+
+
 class MediaResolver(Protocol):
     async def resolve_media(self, segment: MessageSegment) -> str | bytes: ...
 
@@ -108,6 +114,7 @@ class CapabilityKey(Generic[T]):
 
 class Capability:
     REPLY = CapabilityKey[ReplyReader]("reply")
+    LOCAL_QUOTES = CapabilityKey[LocalQuoteReader]("local_quotes")
     MEDIA = CapabilityKey[MediaResolver]("media")
     # 平台接受远程 HTTP(S) 媒体来源并由平台侧代下；缺省时应由插件先下载。
     MEDIA_URL = CapabilityKey[bool]("media_url")

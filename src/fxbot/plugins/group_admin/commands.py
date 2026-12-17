@@ -8,6 +8,7 @@ from loguru import logger
 
 from ...core import Capability, HandlerContext, UnsupportedCapability
 from .service import GroupAdminService
+from ...core.quote import resolve_quote, reply_message_id
 from ...core.errors import ActionFailed
 from ...core.plugin import on_regex
 
@@ -130,9 +131,9 @@ class GroupCommands:
             users = [""]
         message_id = ""
         if action in {"recall_msg", "set_essence", "unset_essence"}:
-            if event.reply is None:
+            if reply_message_id(event) is None:
                 await context.finish("请引用需要操作的消息")
-            reply = await bot.capabilities.require(Capability.REPLY).get_reply(event)
+            reply = await resolve_quote(bot, event)
             if reply is None or not reply.message_id:
                 await context.finish("无法确认引用消息身份，未执行")
             # 消息级操作只需要消息 ID；发送者可能只存在于历史里。

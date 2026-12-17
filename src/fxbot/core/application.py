@@ -11,8 +11,9 @@ from collections.abc import Callable, Awaitable, Coroutine
 
 from loguru import logger
 
-from .types import Message, MessageSegment, BotClient, SessionTarget
+from .types import Message, BotClient, SessionTarget, MessageSegment
 from .router import Router
+from .capabilities import Capability, LocalQuoteReader
 
 Hook = Callable[[], Awaitable[None]]
 SendObserver = Callable[[BotClient, SessionTarget], Awaitable[None]]
@@ -44,9 +45,10 @@ class _Connection:
 class Application:
     """通过资源栈管理单个应用实例，不使用全局宿主。"""
 
-    def __init__(self, router: Router | None = None) -> None:
+    def __init__(self, router: Router | None = None, *, history: LocalQuoteReader | None = None) -> None:
         """建立实例私有的生命周期、任务和连接注册表。"""
         self.router = router if router is not None else Router()
+        self.history = history
         self._state = ApplicationState.NEW
         self._lock = asyncio.Lock()
         self._starters: list[tuple[Hook, Hook]] = []
@@ -103,6 +105,8 @@ class Application:
         key = (bot.platform, bot.bot_id)
         if key in self._connections:
             raise DuplicateBotError("Bot 已连接")
+        if self.history is not None and Capability.LOCAL_QUOTES not in bot.capabilities:
+            bot.capabilities = bot.capabilities.provide(Capability.LOCAL_QUOTES, self.history)
         bot.message_transform = lambda target, message: self._prepare_message(bot, target, message)
         self._connections[key] = _Connection(bot, close)
         if self._send_observers or self._send_recorders:

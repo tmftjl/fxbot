@@ -8,6 +8,7 @@ from datetime import datetime
 
 from .types import speaker_label
 from ..utils.tz import now, as_shanghai, to_naive_utc
+from ..core.quote import quote_preview as quote_preview
 from .group_identity import ROLE_LABELS
 
 
@@ -32,17 +33,6 @@ def message_metadata(
         "_quote_snapshot": dict(quote_snapshot) if quote_snapshot else None,
         "_at_bot": at_bot,
     }
-
-
-def quote_preview(snapshot: dict[str, str] | None) -> str:
-    """限长展示引用作者和原文，不把引用变成独立的新发言。"""
-    if not snapshot:
-        return ""
-    name = " ".join(str(snapshot.get("sender_name") or "").split())[:32]
-    sender_id = " ".join(str(snapshot.get("sender_id") or "").split())[:128]
-    speaker = f"{name}({sender_id})" if name and sender_id else name or sender_id or "来源未知"
-    text = " ".join(str(snapshot.get("text") or "").split())[:500]
-    return f"[引用 {speaker}] {text}".rstrip()
 
 
 def render_message(message: dict[str, Any], *, bot_name: str = "") -> dict[str, Any]:

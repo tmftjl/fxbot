@@ -25,12 +25,13 @@ from fastapi.responses import FileResponse
 from ..auth import sse_auth, bearer_auth, get_console_token
 from ...core import Message, Capability, SessionTarget, MessageSegment
 from ...core.media import touch, dimensions, media_preview
+from ...core.quote import MAX_FORWARD_NODES, forward_nodes, forward_node_message
 from ...core.types import UnsupportedCapability
-from ...core.history import serialize_segments
-from ...core.errors import BotOffline, ActionFailed
 from ...utils.http import ResponseTooLargeError, ensure_public_http_url, get_bytes_with_browser_fallback
+from ...core.errors import BotOffline, ActionFailed
 from ...utils.paths import cache_dir
 from ..dependencies import runtime_for
+from ...core.history import serialize_segments
 
 router = APIRouter(prefix="/botops", tags=["fxbot-botops"], dependencies=[Depends(bearer_auth)])
 # 图片由 img 标签直接加载，不能带 Authorization 头，单独用查询参数令牌鉴权。
@@ -655,7 +656,7 @@ async def read_forward(request: Request, platform: str, bot_id: str, forward_id:
         raise HTTPException(status_code=409, detail="当前平台不支持展开合并转发")
     try:
         nodes = await asyncio.wait_for(
-            bot.capabilities.require(Capability.FORWARD).get_forward_messages(forward_id.strip()),
+            forward_nodes(bot, MessageSegment("forward", {"id": forward_id.strip()})),
             timeout=15,
         )
     except UnsupportedCapability:
@@ -665,8 +666,8 @@ async def read_forward(request: Request, platform: str, bot_id: str, forward_id:
         raise HTTPException(status_code=502, detail="读取合并转发失败") from error
     token = get_console_token()
     result = []
-    for node in nodes:
-        parts = [MessageSegment(part["type"], part["data"]) for part in node.get("segments", [])]
+    for node in nodes[:MAX_FORWARD_NODES]:
+        parts = forward_node_message(node).segments
         result.append({**node, "segments": [_client_segment(part, token) for part in serialize_segments(parts)]})
     return {"nodes": result}
 
