@@ -1045,7 +1045,8 @@ async def botops_ws(websocket: WebSocket, token: str = "") -> None:
                         None,
                     )
                     # 先订阅再查询，查询期间产生的事件由队列补齐，客户端按 ID 去重。
-                    recent = await asyncio.to_thread(store.changes, subscription, cursor, 101) if cursor else []
+                    # 游标为 0 也要补查，覆盖空会话历史加载完成到订阅建立之间的消息。
+                    recent = await asyncio.to_thread(store.changes, subscription, cursor, 101)
                     recent_items = recent[:100]
                     mention_names = await _resolve_mention_names(bot, kind, target_id, recent_items)
                     identity = {"platform": platform, "bot_id": bot_id, "kind": kind,
