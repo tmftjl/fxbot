@@ -10,7 +10,7 @@ import importlib
 from types import SimpleNamespace
 from pathlib import Path
 from datetime import datetime, timezone
-from contextlib import ExitStack, asynccontextmanager
+from contextlib import ExitStack, suppress, asynccontextmanager
 from unittest.mock import Mock, AsyncMock, patch
 
 import fxbot.plugins.server_admin as plugin
@@ -1063,6 +1063,192 @@ class CcApiEngineTests(unittest.IsolatedAsyncioTestCase):
             for job in list(cc_api.executor.jobs.values()):
                 if job.session_id == "probe-confirm|api":
                     cc_api.executor.jobs.pop(job.id, None)
+
+class ClaudeCodeExecutorAlignmentTests(unittest.IsolatedAsyncioTestCase):
+    def test_timeout_resolution_matches_claude_code_limits(self):
+        self.assertEqual(executor.resolve_timeout_ms(None, background=False), 120_000)
+        self.assertEqual(executor.resolve_timeout_ms(0, background=False), 120_000)
+        self.assertEqual(executor.resolve_timeout_ms(999_999, background=False), 600_000)
+        self.assertEqual(executor.resolve_timeout_ms("bad", background=False), 120_000)
+        self.assertEqual(executor.resolve_timeout_ms(None, background=True), 1_800_000)
+        self.assertEqual(executor.resolve_timeout_ms(9_999_999, background=True), 7_200_000)
+
+    async def test_foreground_wait_returns_result_when_done(self):
+        class FakeJob:
+            id = "j1"
+            background = False
+            foreground_timeout_ms = 5000
+            notify = False
+            status = "running"
+
+            def __init__(self):
+                self.task = asyncio.create_task(asyncio.sleep(0.02))
+
+            def result(self):
+                return {"job_id": "j1", "status": "completed", "output": "ok"}
+
+        job = FakeJob()
+        session = cc_api.CcApiSession("probe|api", Path("."), "api")
+        result = await session._wait_foreground(job)
+        self.assertEqual(result["status"], "completed")
+        self.assertFalse(job.notify)
+
+    async def test_foreground_timeout_moves_command_to_background(self):
+        class FakeJob:
+            id = "j2"
+            background = False
+            foreground_timeout_ms = 10
+            notify = False
+            status = "running"
+            command = "sleep 10"
+            cwd = "/tmp"
+
+            def __init__(self):
+                self.task = asyncio.create_task(asyncio.sleep(10))
+
+            def result(self):
+                return {
+                    "job_id": "j2",
+                    "status": "running",
+                    "command": "sleep 10",
+                    "cwd": "/tmp",
+                    "output": "",
+                    "truncated": False,
+                    "returncode": None,
+                }
+
+        job = FakeJob()
+        session = cc_api.CcApiSession("probe|api", Path("."), "api")
+        with patch.object(cc_api.executor, "mark_backgrounded", return_value=True) as marked:
+            result = await session._wait_foreground(job)
+        marked.assert_called_once_with("j2", 10)
+        self.assertTrue(job.notify)
+        self.assertEqual(result["background_task_id"], "j2")
+        self.assertEqual(result["timed_out_after_ms"], 10)
+        self.assertEqual(result["status"], "running")
+        self.assertIn("自动转入后台", result["message"])
+        job.task.cancel()
+        with suppress(asyncio.CancelledError):
+            await job.task
+
+    async def test_background_notification_runs_model_turn(self):
+        from fxbot.chat.providers import LLMResponse
+
+        class FakeJob:
+            id = "bg-1"
+            status = "completed"
+            command = "echo hi"
+            cwd = "/tmp"
+
+            def result(self):
+                return {
+                    "job_id": "bg-1",
+                    "status": "completed",
+                    "command": "echo hi",
+                    "cwd": "/tmp",
+                    "output": "hi\n",
+                    "truncated": False,
+                    "returncode": 0,
+                }
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "api_history.json"
+            texts: list[str] = []
+
+            async def send_text(text: str) -> None:
+                texts.append(text)
+
+            session = cc_api.CcApiSession("probe|api", Path(directory), "api")
+            session.attach(send_text, image=AsyncMock())
+            session._application = Application()
+            session._authorize = lambda: True
+
+            async def fake_call(messages):
+                response = LLMResponse(content="收到后台结果")
+                await session._append_text(response.content)
+                return response
+
+            with (
+                patch.object(cc_store, "_history_path", return_value=path),
+                patch.object(cc_api, "cc_api_configured", return_value=True),
+                patch.object(cc_api, "cc_output_format", return_value="text"),
+                patch.object(cc_service, "cc_output_format", return_value="text"),
+                patch.object(cc_api, "cc_show_thinking", return_value=False),
+                patch.object(cc_api, "cc_tool_display", return_value="off"),
+                patch.object(cc_api.executor, "pending", return_value=None),
+                patch.object(session, "_call_api", side_effect=fake_call),
+            ):
+                await session.run_background_notification(FakeJob())
+                await session.close(drop_native=False)
+                history = cc_store.get_history("probe|api")
+            self.assertTrue(history[0]["content"].startswith("[后台任务完成通知]"))
+            self.assertIn("hi", history[0]["content"])
+            self.assertEqual(history[-1]["content"], "收到后台结果")
+            self.assertIn("收到后台结果", "\n".join(texts))
+
+    async def test_manager_notify_background_wakes_drain(self):
+        manager = cc_service.CcManager()
+
+        class FakeSession:
+            key = "probe|api"
+            busy = False
+            engine = "api"
+            _sender = staticmethod(lambda text: None)
+
+            def __init__(self):
+                self.called = None
+
+            async def run_background_notification(self, job):
+                self.called = job
+
+        session = FakeSession()
+        manager._sessions["probe|api"] = session
+        job = SimpleNamespace(command="sleep 1")
+        manager.notify_background(session, job)
+        await asyncio.sleep(0.05)
+        self.assertEqual(session.called, job)
+
+    async def test_server_exec_background_returns_task_id_immediately(self):
+        class FakeJob:
+            id = "bg-2"
+            background = True
+            notify = True
+            status = "running"
+            command = "sleep 100"
+            cwd = "/tmp"
+
+            def result(self):
+                return {
+                    "job_id": "bg-2",
+                    "status": "running",
+                    "command": "sleep 100",
+                    "cwd": "/tmp",
+                    "output": "",
+                    "truncated": False,
+                    "returncode": None,
+                }
+
+        job = FakeJob()
+        session = cc_api.CcApiSession("probe|api", Path("."), "api")
+        session._application = Application()
+        session._authorize = lambda: True
+        session._current_text = "跑个后台任务"
+        with (
+            patch.object(cc_api, "blocked_reason", return_value=""),
+            patch.object(cc_api, "audit"),
+            patch.object(
+                cc_api,
+                "decide_command",
+                AsyncMock(return_value=SimpleNamespace(action="allow", source="rule", reason="", auto_run=True)),
+            ),
+            patch.object(cc_api.executor, "submit", return_value=job.result()),
+            patch.object(cc_api.executor, "jobs", {"bg-2": job}),
+        ):
+            result = await session._tool_server_exec({"command": "sleep 100", "run_in_background": True})
+        self.assertTrue(job.notify)
+        self.assertEqual(result["background_task_id"], "bg-2")
+        self.assertIn("后台运行", result["message"])
+
 
 class ExecutorRunTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):

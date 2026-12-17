@@ -878,13 +878,26 @@ class CcManager:
     def existing(self, key: str) -> CcSession | None:
         return self._sessions.get(self._session_key(key))
 
+    @staticmethod
+    def _has_active_jobs(skey: str) -> bool:
+        """该会话是否还有待确认或运行中的 shell 任务（后台任务不应被空闲回收）。"""
+        from .executor import executor as command_executor
+
+        return any(
+            job.session_id == skey and job.status in {"pending", "running"}
+            for job in command_executor.jobs.values()
+        )
+
     async def _ensure_capacity(self, keep_key: str) -> None:
         """超过会话上限时回收最久未活动的空闲会话。"""
         while len(self._sessions) >= MAX_SESSIONS:
             candidates = [
                 (session.last_active, key)
                 for key, session in self._sessions.items()
-                if key != keep_key and not session.busy and not session._pendings
+                if key != keep_key
+                and not session.busy
+                and not session._pendings
+                and not self._has_active_jobs(key)
             ]
             if not candidates:
                 return
@@ -937,10 +950,20 @@ class CcManager:
         queue = self._queues.get(skey)
         try:
             while queue:
-                text, images, sender, image, file, application, authorize = queue.popleft()
+                item = queue.popleft()
                 session = self._sessions.get(skey)
                 if session is None:
                     continue
+                if len(item) == 8:
+                    job = item[7]
+                    try:
+                        await session.run_background_notification(job)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.opt(exception=True).warning("[ServerAdmin] 后台任务通知失败")
+                    continue
+                text, images, sender, image, file, application, authorize = item
                 session.attach(sender, image=image, file=file)
                 session._application = application
                 session._authorize = authorize
@@ -953,6 +976,21 @@ class CcManager:
         finally:
             if self._drains.get(skey) is asyncio.current_task():
                 self._drains.pop(skey, None)
+
+    def notify_background(self, session: CcSession, job: Any) -> None:
+        """把后台任务完成事件放进会话队列；空闲时立即唤醒队列串行处理。"""
+        skey = session.key
+        if self._sessions.get(skey) is not session:
+            return
+        if not hasattr(session, "run_background_notification") or getattr(session, "_sender", None) is None:
+            return
+        queue = self._queues.setdefault(skey, deque())
+        preview = f"[后台任务] {job.command}"[:40]
+        queue.append((preview, None, None, None, None, None, None, job))
+        draining = self._drains.get(skey)
+        if session.busy or (draining is not None and not draining.done()):
+            return
+        self._drains[skey] = asyncio.create_task(self._drain(skey), name=f"cc-bg-{skey}")
 
     def queue_info(self, key: str) -> str:
         """列出当前引擎的排队任务。"""
@@ -1035,7 +1073,9 @@ class CcManager:
         skey = self._session_key(key)
         session = self._sessions.get(skey)
         draining = self._drains.get(skey)
-        if session is not None and (session.busy or session._pendings or self._queues.get(skey)):
+        if session is not None and (
+            session.busy or session._pendings or self._queues.get(skey) or self._has_active_jobs(skey)
+        ):
             return "还有任务在跑或排队，先 cc stop 再切换引擎。"
         if draining is not None and not draining.done():
             return "还有任务在跑，先 cc stop 再切换引擎。"
@@ -1147,7 +1187,14 @@ class CcManager:
             state = "空闲"
         queue_len = len(self._queues.get(skey) or ())
         if session.engine == "api":
+            from .executor import executor as command_executor
+
             cfg = cc_api_config()
+            active = sum(
+                1
+                for job in command_executor.jobs.values()
+                if job.session_id == skey and job.status in {"pending", "running"}
+            )
             lines = [
                 f"引擎：{session.engine}",
                 f"状态：{state}",
@@ -1155,6 +1202,7 @@ class CcManager:
                 f"工作目录：{session.workdir}",
                 f"接口：{cfg['cc_api_model'] or '未配置模型'} @ {cfg['cc_api_base_url']}",
                 f"历史：{session.history_size()} 条",
+                f"后台任务：{active}",
                 f"空闲回收保留上下文：{'开' if cc_keep_context() else '关'}",
             ]
             return "\n".join(lines)
@@ -1177,6 +1225,8 @@ class CcManager:
                 now = time.monotonic()
                 for skey, session in list(self._sessions.items()):
                     if session.busy or session._pendings or self._queues.get(skey):
+                        continue
+                    if self._has_active_jobs(skey):
                         continue
                     if now - session.last_active < limit:
                         continue

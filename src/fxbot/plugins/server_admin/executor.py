@@ -21,9 +21,14 @@ from ...utils.paths import data_dir
 from ...core.application import Application, ApplicationState
 
 COMMAND_TIMEOUT = 60.0
+FOREGROUND_DEFAULT_TIMEOUT_MS = 120_000
+FOREGROUND_MAX_TIMEOUT_MS = 600_000
+BACKGROUND_DEFAULT_TIMEOUT_MS = 1_800_000
+BACKGROUND_MAX_TIMEOUT_MS = 7_200_000
 CONFIRM_TTL = 120.0
 OUTPUT_LIMIT = 4000
 MAX_COMMAND_CHARS = 12000
+MAX_ACTIVE_COMMANDS = 8
 _METACHARS = re.compile(r"[\n\r;&|><`$()%{}]")
 _CONFIRM_REPLIES = frozenset({"确认", "确认执行", "同意执行", "执行", "跑吧", "行", "yes", "confirm"})
 _PERMANENT_REPLIES = frozenset(
@@ -40,6 +45,21 @@ _PERMANENT_REPLIES = frozenset(
         "always allow",
     }
 )
+
+
+def resolve_timeout_ms(value: int | None, *, background: bool) -> int:
+    """按 Claude Code 的 Bash 规则归一化超时：非法值取默认，超过上限截断。"""
+    default = BACKGROUND_DEFAULT_TIMEOUT_MS if background else FOREGROUND_DEFAULT_TIMEOUT_MS
+    maximum = BACKGROUND_MAX_TIMEOUT_MS if background else FOREGROUND_MAX_TIMEOUT_MS
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return default
+    if number <= 0:
+        return default
+    return min(number, maximum)
 
 
 def is_permanent_reply(reply: str) -> bool:
@@ -91,10 +111,16 @@ class Command:
     truncated: bool = False
     returncode: int | None = None
     task: asyncio.Task | None = field(default=None, repr=False)
+    background: bool = False
+    foreground_timeout_ms: int = FOREGROUND_DEFAULT_TIMEOUT_MS
+    limit_seconds: float | None = None
+    timed_out_after_ms: int | None = None
+    notify: bool = False
+    on_finish: Callable[["Command"], None] | None = field(default=None, repr=False)
 
     def result(self) -> dict:
         """返回有界输出，不把执行上下文或权限闭包交给模型。"""
-        return {
+        data = {
             "job_id": self.id,
             "status": self.status,
             "command": self.command,
@@ -103,10 +129,16 @@ class Command:
             "truncated": self.truncated,
             "returncode": self.returncode,
         }
+        if self.background or self.timed_out_after_ms is not None:
+            data["background"] = True
+            data["background_task_id"] = self.id
+        if self.timed_out_after_ms is not None:
+            data["timed_out_after_ms"] = self.timed_out_after_ms
+        return data
 
 
 class CommandExecutor:
-    """一个服务器会话只允许一条待确认或运行命令，全进程至多四条。"""
+    """按会话管理 shell 任务：默认前台阻塞等待，支持超时转后台和显式后台任务。"""
 
     def __init__(self) -> None:
         self.jobs: dict[str, Command] = {}
@@ -135,6 +167,9 @@ class CommandExecutor:
         *,
         application: Application,
         auto_run: bool | None = None,
+        timeout_ms: int | None = None,
+        background: bool = False,
+        on_finish: Callable[[Command], None] | None = None,
     ) -> dict:
         """保存确切命令后返回确认请求或启动任务，启动前再次校验权限。
 
@@ -151,10 +186,33 @@ class CommandExecutor:
         if not directory.is_dir():
             raise ValueError("工作目录无效")
         active = [job for job in self.jobs.values() if job.status in {"pending", "running"}]
-        if any(job.session_id == session_id for job in active) or len(active) >= 4:
-            raise ValueError("已有待确认或运行中的任务，请先查询、确认或取消")
-        job = Command(session_id, command, str(directory), authorize, application)
-        audit("submitted", session_id, job_id=job.id, command=command, cwd=str(directory))
+        if any(job.session_id == session_id and job.status == "pending" for job in active):
+            raise ValueError("已有待确认的命令，请先确认或取消")
+        if len(active) >= MAX_ACTIVE_COMMANDS:
+            raise ValueError("运行中的任务过多，请先等待或停止部分任务")
+        foreground_timeout = resolve_timeout_ms(timeout_ms, background=False)
+        background_timeout = resolve_timeout_ms(timeout_ms, background=True)
+        job = Command(
+            session_id,
+            command,
+            str(directory),
+            authorize,
+            application,
+            background=background,
+            foreground_timeout_ms=0 if background else foreground_timeout,
+            limit_seconds=(background_timeout if background else BACKGROUND_DEFAULT_TIMEOUT_MS) / 1000,
+            notify=background,
+            on_finish=on_finish,
+        )
+        audit(
+            "submitted",
+            session_id,
+            job_id=job.id,
+            command=command,
+            cwd=str(directory),
+            background=background,
+            timeout_ms=background_timeout if background else foreground_timeout,
+        )
         self.jobs[job.id] = job
         if auto_run is None:
             auto_run = auto_run_all or not needs_confirmation(command, allow)
@@ -218,12 +276,26 @@ class CommandExecutor:
             raise PermissionError("执行权限不足")
         return job.result()
 
+    def mark_backgrounded(self, identifier: str, timeout_ms: int) -> bool:
+        """把超时的前台任务标记为自动转入后台，完成后会走通知回调。"""
+        job = self.jobs.get(identifier)
+        if job is None or job.status not in {"pending", "running"}:
+            return False
+        job.timed_out_after_ms = timeout_ms
+        job.notify = True
+        try:
+            audit("backgrounded", job.session_id, job_id=job.id, timed_out_after_ms=timeout_ms)
+        except Exception:
+            logger.opt(exception=True).error("[ServerAdmin] 后台化审计失败")
+        return True
+
     def cancel(self, session_id: str) -> bool:
         """撤销所有该会话待确认任务，并取消在途 shell。"""
         changed = False
         for job in self.jobs.values():
             if job.session_id != session_id or job.status not in {"pending", "running"}:
                 continue
+            job.notify = False
             if job.task is not None:
                 job.application.cancel(job.task)
             job.status = "cancelled"
@@ -233,6 +305,22 @@ class CommandExecutor:
             except Exception:
                 logger.opt(exception=True).error("[ServerAdmin] 取消审计失败，仍停止进程")
         return changed
+
+    def cancel_job(self, session_id: str, identifier: str) -> bool:
+        """停止本会话指定的运行中或待确认任务（对应 Claude Code TaskStop）。"""
+        self._prune()
+        job = self.jobs.get(identifier)
+        if job is None or job.session_id != session_id or job.status not in {"pending", "running"}:
+            return False
+        job.notify = False
+        if job.task is not None:
+            job.application.cancel(job.task)
+        job.status = "cancelled"
+        try:
+            audit("cancelled", session_id, job_id=job.id)
+        except Exception:
+            logger.opt(exception=True).error("[ServerAdmin] 取消审计失败，仍停止进程")
+        return True
 
     async def stop(self) -> None:
         """停机撤销确认并等所有子进程清理完毕。"""
@@ -327,7 +415,8 @@ class CommandExecutor:
                     task.result()
                 await collector
 
-            await asyncio.wait_for(wait_command(), COMMAND_TIMEOUT)
+            limit = job.limit_seconds if job.limit_seconds is not None else COMMAND_TIMEOUT
+            await asyncio.wait_for(wait_command(), limit)
             job.status = "completed"
         except TimeoutError:
             job.status = "timeout"
@@ -361,6 +450,11 @@ class CommandExecutor:
                 audit("execution_end", job.session_id, job_id=job.id, status=job.status, returncode=job.returncode)
             except Exception:
                 logger.opt(exception=True).error("[ServerAdmin] 执行终态审计失败")
+            if job.on_finish is not None:
+                try:
+                    job.on_finish(job)
+                except Exception:
+                    logger.opt(exception=True).debug("[ServerAdmin] 任务完成回调失败")
 
 
 executor = CommandExecutor()
