@@ -110,7 +110,7 @@ function ImageSegmentView({
       </button>
       <Dialog open={preview} onOpenChange={setPreview}>
         <DialogContent
-          className="max-w-4xl p-2"
+          className="w-fit max-w-[92vw] p-2 sm:p-2 [&>button]:right-2 [&>button]:top-2 [&>button]:rounded-full [&>button]:bg-background/85 [&>button]:p-1 [&>button]:opacity-100 [&>button]:shadow-sm"
           onContextMenu={(event) => event.stopPropagation()}
         >
           <DialogTitle className="sr-only">图片预览</DialogTitle>
@@ -119,7 +119,7 @@ function ImageSegmentView({
             src={seg.src}
             referrerPolicy="no-referrer"
             alt="图片消息"
-            className="mx-auto max-h-[80vh] w-auto max-w-full object-contain"
+            className="mx-auto block max-h-[80vh] w-auto max-w-[min(92vw,56rem)] object-contain"
           />
         </DialogContent>
       </Dialog>
