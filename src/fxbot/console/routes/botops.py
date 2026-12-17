@@ -28,6 +28,7 @@ from ...core.media import touch, dimensions, media_preview
 from ...core.types import UnsupportedCapability
 from ...core.history import serialize_segments
 from ...core.errors import BotOffline, ActionFailed
+from ...utils.http import ResponseTooLargeError, ensure_public_http_url, get_bytes_with_browser_fallback
 from ...utils.paths import cache_dir
 from ..dependencies import runtime_for
 
@@ -727,6 +728,56 @@ async def get_media(name: str) -> FileResponse:
         raise HTTPException(status_code=404, detail="图片不存在")
     await asyncio.to_thread(touch, path)
     return FileResponse(path)
+
+
+MAX_PROXY_IMAGE_BYTES = 32 * 1024 * 1024
+
+
+def _image_mime(data: bytes) -> str:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data.startswith(b"BM"):
+        return "image/bmp"
+    return ""
+
+
+@media_router.get("/remote-image")
+async def proxy_remote_image(url: str = "") -> Response:
+    """同源代理外链图片，供控制台复制图片时绕过跨域限制。"""
+    target = url.strip()
+    if not target:
+        raise HTTPException(status_code=400, detail="缺少图片地址")
+    try:
+        await ensure_public_http_url(target)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    try:
+        content = await get_bytes_with_browser_fallback(
+            target,
+            timeout=10.0,
+            follow_redirects=True,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"},
+            max_bytes=MAX_PROXY_IMAGE_BYTES,
+        )
+    except ResponseTooLargeError as error:
+        raise HTTPException(status_code=413, detail="图片过大") from error
+    except Exception as error:
+        logger.opt(exception=error).debug("[BotOps] 代理外链图片失败: {}", target[:200])
+        raise HTTPException(status_code=502, detail="图片下载失败") from error
+    mime = _image_mime(content)
+    if not mime:
+        raise HTTPException(status_code=415, detail="不支持的外链图片格式")
+    return Response(
+        content=content,
+        media_type=mime,
+        headers={"Cache-Control": "private, max-age=600"},
+    )
 
 
 SEGMENT_MEDIA_TYPES = frozenset({"image", "video", "voice", "file"})

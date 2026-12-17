@@ -109,7 +109,10 @@ function ImageSegmentView({
         />
       </button>
       <Dialog open={preview} onOpenChange={setPreview}>
-        <DialogContent className="max-w-4xl p-2">
+        <DialogContent
+          className="max-w-4xl p-2"
+          onContextMenu={(event) => event.stopPropagation()}
+        >
           <DialogTitle className="sr-only">图片预览</DialogTitle>
           <DialogDescription className="sr-only">按 Esc 或点击遮罩关闭</DialogDescription>
           <img

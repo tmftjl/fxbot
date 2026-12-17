@@ -1,3 +1,5 @@
+import { sseUrl } from '@/lib/api/client'
+
 export async function copyText(value: string): Promise<boolean> {
   if (navigator.clipboard?.writeText && window.isSecureContext) {
     try {
@@ -59,19 +61,30 @@ async function toPngBlob(blob: Blob): Promise<Blob> {
   }
 }
 
+async function fetchImageBlob(src: string): Promise<Blob> {
+  const sameOrigin = src.startsWith('data:') || new URL(src, window.location.href).origin === window.location.origin
+  const target = sameOrigin
+    ? src
+    : sseUrl(`/botops/remote-image?url=${encodeURIComponent(src)}`)
+  const response = await fetch(target)
+  if (!response.ok) throw new Error(`图片请求失败 (${response.status})`)
+  const blob = await response.blob()
+  if (!blob.type.startsWith('image/')) throw new Error(`返回内容不是图片: ${blob.type || 'unknown'}`)
+  return blob
+}
+
 export async function copyImage(src: string): Promise<boolean> {
   if (!window.isSecureContext || !navigator.clipboard?.write || typeof ClipboardItem === 'undefined') {
+    console.warn('[clipboard] 当前环境不支持写入图片剪贴板')
     return false
   }
   try {
-    const response = await fetch(src)
-    if (!response.ok) return false
-    const raw = await response.blob()
-    if (!raw.type.startsWith('image/')) return false
+    const raw = await fetchImageBlob(src)
     const png = await toPngBlob(raw)
     await navigator.clipboard.write([new ClipboardItem({ 'image/png': png })])
     return true
-  } catch {
+  } catch (error) {
+    console.warn('[clipboard] 图片复制失败', error)
     return false
   }
 }
