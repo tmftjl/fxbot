@@ -10,7 +10,7 @@ from fxbot.core.errors import ActionFailed
 
 from ...core import Event, BotClient, Capability, SessionTarget, UnsupportedCapability
 from ...core.application import Application
-from ...permission.identity import is_superuser_identity
+from ...permission import PermLevel
 from ...permission.authorization import Authorizer
 
 
@@ -30,9 +30,7 @@ class GroupAdminService:
         self.authorizer = authorizer
 
     def protected(self, target: SessionTarget, user_id: str) -> bool:
-        actor = SessionTarget(target.platform, target.bot_id, "private", user_id).key()
-        system = self.authorizer.configuration.get_system()["system"]
-        return is_superuser_identity(system, actor) or actor in system["bot_admins"]
+        return self.authorizer.member_level(target, user_id) >= PermLevel.BOT_ADMIN
 
     def _online(self, bot: BotClient, target: SessionTarget) -> None:
         if target.kind != "group" or (target.platform, target.bot_id) != (bot.platform, bot.bot_id):
@@ -42,41 +40,35 @@ class GroupAdminService:
         if Capability.MEMBER_MODERATION not in bot.capabilities:
             raise UnsupportedCapability("当前平台不支持群管理")
 
-    async def _roles(self, bot: BotClient, event: Event, user_id: str, self_action: bool) -> tuple[str, str]:
-        self._online(bot, event.target)
-        own = await bot.capabilities.require(Capability.GROUP_ROLE).member_role(event.target.target_id, bot.bot_id)
-        if own not in {"owner", "admin"}:
+    async def _roles(self, bot: BotClient, event: Event, user_id: str, self_action: bool) -> tuple[PermLevel, PermLevel]:
+        own = PermLevel.from_role(
+            await bot.capabilities.require(Capability.GROUP_ROLE).member_role(event.target.target_id, bot.bot_id)
+        )
+        if own < PermLevel.ADMIN:
             raise Rejected("Bot 没有群管理权限")
-        # 操作者角色优先用平台随事件下发的身份，避免额外调用成员信息接口。
+        # 操作者角色优先用平台随事件下发的身份，缺失时查询平台。
         operator = event.metadata.get("sender_role")
-        if operator not in {"owner", "admin", "member"}:
-            if event.platform == "qq":
-                operator = "member"
-            else:
+        if PermLevel.from_role(operator) < PermLevel.MEMBER:
+            try:
                 operator = await bot.capabilities.require(Capability.GROUP_ROLE).member_role(
                     event.target.target_id, event.user_id
                 )
-                if operator not in {"owner", "admin", "member"}:
-                    raise Rejected("无法确认操作者身份")
-        privileged = self.protected(event.target, event.user_id)
-        if not self_action and not privileged and operator not in {"owner", "admin"}:
-            raise Rejected("操作者没有群管理权限")
+            except (ActionFailed, UnsupportedCapability, TimeoutError, OSError, ValueError):
+                operator = None
+        operator_level = self.authorizer.member_level(event.target, event.user_id, role=operator)
         if user_id and not self_action and self.protected(event.target, user_id):
-            raise Rejected("该用户受保护，不能执行该操作")
-        if user_id and event.platform != "qq":
-            # QQ 官方成员信息接口可能未开通；目标能否操作交给平台接口判定。
+            raise Rejected("你权限太低了，杂口杂口~~")
+        if user_id:
             target_role = await bot.capabilities.require(Capability.GROUP_ROLE).member_role(
                 event.target.target_id, user_id
             )
-            if target_role not in {"member", "admin", "owner"}:
+            target_role_level = PermLevel.from_role(target_role)
+            if target_role_level < PermLevel.MEMBER:
                 raise Rejected("无法确认目标成员身份，未执行操作")
-            if target_role == "owner":
-                raise Rejected("不能对群主执行该操作")
-            if target_role == "admin" and (
-                own != "owner" or (operator != "owner" and not privileged and not self_action)
-            ):
-                raise Rejected("不能越级操作管理员")
-        return own, operator
+            target_level = self.authorizer.member_level(event.target, user_id, role=target_role)
+            if own <= target_role_level or (not self_action and operator_level <= target_level):
+                raise Rejected("你权限太低了，杂口杂口~~")
+        return own, operator_level
 
     async def execute(
         self,
@@ -89,38 +81,33 @@ class GroupAdminService:
         title: str = "",
         message_id: str = "",
     ) -> ServiceResult:
-        """所有入口共用权限、身份与连接校验，不在失败后换参数重试。"""
+        """所有入口共用身份与连接校验，权限由路由和工具入口校验，不在失败后换参数重试。"""
         self_action = action in {"self_mute", "apply_title"}
         if self_action:
             user_id = event.user_id
         try:
             self._online(bot, event.target)
-            if not await self.authorizer.check(f"group_admin:{action}", event):
-                raise Rejected("当前操作未获授权")
             if type(duration) is not int or not 0 <= duration <= 2592000:
                 raise Rejected("禁言秒数必须在 0 到 2592000 之间")
             if not isinstance(title, str) or sum(1 if ord(char) <= 127 else 2 for char in title) > 12:
                 raise Rejected("头衔不能超过 6 个中文字或 12 个英文字母")
             if action in {"recall_msg", "set_essence", "unset_essence"}:
-                # 消息级操作只校验 Bot 群管身份；目标消息发送者是谁不影响操作。
-                self._online(bot, event.target)
-                own = await bot.capabilities.require(Capability.GROUP_ROLE).member_role(
-                    event.target.target_id, bot.bot_id
+                # 消息级操作不查目标成员角色；撤回另外校验受保护发送者。
+                own = PermLevel.from_role(
+                    await bot.capabilities.require(Capability.GROUP_ROLE).member_role(event.target.target_id, bot.bot_id)
                 )
-                operator = ""
-                if own not in {"owner", "admin"}:
+                operator = PermLevel.LOW
+                if own < PermLevel.ADMIN:
                     raise Rejected("Bot 没有群管理权限")
                 if action == "recall_msg" and user_id and self.protected(event.target, user_id):
                     raise Rejected("你权限太低了，杂口杂口~~")
             else:
                 own, operator = await self._roles(bot, event, user_id, self_action)
             if action in {"set_admin", "unset_admin"}:
-                if own != "owner" or (operator != "owner" and not self.protected(event.target, event.user_id)):
+                if own < PermLevel.OWNER or operator < PermLevel.OWNER:
                     raise Rejected("仅群主及具有群主身份的 Bot 可调整管理员")
-            if action in {"set_title", "remove_title", "apply_title"} and own != "owner":
+            if action in {"set_title", "remove_title", "apply_title"} and own < PermLevel.OWNER:
                 raise Rejected("设置头衔要求 Bot 为群主")
-            if not await self.authorizer.check(f"group_admin:{action}", event):
-                raise Rejected("操作权限已撤销")
             self._online(bot, event.target)
             group = event.target.target_id
             if action in {"mute_member", "self_mute", "unmute_member"}:
@@ -190,7 +177,7 @@ class GroupAdminService:
             return False
         own = await bot.capabilities.require(Capability.GROUP_ROLE).member_role(target.target_id, bot.bot_id)
         role = await bot.capabilities.require(Capability.GROUP_ROLE).member_role(target.target_id, user_id)
-        if own not in {"owner", "admin"} or role != "member":
+        if PermLevel.from_role(own) < PermLevel.ADMIN or PermLevel.from_role(role) != PermLevel.MEMBER:
             return False
         if not await self.authorizer.check_target("group_admin", target) or self.protected(target, user_id):
             return False

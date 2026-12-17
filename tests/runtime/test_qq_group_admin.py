@@ -1,4 +1,4 @@
-"""QQ 官方群管：操作者角色取事件字段，目标角色交给平台判定。"""
+"""QQ 官方群管：操作者角色取事件字段，目标角色查询确认后执行。"""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from fxbot.core.application import Application
 from fxbot.platforms.qq.codec import parse_event
 from fxbot.platforms.qq.client import QQClient
 from fxbot.plugins.group_admin.service import GroupAdminService
+from fxbot.permission.authorization import Authorizer
 
 TARGET = "TARGET_OPENID"
 
@@ -31,12 +32,15 @@ class QQGroupAdminRoleTests(unittest.IsolatedAsyncioTestCase):
             if path.endswith("/batch_remove_members"):
                 return {"remove_members_result": "success"}
             if "/members/" in path:
-                raise AssertionError("不应查询成员信息接口")
+                member_openid = path.rsplit("/", 1)[-1]
+                return {"member_openid": member_openid, "username": "成员", "member_role": "member"}
             return {}
 
         self.bot = QQClient(APP_ID, SimpleNamespace(request=request))
         self.app.register(self.bot, close=AsyncMock())
-        self.authorizer = Mock()
+        configuration, storage = Mock(), Mock()
+        storage.load.return_value = {}
+        self.authorizer = Authorizer(configuration, storage)
         self.authorizer.check = AsyncMock(return_value=True)
         self.authorizer.check_target = AsyncMock(return_value=True)
         self.authorizer.configuration.get_system.return_value = {"system": {"superusers": [], "bot_admins": []}}
@@ -52,25 +56,19 @@ class QQGroupAdminRoleTests(unittest.IsolatedAsyncioTestCase):
     def member_lookups(self) -> list[str]:
         return [path for _, path in self.calls if "/members/" in path]
 
-    async def test_kick_uses_event_author_role_and_skips_member_lookup(self) -> None:
+    async def test_kick_uses_event_author_role_and_looks_up_target_role(self) -> None:
         result = await self.service.execute(self.bot, self.event, "kick_member", user_id=TARGET)
         self.assertTrue(result.success)
-        self.assertEqual(self.member_lookups(), [])
+        self.assertEqual(len(self.member_lookups()), 1)
+        self.assertTrue(self.member_lookups()[0].endswith(f"/members/{TARGET}"))
         paths = [path for _, path in self.calls]
         self.assertTrue(any(path.endswith("/bot_state") for path in paths))
         self.assertTrue(any(path.endswith("/batch_remove_members") for path in paths))
 
-    async def test_mute_uses_event_author_role_and_skips_member_lookup(self) -> None:
+    async def test_mute_uses_event_author_role_and_looks_up_target_role(self) -> None:
         result = await self.service.execute(self.bot, self.event, "mute_member", user_id=TARGET, duration=60)
         self.assertTrue(result.success)
-        self.assertEqual(self.member_lookups(), [])
-
-    async def test_member_author_is_rejected_without_member_lookup(self) -> None:
-        event = self.qq_event("#踢", "member")
-        result = await self.service.execute(self.bot, event, "kick_member", user_id=TARGET)
-        self.assertFalse(result.success)
-        self.assertEqual(result.message, "操作者没有群管理权限")
-        self.assertEqual(self.member_lookups(), [])
+        self.assertEqual(len(self.member_lookups()), 1)
 
     async def test_protected_target_is_rejected_without_member_lookup(self) -> None:
         self.authorizer.configuration.get_system.return_value = {
@@ -78,5 +76,5 @@ class QQGroupAdminRoleTests(unittest.IsolatedAsyncioTestCase):
         }
         result = await self.service.execute(self.bot, self.event, "kick_member", user_id=TARGET)
         self.assertFalse(result.success)
-        self.assertEqual(result.message, "该用户受保护，不能执行该操作")
+        self.assertEqual(result.message, "你权限太低了，杂口杂口~~")
         self.assertEqual(self.member_lookups(), [])

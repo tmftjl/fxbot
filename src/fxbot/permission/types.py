@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 
 class PermLevel(IntEnum):
-    """权限等级。"""
+    """可直接进行整数比较的权限等级，数值越大权限越高。"""
 
     LOW = 0
     MEMBER = 1
@@ -16,6 +16,13 @@ class PermLevel(IntEnum):
     OWNER = 3
     BOT_ADMIN = 4
     SUPERUSER = 5
+
+    @staticmethod
+    def from_role(role: str | None) -> "PermLevel":
+        """平台群角色转换为等级；未知角色不授予成员权限。"""
+        return {"member": PermLevel.MEMBER, "admin": PermLevel.ADMIN, "owner": PermLevel.OWNER}.get(
+            role, PermLevel.LOW
+        )
 
     @staticmethod
     def from_str(value: str) -> "PermLevel":

@@ -10,6 +10,7 @@ from loguru import logger
 from fxbot.core.errors import ActionFailed
 
 from ...core import Event, SessionTarget, HandlerContext, UnsupportedCapability
+from ...permission import PermLevel
 from .service import GroupAdminService
 from ...utils.tz import now_str
 from ...core.plugin import on_regex, on_message
@@ -164,9 +165,7 @@ class Banwords:
     async def rule(self, event: Event) -> bool:
         if not event.is_group or not await self.service.authorizer.check("group_admin:banword_interceptor", event):
             return False
-        if event.metadata.get("sender_role") in {"owner", "admin"} or self.service.protected(
-            event.target, event.user_id
-        ):
+        if self.service.authorizer.level(event) >= PermLevel.ADMIN:
             return False
         data = self.load(event.target)
         config = data["config"]

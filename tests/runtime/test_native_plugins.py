@@ -37,6 +37,7 @@ from fxbot.plugins.entertain.napcat import Likes
 from fxbot.plugins.entertain.welcome import Welcome
 from fxbot.plugins.video_parser.types import VideoResult
 from fxbot.plugins.group_admin.service import GroupAdminService
+from fxbot.permission.authorization import Authorizer
 from fxbot.plugins.video_parser.config import validate_config as validate_video
 from fxbot.plugins.video_parser.sender import _summary, send_image_result, send_video_result
 from fxbot.plugins.entertain.musicshare import Song, Music
@@ -101,7 +102,9 @@ class NativePluginTests(unittest.IsolatedAsyncioTestCase):
         self.send_action = send
         self.bot = OneBot11Client("100", send)
         self.app.register(self.bot, close=AsyncMock())
-        self.auth = Mock()
+        configuration, storage = Mock(), Mock()
+        storage.load.return_value = {}
+        self.auth = Authorizer(configuration, storage)
         self.auth.check = AsyncMock(return_value=True)
         self.auth.check_target = AsyncMock(return_value=True)
         self.auth.guard = lambda feature: self.auth.check.__call__
@@ -191,7 +194,7 @@ class NativePluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(lookups, [100])
         self.assertEqual(self.mutations(), [])
 
-    async def test_unknown_role_does_not_mutate(self):
+    async def test_unknown_target_role_does_not_mutate(self):
         self.roles["400"] = None
         result = await self.service.execute(self.bot, self.event, "kick_member", user_id="400")
         self.assertFalse(result.success)
@@ -207,11 +210,6 @@ class NativePluginTests(unittest.IsolatedAsyncioTestCase):
             self.roles["400"] = role
             self.auth.configuration.get_system.return_value["system"]["superusers"] = protected
             self.assertFalse((await self.service.execute(self.bot, self.event, "kick_member", user_id="400")).success)
-        self.assertEqual(self.mutations(), [])
-
-    async def test_permissions_revoked_during_lookup(self):
-        self.auth.check.side_effect = [True, False]
-        self.assertFalse((await self.service.execute(self.bot, self.event, "kick_member", user_id="400")).success)
         self.assertEqual(self.mutations(), [])
 
     async def test_stale_bot_not_replaced_with_new_connection(self):

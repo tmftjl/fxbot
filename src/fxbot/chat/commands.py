@@ -76,7 +76,7 @@ def _proactive_argument(text: str) -> str | None:
 
 async def _can_manage(event: Event, authorizer: Authorizer) -> bool:
     """私聊可管理自己的会话；群聊要求管理权限。"""
-    return not event.is_group or authorizer.context(event, authorizer.storage.load()).user_level >= PermLevel.ADMIN
+    return not event.is_group or authorizer.level(event) >= PermLevel.ADMIN
 
 
 async def _handle_persona(bot: BotClient, event: Event, context: HandlerContext) -> None:

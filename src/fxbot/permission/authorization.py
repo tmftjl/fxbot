@@ -32,22 +32,31 @@ class Authorizer:
         self.storage = storage
         self.policy = FeaturePolicy()
 
-    def context(self, event: Event, permissions: dict) -> PermContext:
-        """用户与群身份均使用带平台和 Bot 的规范键。"""
-        user = SessionTarget(event.platform, event.bot_id, "private", event.user_id).key()
+    def level(self, event: Event) -> PermLevel:
+        """返回事件操作者的整数等级；功能开关及名单仍通过 check 判定。"""
+        return self.member_level(event.target, event.user_id, role=event.metadata.get("sender_role"))
+
+    def member_level(self, target: SessionTarget, user_id: str, *, role: str | None = None) -> PermLevel:
+        """合并系统身份与已知群角色，不调用平台接口查询身份。"""
+        return self._member_level(target, user_id, role, self.storage.load())
+
+    def _member_level(self, target: SessionTarget, user_id: str, role: str | None, permissions: dict) -> PermLevel:
+        user = SessionTarget(target.platform, target.bot_id, "private", user_id).key()
         system = self.configuration.get_system()["system"]
         admins = set(system["bot_admins"]) | set(permissions.get("bot_admins", []))
         admins.update(permissions.get("top", {}).get("bot_admins", []))
         if is_superuser_identity(system, user):
-            level = PermLevel.SUPERUSER
-        elif _matches_identity(admins, user):
-            level = PermLevel.BOT_ADMIN
-        elif event.is_group and event.metadata.get("sender_role") == "owner":
-            level = PermLevel.OWNER
-        elif event.is_group and event.metadata.get("sender_role") == "admin":
-            level = PermLevel.ADMIN
-        else:
-            level = PermLevel.MEMBER if event.target.kind in {"group", "private", "channel", "guild"} else PermLevel.LOW
+            return PermLevel.SUPERUSER
+        if _matches_identity(admins, user):
+            return PermLevel.BOT_ADMIN
+        if target.kind == "group":
+            return max(PermLevel.MEMBER, PermLevel.from_role(role))
+        return PermLevel.MEMBER if target.kind in {"private", "channel", "guild"} else PermLevel.LOW
+
+    def context(self, event: Event, permissions: dict) -> PermContext:
+        """用户与群身份均使用带平台和 Bot 的规范键，共用核心等级解析。"""
+        user = SessionTarget(event.platform, event.bot_id, "private", event.user_id).key()
+        level = self._member_level(event.target, event.user_id, event.metadata.get("sender_role"), permissions)
         return PermContext(
             user_id=user,
             group_id=event.target.key() if event.is_group else None,
