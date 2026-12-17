@@ -37,3 +37,41 @@ export async function copyText(value: string): Promise<boolean> {
     previousActive?.focus({ preventScroll: true })
   }
 }
+
+async function toPngBlob(blob: Blob): Promise<Blob> {
+  if (blob.type === 'image/png') return blob
+  const bitmap = await createImageBitmap(blob)
+  try {
+    const canvas = document.createElement('canvas')
+    canvas.width = bitmap.width
+    canvas.height = bitmap.height
+    const context = canvas.getContext('2d')
+    if (!context) throw new Error('canvas unavailable')
+    context.drawImage(bitmap, 0, 0)
+    return await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob(
+        (result) => (result ? resolve(result) : reject(new Error('png encode failed'))),
+        'image/png',
+      )
+    })
+  } finally {
+    bitmap.close()
+  }
+}
+
+export async function copyImage(src: string): Promise<boolean> {
+  if (!window.isSecureContext || !navigator.clipboard?.write || typeof ClipboardItem === 'undefined') {
+    return false
+  }
+  try {
+    const response = await fetch(src)
+    if (!response.ok) return false
+    const raw = await response.blob()
+    if (!raw.type.startsWith('image/')) return false
+    const png = await toPngBlob(raw)
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': png })])
+    return true
+  } catch {
+    return false
+  }
+}

@@ -1,4 +1,4 @@
-import { memo, useMemo, useState } from 'react'
+import { memo, useMemo, useRef, useState } from 'react'
 import {
   AtSign,
   Bot,
@@ -27,7 +27,7 @@ import {
   ContextMenuSeparator,
   ContextMenuTrigger,
 } from '@/components/ui/context-menu'
-import { copyText } from '@/lib/clipboard'
+import { copyImage, copyText } from '@/lib/clipboard'
 import { cn } from '@/lib/utils'
 import type { BotOpsBot, BotOpsMessage, MsgSeg } from '@/lib/api/botops'
 import { SegmentView } from './SegmentView'
@@ -138,6 +138,7 @@ export const MessageRow = memo(function MessageRow({
   onMediaLoad,
 }: MessageRowProps) {
   const [rawOpen, setRawOpen] = useState(false)
+  const contextImageRef = useRef<string | null>(null)
   const name = senderName(message)
   const avatar = avatarOf(message, bot)
   const userId = senderId(message)
@@ -165,6 +166,15 @@ export const MessageRow = memo(function MessageRow({
   const roleLabel = role ? ROLE_LABELS[role] || role : ''
 
   const copy = async () => {
+    const imageSrc = contextImageRef.current
+    if (imageSrc) {
+      if (await copyImage(imageSrc)) {
+        toast.success('已复制图片')
+      } else {
+        toast.error('图片复制失败，可点开大图后右键复制图片')
+      }
+      return
+    }
     const content = plainText(message)
     if (!content) {
       toast.info('这条消息没有可复制的文本')
@@ -217,6 +227,10 @@ export const MessageRow = memo(function MessageRow({
 
         <ContextMenuTrigger asChild>
         <div
+          onContextMenuCapture={(event) => {
+            const target = event.target instanceof Element ? event.target : null
+            contextImageRef.current = target?.closest('[data-seg-image]')?.getAttribute('data-seg-image') || null
+          }}
           className={cn(
             'w-fit max-w-full text-sm leading-relaxed',
             (!hasMedia || replySegments.length > 0) && 'rounded-2xl px-3 py-2.5',

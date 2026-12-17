@@ -83,6 +83,7 @@ function ImageSegmentView({
     <>
       <button
         type="button"
+        data-seg-image={seg.src}
         className="my-0.5 block overflow-hidden rounded-lg text-left"
         style={{ width: Math.min(naturalWidth || seg.width || maxWidth, maxWidth), maxWidth: '100%' }}
         onClick={() => setPreview(true)}
