@@ -17,6 +17,7 @@ import httpx
 from fastapi.testclient import TestClient
 
 from fxbot.core import Message, BotClient, Capability, SessionTarget, MessageSegment, UnsupportedCapability
+from fxbot.core.errors import ActionFailed
 from fxbot.core.context import bind_event, reset_event
 from fxbot.core.application import Application
 from fxbot.platforms.qq.api import QQHTTP, AUTH_URL, UPLOAD_READ_TIMEOUT, QQAPIError
@@ -1208,3 +1209,80 @@ class QQGroupRecvSettingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(cache.get(key))
         finally:
             cache.pop(key)
+
+
+class QQMediaImageTests(unittest.IsolatedAsyncioTestCase):
+    def _actions(self, etag: str = "0123456789abcdef0123456789abcdef"):
+        calls = []
+        puts = []
+
+        class Actions:
+            async def _request(self, method, path, *, json=None):
+                calls.append((method, path, json))
+                if path.endswith("/prepare"):
+                    return {"upload_id": "U1", "presigned_url": "https://upload.test/x", "expires_in": 3600}
+                if path.endswith("/complete"):
+                    return {"image_id": "IMG1", "url": "qqbot-media://image/v1/token", "ttl": 7776000}
+                return {}
+
+            async def put_upload_part(self, *, presigned_url, data, content_type=None):
+                puts.append((presigned_url, data, content_type))
+                return etag
+
+        return Actions(), calls, puts
+
+    async def test_upload_media_image_prepares_puts_and_completes(self) -> None:
+        from fxbot.platforms.qq.media_images import upload_media_image
+
+        actions, calls, puts = self._actions()
+        data = b"\x89PNG\r\n\x1a\n" + b"body"
+        self.assertEqual(await upload_media_image(actions, data), ("IMG1", "qqbot-media://image/v1/token"))
+        self.assertEqual([call[:2] for call in calls], [
+            ("POST", "/v2/media-images/prepare"),
+            ("POST", "/v2/media-images/complete"),
+        ])
+        prepare = calls[0][2]
+        self.assertEqual(prepare["file_name"], "image.png")
+        self.assertEqual(prepare["file_size"], len(data))
+        self.assertEqual(prepare["content_type"], "image/png")
+        self.assertEqual(prepare["md5"], __import__("hashlib").md5(data).hexdigest())
+        self.assertEqual(prepare["sha1"], __import__("hashlib").sha1(data).hexdigest())
+        self.assertEqual(puts, [("https://upload.test/x", data, "image/png")])
+        self.assertEqual(calls[1][2], {"upload_id": "U1", "md5": "0123456789abcdef0123456789abcdef"})
+
+    async def test_upload_media_image_rejects_unsupported_or_oversized(self) -> None:
+        from fxbot.platforms.qq.media_images import MAX_MEDIA_IMAGE_BYTES, upload_media_image
+
+        actions, calls, _ = self._actions()
+        with self.assertRaises(ActionFailed):
+            await upload_media_image(actions, b"not-image")
+        with self.assertRaises(ActionFailed):
+            await upload_media_image(actions, b"\x89PNG\r\n\x1a\n" + b"x" * MAX_MEDIA_IMAGE_BYTES)
+        self.assertEqual(calls, [])
+
+    async def test_delete_media_image_uses_delete_endpoint(self) -> None:
+        from fxbot.platforms.qq.media_images import delete_media_image
+
+        actions, calls, _ = self._actions()
+        await delete_media_image(actions, "IMG1")
+        self.assertEqual(calls, [("DELETE", "/v2/media-images/IMG1/delete", None)])
+
+    async def test_put_upload_part_sends_content_type_without_authorization(self) -> None:
+        from fxbot.platforms.qq.api import QQHTTP
+
+        fake = SimpleNamespace(
+            timeout=httpx.Timeout(15.0),
+            request=AsyncMock(return_value=httpx.Response(200, json={})),
+            put=AsyncMock(return_value=httpx.Response(200, headers={"ETag": '"abcd"'})),
+            aclose=AsyncMock(),
+        )
+        api = QQHTTP(APP_ID, SECRET, fake)
+        api.token = AsyncMock(return_value="fake-token")
+        try:
+            etag = await api.put_upload_part("https://upload.test/x", b"data", content_type="image/png")
+        finally:
+            await api.close()
+        self.assertEqual(etag, "abcd")
+        headers = fake.put.await_args.kwargs["headers"]
+        self.assertEqual(headers, {"Content-Type": "image/png"})
+        self.assertNotIn("Authorization", headers)

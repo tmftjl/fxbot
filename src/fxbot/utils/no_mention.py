@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import io
 from typing import Any
 from pathlib import Path
 
 import httpx
+from PIL import Image, UnidentifiedImageError
 from loguru import logger
 
 from ..core import Capability, UnsupportedCapability
@@ -72,12 +74,7 @@ async def group_receives_all_messages(bot: Any, group_id: str) -> bool | None:
     return setting == "all"
 
 
-async def send_no_mention_button(bot: Any, event: Event) -> None:
-    """QQ 官方群回复后再补一条带「开启免@」按钮的键盘消息；已开启免@时不发。"""
-    if bot.platform != "qq" or event.target.kind != "group":
-        return
-    if await group_receives_all_messages(bot, event.target.target_id) is True:
-        return
+async def _send_button_message(bot: Any, event: Event) -> None:
     menu = Message(
         [
             MessageSegment("qq:markdown", {"content": MENU_TEXT}),
@@ -88,6 +85,70 @@ async def send_no_mention_button(bot: Any, event: Event) -> None:
         await bot.send(event.target, menu)
     except ActionFailed:
         logger.opt(exception=True).warning("[NoMention] 免@按钮发送失败")
+
+
+async def send_no_mention_button(bot: Any, event: Event) -> None:
+    """QQ 官方群回复后再补一条带「开启免@」按钮的键盘消息；已开启免@时不发。"""
+    if bot.platform != "qq" or event.target.kind != "group":
+        return
+    if await group_receives_all_messages(bot, event.target.target_id) is True:
+        return
+    await _send_button_message(bot, event)
+
+
+def _image_markdown(image: bytes, url: str) -> str:
+    """生成 QQ Markdown 内嵌图片语法。"""
+    try:
+        with Image.open(io.BytesIO(image)) as probe:
+            width, height = probe.size
+    except (OSError, UnidentifiedImageError):
+        return f"![img]({url})"
+    if width <= 0 or height <= 0:
+        return f"![img]({url})"
+    return f"![img #{width}px #{height}px]({url})"
+
+
+async def _try_send_combined(bot: Any, event: Event, image: bytes, text: str) -> bool:
+    """上传素材图并发送单条 Markdown(文字+图片+按钮)；发送后立即删除素材释放配额。"""
+    if Capability.MEDIA_MATERIAL not in bot.capabilities:
+        return False
+    provider = bot.capabilities.require(Capability.MEDIA_MATERIAL)
+    image_id: str | None = None
+    try:
+        image_id, url = await provider.upload_media_image(image)
+        content = _image_markdown(image, url)
+        if text.strip():
+            content = f"{text.rstrip()}\n{content}"
+        menu = Message(
+            [
+                MessageSegment("qq:markdown", {"content": content}),
+                MessageSegment("qq:keyboard", _keyboard()),
+            ]
+        )
+        await bot.send(event.target, menu)
+        return True
+    except Exception:
+        logger.opt(exception=True).warning("[NoMention] Markdown 图文按钮发送失败，回退分条发送")
+        return False
+    finally:
+        if image_id:
+            try:
+                await provider.delete_media_image(image_id)
+            except Exception:
+                logger.opt(exception=True).debug("[NoMention] 贴图素材清理失败")
+
+
+async def send_image_with_no_mention_button(bot: Any, event: Event, image: bytes, text: str = "") -> None:
+    """发送图片；QQ 官方群优先合并成带「开启免@」按钮的单条图文，失败则回退为图片+按钮。"""
+    segments = ([MessageSegment.text(text)] if text else []) + [MessageSegment.image(image)]
+    if bot.platform == "qq" and event.target.kind == "group":
+        if await group_receives_all_messages(bot, event.target.target_id) is not True:
+            if await _try_send_combined(bot, event, image, text):
+                return
+            await bot.send(event.target, Message(segments))
+            await _send_button_message(bot, event)
+            return
+    await bot.send(event.target, Message(segments))
 
 
 def button_data(event: Event) -> str | None:

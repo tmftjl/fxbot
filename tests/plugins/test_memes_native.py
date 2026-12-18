@@ -350,13 +350,14 @@ class MemeRouteTests(unittest.IsolatedAsyncioTestCase):
     async def test_random_meme_attaches_no_mention_button(self) -> None:
         self.patch_attr(native, "_sender_avatar_url", return_value="https://avatar.test/a.png")
         self.patch_attr(native, "download_url", new_callable=AsyncMock, return_value=b"avatar")
-        notify = self.patch_attr(native, "send_no_mention_button", new_callable=AsyncMock)
+        notify = self.patch_attr(native, "send_image_with_no_mention_button", new_callable=AsyncMock)
         result = await self.dispatch([MessageSegment.text("#随机表情")])
         self.assertIn("memes:random", result.handled)
         self.generate.assert_awaited_once()
-        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(len(self.calls), 0)
         notify.assert_awaited_once()
         self.assertEqual(notify.await_args.args[0], self.bot)
+        self.assertEqual(notify.await_args.args[2], b"png")
 
     async def test_generator_failure_reports_message_without_record(self) -> None:
         self.generate.side_effect = MemeGeneratorException("生成失败")

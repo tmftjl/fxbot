@@ -317,6 +317,19 @@ class MessageStream(BaseModel):
     "只能用于流式消息没有发送完成时，reset 时 index 需要从 0 开始，需要填写流式 id"
 
 
+class MediaImagePrepareReturn(BaseModel):
+    upload_id: str
+    presigned_url: str
+    expires_in: int | None = None
+
+
+class MediaImageReturn(BaseModel):
+    image_id: str
+    url: str
+    ttl: int | None = None
+    preview_url: str | None = None
+
+
 class GroupMemberInfo(BaseModel):
     member_openid: str
     username: str | None = None
@@ -375,6 +388,8 @@ __all__ = [
     "JoinRequest",
     "JoinRequestListReturn",
     "Media",
+    "MediaImagePrepareReturn",
+    "MediaImageReturn",
     "MemberBlacklistOpReturn",
     "MemberMuteState",
     "MessageActionButton",

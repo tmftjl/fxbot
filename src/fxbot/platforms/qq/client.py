@@ -34,6 +34,7 @@ from .recent import recent_reply, remember_sent, cached_message as cached_item_m
 from .actions import QQ_API, QQActions
 from .message import markdown
 from ...core.quote import find_local_quote
+from .media_images import delete_media_image, upload_media_image
 from ...utils.cache import cache
 from ...core.context import current_event_context
 
@@ -93,6 +94,7 @@ class QQClient:
             .provide(Capability.MEMBER_LOOKUP, self)
             .provide(Capability.GROUP_ROLE, self)
             .provide(Capability.GROUP_MESSAGE_SETTING, self)
+            .provide(Capability.MEDIA_MATERIAL, self)
             .provide(Capability.TARGET_LOOKUP, self)
             .provide(Capability.AVATAR, self)
             .provide(Capability.MEMBER_MODERATION, self)
@@ -118,9 +120,11 @@ class QQClient:
             kwargs["upload"] = True
         return await self.api.request(method, path, available=self._online, **kwargs)
 
-    async def _put_upload(self, url, content):
+    async def _put_upload(self, url, content, *, content_type: str | None = None):
         self._online()
-        await self.api.put_upload_part(url, content, available=self._online)
+        return await self.api.put_upload_part(
+            url, content, available=self._online, content_type=content_type
+        )
 
     def _target(self, target: SessionTarget) -> tuple[str, str]:
         if (target.platform, target.bot_id) != (self.platform, self.bot_id):
@@ -567,6 +571,14 @@ class QQClient:
         if target.kind != "group":
             raise UnsupportedCapability("QQ 只提供群名称查询")
         return (await self.actions.get_group_info(group_id=target.target_id))["group_name"]
+
+    async def upload_media_image(self, data: bytes) -> tuple[str, str]:
+        """上传 Markdown 素材图，返回 (image_id, qqbot-media 引用地址)。"""
+        return await upload_media_image(self.actions, data)
+
+    async def delete_media_image(self, image_id: str) -> None:
+        """删除素材图释放配额。"""
+        await delete_media_image(self.actions, image_id)
 
     async def get_groups(self) -> list[dict]:
         """返回适配器群目录；控制台只读取，不再自行增删群列表。"""

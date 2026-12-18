@@ -255,6 +255,29 @@ class _SettingProvider:
         return self.result
 
 
+class _MaterialProvider:
+    def __init__(self, *, error: Exception | None = None, url: str = "qqbot-media://image/v1/token") -> None:
+        self.error = error
+        self.url = url
+        self.uploaded: list[bytes] = []
+        self.deleted: list[str] = []
+
+    async def upload_media_image(self, data: bytes) -> tuple[str, str]:
+        if self.error is not None:
+            raise self.error
+        self.uploaded.append(data)
+        return "IMG1", self.url
+
+    async def delete_media_image(self, image_id: str) -> None:
+        self.deleted.append(image_id)
+
+
+def _png(width: int = 12, height: int = 20) -> bytes:
+    buffer = io.BytesIO()
+    Image.new("RGB", (width, height), (10, 20, 30)).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
 _SENTINEL = object()
 
 
@@ -290,12 +313,18 @@ class FortuneNoMentionButtonTests(unittest.IsolatedAsyncioTestCase):
         )
 
     def _bot(
-        self, platform: str = "qq", setting: object = _SENTINEL, error: Exception | None = None
+        self,
+        platform: str = "qq",
+        setting: object = _SENTINEL,
+        error: Exception | None = None,
+        material: object = None,
     ) -> SimpleNamespace:
         capabilities = Capabilities()
         if setting is not _SENTINEL or error is not None:
             result = None if setting is _SENTINEL else str(setting)
             capabilities = capabilities.provide(Capability.GROUP_MESSAGE_SETTING, _SettingProvider(result, error))
+        if material is not None:
+            capabilities = capabilities.provide(Capability.MEDIA_MATERIAL, material)
         return SimpleNamespace(platform=platform, bot_id="100", capabilities=capabilities, send=AsyncMock())
 
     async def test_qq_group_card_adds_no_mention_button(self) -> None:
@@ -350,6 +379,36 @@ class FortuneNoMentionButtonTests(unittest.IsolatedAsyncioTestCase):
         bot.send = AsyncMock(side_effect=[None, ActionFailed("no keyboard")])
         await fortune.send_fortune_card(bot, self._group_event(), b"png")
         self.assertEqual(bot.send.await_count, 2)
+
+    async def test_card_combined_into_single_markdown_and_material_deleted(self) -> None:
+        provider = _MaterialProvider()
+        bot = self._bot(material=provider)
+        image = _png(12, 20)
+        await fortune.send_fortune_card(bot, self._group_event(), image)
+        bot.send.assert_awaited_once()
+        sent = bot.send.await_args.args[1]
+        self.assertEqual([segment.type for segment in sent.segments], ["qq:markdown", "qq:keyboard"])
+        content = sent.segments[0].data["content"]
+        self.assertIn("![img #12px #20px](qqbot-media://image/v1/token)", content)
+        self.assertEqual(provider.uploaded, [image])
+        self.assertEqual(provider.deleted, ["IMG1"])
+
+    async def test_combined_send_failure_falls_back_and_deletes_material(self) -> None:
+        provider = _MaterialProvider()
+        bot = self._bot(material=provider)
+        bot.send = AsyncMock(side_effect=[ActionFailed("markdown rejected"), None, None])
+        await fortune.send_fortune_card(bot, self._group_event(), _png())
+        self.assertEqual(bot.send.await_count, 3)
+        self.assertEqual(bot.send.await_args_list[1].args[1].segments[0].type, "image")
+        self.assertEqual(bot.send.await_args_list[2].args[1].segments[0].type, "qq:markdown")
+        self.assertEqual(provider.deleted, ["IMG1"])
+
+    async def test_upload_failure_falls_back_to_separate_messages(self) -> None:
+        provider = _MaterialProvider(error=ActionFailed("upload denied"))
+        bot = self._bot(material=provider)
+        await fortune.send_fortune_card(bot, self._group_event(), _png())
+        self.assertEqual(bot.send.await_count, 2)
+        self.assertEqual(provider.deleted, [])
 
     async def test_no_mention_click_sends_hint_and_guide(self) -> None:
         bot = self._bot(setting="only_mention")

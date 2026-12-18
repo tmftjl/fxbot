@@ -47,7 +47,7 @@ from ...core.quote import quote_text, quoted_images, resolve_quote, reply_messag
 from ...core.plugin import scheduled, on_command, on_message
 from ...utils.paths import cache_dir
 from ...core.matching import command_match
-from ...utils.no_mention import send_no_mention_button
+from ...utils.no_mention import send_image_with_no_mention_button
 
 MEME_TRIGGER_KEY = "_memes_trigger"
 MEME_MSG_KEY = "_memes_msg"
@@ -525,8 +525,7 @@ async def _send_image(ctx: HandlerContext, image: bytes, text: str, *, with_no_m
     segments.append(MessageSegment.image(image))
     if not with_no_mention_button:
         await ctx.finish(Message(segments))
-    await ctx.send(Message(segments))
-    await send_no_mention_button(ctx.bot, ctx.event)
+    await send_image_with_no_mention_button(ctx.bot, ctx.event, image, text)
     await ctx.finish()
 
 

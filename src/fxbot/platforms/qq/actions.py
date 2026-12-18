@@ -52,8 +52,10 @@ class QQActions:
         self._request = request
         self._put_upload = put_upload
 
-    async def put_upload_part(self, *, presigned_url: str, data: bytes) -> None:
-        await self._put_upload(presigned_url, data)
+    async def put_upload_part(
+        self, *, presigned_url: str, data: bytes, content_type: str | None = None
+    ) -> str | None:
+        return await self._put_upload(presigned_url, data, content_type=content_type)
 
     async def post_c2c_upload(
         self, openid: str, file_type: Literal[1, 2, 3, 4], file_name: str, file_data: bytes, srv_send_msg: bool = True

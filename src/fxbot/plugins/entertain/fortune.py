@@ -20,14 +20,14 @@ from loguru import logger
 from ...core import Capability, UnsupportedCapability
 from .config import cfg_api_urls
 from ...utils.tz import SHANGHAI_TZ, today, today_str
-from ...core.types import Event, Message, MessageSegment
+from ...core.types import Event
 from ...utils.http import get_shared_async_client
 from ...core.plugin import on_event, on_regex
 from ...core.router import HandlerContext
 from ...utils.fonts import load_font, get_shared_font_path
 from ...utils.paths import data_dir
 from ...utils.json_file import read_json, write_json
-from ...utils.no_mention import reply_no_mention, has_no_mention_button, send_no_mention_button
+from ...utils.no_mention import reply_no_mention, has_no_mention_button, send_image_with_no_mention_button
 
 RESOURCE_DIR = Path(__file__).parent / "resource"
 DATA_DIR = data_dir("entertain")
@@ -745,9 +745,8 @@ def _recast_today_fortune(user_id: str, *, gacha_lucky: bool = False) -> tuple[d
 
 
 async def send_fortune_card(bot: Any, event: Event, image: bytes) -> None:
-    """发送运势图；QQ 官方群聊再补一条带「开启免@」按钮的键盘消息。"""
-    await bot.send(event.target, Message([MessageSegment.image(image)]))
-    await send_no_mention_button(bot, event)
+    """发送运势图；QQ 官方群聊优先合并成带「开启免@」按钮的单条图文。"""
+    await send_image_with_no_mention_button(bot, event, image)
 
 
 handle_matcher = on_regex(

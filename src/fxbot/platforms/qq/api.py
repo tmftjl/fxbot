@@ -184,15 +184,21 @@ class QQHTTP:
                 self._token = ""
         return self._response(response)
 
-    async def put_upload_part(self, url: str, content: bytes, *, available=None) -> None:
-        """预签名地址使用独立请求，不携带 Bot 凭证、不跟随重定向。"""
+    async def put_upload_part(
+        self, url: str, content: bytes, *, available=None, content_type: str | None = None
+    ) -> str:
+        """预签名地址使用独立请求，不携带 Bot 凭证、不跟随重定向；返回服务端 ETag。"""
         if self._closed:
             raise BotOffline("QQ 客户端已关闭")
         if available is not None:
             available()
-        response = await self._http.put(url, content=content, timeout=self._upload_timeout())
+        headers = {"Content-Type": content_type} if content_type else None
+        response = await self._http.put(
+            url, content=content, headers=headers, timeout=self._upload_timeout()
+        )
         if not 200 <= response.status_code < 300:
             raise QQAPIError(response.status_code)
+        return response.headers.get("ETag", "").strip('"')
 
     async def close(self) -> None:
         self._closed = True
