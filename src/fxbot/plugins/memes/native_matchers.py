@@ -47,6 +47,7 @@ from ...core.quote import quote_text, quoted_images, resolve_quote, reply_messag
 from ...core.plugin import scheduled, on_command, on_message
 from ...utils.paths import cache_dir
 from ...core.matching import command_match
+from ...utils.no_mention import send_no_mention_button
 
 MEME_TRIGGER_KEY = "_memes_trigger"
 MEME_MSG_KEY = "_memes_msg"
@@ -517,12 +518,16 @@ async def normalize_meme_params(
     return texts
 
 
-async def _send_image(ctx: HandlerContext, image: bytes, text: str) -> None:
+async def _send_image(ctx: HandlerContext, image: bytes, text: str, *, with_no_mention_button: bool = False) -> None:
     segments: list[MessageSegment] = []
     if text:
         segments.append(MessageSegment.text(text))
     segments.append(MessageSegment.image(image))
-    await ctx.finish(Message(segments))
+    if not with_no_mention_button:
+        await ctx.finish(Message(segments))
+    await ctx.send(Message(segments))
+    await send_no_mention_button(ctx.bot, ctx.event)
+    await ctx.finish()
 
 
 def meme_list_cache_dir():
@@ -1114,7 +1119,7 @@ async def _random(ctx: HandlerContext):
         text = f"随机表情：{meme.key} ({'/'.join(meme.keywords)})\n"
     if random.random() < cfg_notice_prob():
         text += "注意避免群聊刷屏哦~群管可启用禁用表情\n"
-    await _send_image(ctx, result, text)
+    await _send_image(ctx, result, text, with_no_mention_button=True)
 
 
 @meme_msg_matcher.handle()

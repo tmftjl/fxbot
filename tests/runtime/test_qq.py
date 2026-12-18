@@ -1160,3 +1160,51 @@ class QQEntryTests(unittest.TestCase):
         self.assertEqual(self.post(payload()).status_code, 200)
         self.drain_events()
         self.assertEqual({item.platform for item in self.app.state.runtime.bots}, {"qq", "onebot11"})
+
+
+class QQGroupRecvSettingTests(unittest.IsolatedAsyncioTestCase):
+    def _client(self, response):
+        calls = []
+
+        async def request(method, path, **kwargs):
+            calls.append((method, path))
+            result = response() if callable(response) else response
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        client = QQClient(APP_ID, SimpleNamespace(request=request))
+        return client, calls
+
+    async def test_recv_setting_caches_success_per_group(self) -> None:
+        from fxbot.utils.cache import cache
+
+        client, calls = self._client({"recv_msg_setting": "all"})
+        key = ("qq", "recv_msg_setting", APP_ID, "GROUP")
+        cache.pop(key)
+        try:
+            self.assertIn(Capability.GROUP_MESSAGE_SETTING, client.capabilities)
+            self.assertEqual(await client.group_recv_msg_setting("GROUP"), "all")
+            self.assertEqual(await client.group_recv_msg_setting("GROUP"), "all")
+            self.assertEqual(calls, [("GET", "/v2/groups/GROUP/bot_state")])
+            cache.pop(key)
+            self.assertEqual(await client.group_recv_msg_setting("GROUP"), "all")
+            self.assertEqual(len(calls), 2)
+        finally:
+            cache.pop(key)
+
+    async def test_recv_setting_failures_and_invalid_values_are_not_cached(self) -> None:
+        from fxbot.core.errors import ActionFailed
+        from fxbot.utils.cache import cache
+
+        key = ("qq", "recv_msg_setting", APP_ID, "GROUP")
+        cache.pop(key)
+        try:
+            for response in (ActionFailed("denied"), {"recv_msg_setting": "unexpected"}, {}):
+                client, calls = self._client(response)
+                self.assertIsNone(await client.group_recv_msg_setting("GROUP"))
+                self.assertIsNone(await client.group_recv_msg_setting("GROUP"))
+                self.assertEqual(len(calls), 2)
+                self.assertIsNone(cache.get(key))
+        finally:
+            cache.pop(key)

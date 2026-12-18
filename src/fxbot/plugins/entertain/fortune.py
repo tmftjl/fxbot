@@ -20,13 +20,14 @@ from loguru import logger
 from ...core import Capability, UnsupportedCapability
 from .config import cfg_api_urls
 from ...utils.tz import SHANGHAI_TZ, today, today_str
-from ...core.types import Message, MessageSegment
+from ...core.types import Event, Message, MessageSegment
 from ...utils.http import get_shared_async_client
-from ...core.plugin import on_regex
+from ...core.plugin import on_event, on_regex
 from ...core.router import HandlerContext
 from ...utils.fonts import load_font, get_shared_font_path
 from ...utils.paths import data_dir
 from ...utils.json_file import read_json, write_json
+from ...utils.no_mention import reply_no_mention, has_no_mention_button, send_no_mention_button
 
 RESOURCE_DIR = Path(__file__).parent / "resource"
 DATA_DIR = data_dir("entertain")
@@ -743,11 +744,26 @@ def _recast_today_fortune(user_id: str, *, gacha_lucky: bool = False) -> tuple[d
     return record, True
 
 
+async def send_fortune_card(bot: Any, event: Event, image: bytes) -> None:
+    """发送运势图；QQ 官方群聊再补一条带「开启免@」按钮的键盘消息。"""
+    await bot.send(event.target, Message([MessageSegment.image(image)]))
+    await send_no_mention_button(bot, event)
+
+
 handle_matcher = on_regex(
     r"^([#＃]|/)(?:今日运势|运势|抽签)", name="today", display_name="今日运势", level="all"
 )
 recast_matcher = on_regex(
     r"^([#＃]|/)(?:逆天改命|改命)", name="recast", display_name="逆天改命", level="all"
+)
+no_mention_matcher = on_event(
+    "interaction",
+    name="fortune_no_mention",
+    display_name="运势免@按钮",
+    level="all",
+    scene="group",
+    block=True,
+    rule=has_no_mention_button,
 )
 
 
@@ -757,7 +773,7 @@ async def handle(context: HandlerContext) -> None:
     nickname = event.user_name or event.user_id
     data, _ = _get_or_create_today_fortune(event.user_id, gacha_lucky=await gacha_lucky_day())
     image = await render_card_bytes(event.user_id, data, nickname, bot=context.bot)
-    await context.send(Message([MessageSegment.image(image)]))
+    await send_fortune_card(context.bot, event, image)
 
 
 @recast_matcher.handle()
@@ -769,4 +785,9 @@ async def handle_recast(context: HandlerContext) -> None:
         return
     nickname = event.user_name or event.user_id
     image = await render_card_bytes(event.user_id, record, nickname, bot=context.bot)
-    await context.send(Message([MessageSegment.image(image)]))
+    await send_fortune_card(context.bot, event, image)
+
+
+@no_mention_matcher.handle()
+async def handle_no_mention(context: HandlerContext) -> None:
+    await reply_no_mention(context)

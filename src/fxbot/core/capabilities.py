@@ -42,6 +42,10 @@ class GroupRoles(Protocol):
     async def bot_group_role(self, group_id: str) -> str | None: ...
 
 
+class GroupMessageSetting(Protocol):
+    async def group_recv_msg_setting(self, group_id: str) -> str | None: ...
+
+
 class GroupDirectory(Protocol):
     async def get_groups(self) -> list[dict[str, Any]]: ...
     async def leave_group(self, group_id: str) -> Any: ...
@@ -120,6 +124,7 @@ class Capability:
     MEDIA_URL = CapabilityKey[bool]("media_url")
     MEMBER_LOOKUP = CapabilityKey[MemberLookup]("member_lookup")
     GROUP_ROLE = CapabilityKey[GroupRoles]("group_role")
+    GROUP_MESSAGE_SETTING = CapabilityKey[GroupMessageSetting]("group_message_setting")
     GROUP_DIRECTORY = CapabilityKey[GroupDirectory]("group_directory")
     TARGET_LOOKUP = CapabilityKey[TargetLookup]("target_lookup")
     HISTORY = CapabilityKey[HistoryReader]("history")

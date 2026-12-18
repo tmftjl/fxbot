@@ -6,12 +6,19 @@ import io
 import random
 import tempfile
 import unittest
+from types import SimpleNamespace
 from pathlib import Path
 from datetime import date
 from unittest.mock import AsyncMock, patch
 
 from PIL import Image
 
+from fxbot.core import Event, Message, Capability, SessionTarget, HandlerContext
+from fxbot.utils import no_mention
+from fxbot.core.errors import ActionFailed
+from fxbot.core.router import _Finished
+from fxbot.core.matching import MatchResult
+from fxbot.core.capabilities import Capabilities
 from fxbot.plugins.entertain import fortune
 
 RECORD = {
@@ -235,6 +242,146 @@ class FortuneCardTests(unittest.TestCase):
                 fortune.render_card_bytes("200", RECORD, "群友")
             )
         self.assertTrue(image.startswith(b"\x89PNG"))
+
+
+class _SettingProvider:
+    def __init__(self, result: str | None = None, error: Exception | None = None) -> None:
+        self.result = result
+        self.error = error
+
+    async def group_recv_msg_setting(self, group_id: str) -> str | None:
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+
+_SENTINEL = object()
+
+
+class FortuneNoMentionButtonTests(unittest.IsolatedAsyncioTestCase):
+    def _group_event(self, platform: str = "qq") -> Event:
+        return Event(
+            None,
+            "MSG",
+            "message",
+            platform,
+            "100",
+            "200",
+            "群友",
+            SessionTarget(platform, "100", "group", "GROUP"),
+            message=Message.text("#今日运势"),
+        )
+
+    def _interaction(self, button_data: str) -> Event:
+        return Event(
+            None,
+            None,
+            "interaction",
+            "qq",
+            "100",
+            "900",
+            "",
+            SessionTarget("qq", "100", "group", "GROUP"),
+            metadata={
+                "qq_event_type": "INTERACTION_CREATE",
+                "interaction_id": "INT",
+                "qq_data": {"data": {"resolved": {"button_data": button_data}}},
+            },
+        )
+
+    def _bot(
+        self, platform: str = "qq", setting: object = _SENTINEL, error: Exception | None = None
+    ) -> SimpleNamespace:
+        capabilities = Capabilities()
+        if setting is not _SENTINEL or error is not None:
+            result = None if setting is _SENTINEL else str(setting)
+            capabilities = capabilities.provide(Capability.GROUP_MESSAGE_SETTING, _SettingProvider(result, error))
+        return SimpleNamespace(platform=platform, bot_id="100", capabilities=capabilities, send=AsyncMock())
+
+    async def test_qq_group_card_adds_no_mention_button(self) -> None:
+        bot = self._bot()
+        await fortune.send_fortune_card(bot, self._group_event(), b"png")
+        self.assertEqual(bot.send.await_count, 2)
+        image_message = bot.send.await_args_list[0].args[1]
+        self.assertEqual([segment.type for segment in image_message.segments], ["image"])
+        menu = bot.send.await_args_list[1].args[1]
+        self.assertEqual([segment.type for segment in menu.segments], ["qq:markdown", "qq:keyboard"])
+        button = menu.segments[1].data["content"]["rows"][0]["buttons"][0]
+        self.assertEqual(button["render_data"]["label"], "开启免@")
+        self.assertEqual(button["action"]["type"], 1)
+        self.assertEqual(button["action"]["permission"], {"type": 2})
+        self.assertEqual(button["action"]["data"], no_mention.BUTTON_DATA)
+
+    async def test_card_has_no_button_outside_qq_group(self) -> None:
+        for event in (
+            self._group_event("onebot11"),
+            Event(
+                None,
+                "MSG",
+                "message",
+                "qq",
+                "100",
+                "200",
+                "群友",
+                SessionTarget("qq", "100", "private", "200"),
+                message=Message.text("#今日运势"),
+            ),
+        ):
+            bot = self._bot(event.platform)
+            await fortune.send_fortune_card(bot, event, b"png")
+            self.assertEqual(bot.send.await_count, 1)
+
+    async def test_button_hidden_when_group_already_receives_all_messages(self) -> None:
+        bot = self._bot(setting="all")
+        await fortune.send_fortune_card(bot, self._group_event(), b"png")
+        self.assertEqual(bot.send.await_count, 1)
+
+    async def test_button_shown_when_not_all_or_query_fails(self) -> None:
+        for bot in (
+            self._bot(setting="only_mention"),
+            self._bot(error=ActionFailed("denied")),
+            self._bot(setting="unexpected"),
+        ):
+            await fortune.send_fortune_card(bot, self._group_event(), b"png")
+            self.assertEqual(bot.send.await_count, 2)
+
+    async def test_button_send_failure_keeps_card(self) -> None:
+        bot = self._bot()
+        bot.send = AsyncMock(side_effect=[None, ActionFailed("no keyboard")])
+        await fortune.send_fortune_card(bot, self._group_event(), b"png")
+        self.assertEqual(bot.send.await_count, 2)
+
+    async def test_no_mention_click_sends_hint_and_guide(self) -> None:
+        bot = self._bot(setting="only_mention")
+        event = self._interaction(no_mention.BUTTON_DATA)
+        self.assertTrue(await fortune.has_no_mention_button(HandlerContext(bot, event, MatchResult(""))))
+        self.assertFalse(
+            await fortune.has_no_mention_button(
+                HandlerContext(bot, self._interaction("video_parser:disable"), MatchResult(""))
+            )
+        )
+        context = HandlerContext(bot, event, MatchResult(""))
+        with self.assertRaises(_Finished):
+            await fortune.handle_no_mention(context)
+        sent = bot.send.await_args.args[1]
+        self.assertEqual([segment.type for segment in sent.segments], ["text", "image"])
+        self.assertEqual(sent.segments[0].text_value(), no_mention.HINT)
+        self.assertTrue(sent.segments[1].data["file"].startswith(b"\x89PNG"))
+
+    async def test_no_mention_click_is_silent_when_already_enabled(self) -> None:
+        bot = self._bot(setting="all")
+        context = HandlerContext(bot, self._interaction(no_mention.BUTTON_DATA), MatchResult(""))
+        with self.assertRaises(_Finished):
+            await fortune.handle_no_mention(context)
+        bot.send.assert_not_awaited()
+
+    async def test_no_mention_click_still_hints_when_query_fails(self) -> None:
+        bot = self._bot(error=ActionFailed("denied"))
+        context = HandlerContext(bot, self._interaction(no_mention.BUTTON_DATA), MatchResult(""))
+        with self.assertRaises(_Finished):
+            await fortune.handle_no_mention(context)
+        sent = bot.send.await_args.args[1]
+        self.assertEqual(sent.plain_text(), no_mention.HINT)
 
 
 if __name__ == "__main__":

@@ -46,7 +46,7 @@ async def get_fortune_tool(ctx: ToolContext, rt: ToolRuntime, nickname: str = "�
         event.user_id, data, event.user_name or nickname, bot=bot
     )
     await authorized(ctx, rt, "entertain:today")
-    await bot.send(event.target, Message([MessageSegment.image(image)]))
+    await fortune.send_fortune_card(bot, event, image)
     return str(data["fortune"].get("fortuneSummary", "今日运势已发送"))
 
 

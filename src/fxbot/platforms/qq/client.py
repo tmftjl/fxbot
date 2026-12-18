@@ -34,9 +34,12 @@ from .recent import recent_reply, remember_sent, cached_message as cached_item_m
 from .actions import QQ_API, QQActions
 from .message import markdown
 from ...core.quote import find_local_quote
+from ...utils.cache import cache
 from ...core.context import current_event_context
 
 _FILE_TYPES: dict[str, Literal[1, 2, 3, 4]] = {"image": 1, "video": 2, "audio": 3, "voice": 3, "file": 4}
+# 群消息接收范围缓存时间；管理员修改设置后最多延迟这么久生效。
+_RECV_SETTING_TTL = 300
 # 官方 file_data 直传上限 5MB，超过必须走分片上传（否则 40093011）。
 DIRECT_UPLOAD_LIMIT = 5 * 1024 * 1024
 _EVENT_REPLY_TYPES = {
@@ -89,6 +92,7 @@ class QQClient:
             .provide(Capability.RECALL, self)
             .provide(Capability.MEMBER_LOOKUP, self)
             .provide(Capability.GROUP_ROLE, self)
+            .provide(Capability.GROUP_MESSAGE_SETTING, self)
             .provide(Capability.TARGET_LOOKUP, self)
             .provide(Capability.AVATAR, self)
             .provide(Capability.MEMBER_MODERATION, self)
@@ -540,6 +544,23 @@ class QQClient:
         if not isinstance(role, str) or role not in {"member", "owner", "admin"}:
             raise ActionFailed("QQ Bot 群角色缺失或无效")
         return role
+
+    async def group_recv_msg_setting(self, group_id: str) -> str | None:
+        """查询机器人可获取的群消息范围；成功结果按群缓存，失败返回 None。"""
+        key = ("qq", "recv_msg_setting", self.bot_id, group_id)
+        cached = cache.get(key)
+        if isinstance(cached, str):
+            return cached
+        try:
+            data = await self.actions.get_group_bot_state(group_id=group_id)
+        except (ActionFailed, TimeoutError, OSError):
+            logger.opt(exception=True).debug("[QQ] 群消息接收范围查询失败")
+            return None
+        setting = data.get("recv_msg_setting") if isinstance(data, dict) else None
+        if setting not in {"all", "only_mention", "mention_and_context"}:
+            return None
+        cache.set(key, setting, ttl=_RECV_SETTING_TTL)
+        return setting
 
     async def target_name(self, target: SessionTarget) -> str:
         self._target(target)
