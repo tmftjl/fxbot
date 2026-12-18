@@ -255,6 +255,12 @@ class MemeRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("memes:global_block", result.handled)
         self.assertEqual(self.calls, [])
 
+    async def test_compact_argument_matches_global_block(self) -> None:
+        self.system["system"]["superusers"] = ["onebot11:100:private:200"]
+        result = await self.dispatch([MessageSegment.text("#全局禁用表情petpet")])
+        self.assertIn("memes:global_block", result.handled)
+        self.assertIn("表情 petpet 已全局禁用", self.sent_text())
+
     async def test_superuser_protection_command_uses_mention_argument(self) -> None:
         self.system["system"]["superusers"] = ["onebot11:100:private:200"]
         with (

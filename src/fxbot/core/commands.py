@@ -30,11 +30,12 @@ def on_command(
     scene: str = "all",
     priority: int = 5,
     block: bool = True,
+    allow_compact: bool = False,
     rule: Rule | Checker | None = None,
     permission: Permission | Checker | None = None,
 ) -> Matcher:
     return Matcher(
-        command_match(command, aliases),
+        command_match(command, aliases, allow_compact=allow_compact),
         MatcherOptions(
             name=name or command,
             display_name=display_name or command,

@@ -198,7 +198,7 @@ async def _initialize_metadata(context) -> None:
 
 def _command_argument_message(ctx: HandlerContext) -> Message:
     """从完整消息中还原命令参数部分的消息段。"""
-    pattern = re.compile(rf"^(?:#|＃|/){re.escape(ctx.match.command)}(?:\s+(.*))?$")
+    pattern = re.compile(rf"^(?:#|＃|/){re.escape(ctx.match.command)}(?:\s*(.*))?$")
     segments = ctx.event.message.segments
     for index, segment in enumerate(segments):
         if segment.type != "text":
@@ -546,6 +546,7 @@ help_cmd = on_command(
 info_cmd = on_command(
     "表情详情",
     aliases=("表情帮助", "表情示例"),
+    allow_compact=True,
     block=True,
     priority=11,
     name="detail",
@@ -555,6 +556,7 @@ info_cmd = on_command(
 
 search_cmd = on_command(
     "表情搜索",
+    allow_compact=True,
     block=True,
     priority=11,
     name="search",
@@ -564,6 +566,7 @@ search_cmd = on_command(
 
 add_whitelist_cmd = on_command(
     "添加保护",
+    allow_compact=True,
     block=True,
     priority=11,
     name="add_whitelist",
@@ -572,6 +575,7 @@ add_whitelist_cmd = on_command(
 )
 remove_whitelist_cmd = on_command(
     "移除保护",
+    allow_compact=True,
     block=True,
     priority=11,
     name="remove_whitelist",
@@ -580,6 +584,7 @@ remove_whitelist_cmd = on_command(
 )
 protect_meme_cmd = on_command(
     "保护表情",
+    allow_compact=True,
     block=True,
     priority=11,
     name="protect_meme",
@@ -588,6 +593,7 @@ protect_meme_cmd = on_command(
 )
 unprotect_meme_cmd = on_command(
     "取消保护表情",
+    allow_compact=True,
     block=True,
     priority=11,
     name="unprotect_meme",
@@ -606,6 +612,7 @@ protection_list_cmd = on_command(
 statistics_cmd = on_command(
     "表情调用统计",
     aliases=("表情使用统计",),
+    allow_compact=True,
     block=True,
     priority=11,
     name="statistics",
@@ -615,6 +622,7 @@ statistics_cmd = on_command(
 
 global_statistics_cmd = on_command(
     "全局表情调用统计",
+    allow_compact=True,
     block=True,
     priority=11,
     name="global_statistics",
@@ -624,6 +632,7 @@ global_statistics_cmd = on_command(
 
 block_cmd = on_command(
     "禁用表情",
+    allow_compact=True,
     block=True,
     priority=11,
     name="block",
@@ -632,6 +641,7 @@ block_cmd = on_command(
 )
 unblock_cmd = on_command(
     "启用表情",
+    allow_compact=True,
     block=True,
     priority=11,
     name="unblock",
@@ -640,6 +650,7 @@ unblock_cmd = on_command(
 )
 block_gl_cmd = on_command(
     "全局禁用表情",
+    allow_compact=True,
     block=True,
     priority=11,
     name="global_block",
@@ -648,6 +659,7 @@ block_gl_cmd = on_command(
 )
 unblock_gl_cmd = on_command(
     "全局启用表情",
+    allow_compact=True,
     block=True,
     priority=11,
     name="global_unblock",

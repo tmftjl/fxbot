@@ -27,18 +27,28 @@ class MatchResult:
 Match = Callable[[Event], MatchResult | None]
 
 
-def command_match(command: str, aliases: Iterable[str] = (), *, prefixes: tuple[str, ...] = ("#", "＃", "/")) -> Match:
+def command_match(
+    command: str,
+    aliases: Iterable[str] = (),
+    *,
+    prefixes: tuple[str, ...] = ("#", "＃", "/"),
+    allow_compact: bool = False,
+) -> Match:
+    """allow_compact 允许命令词与参数之间不加空白。"""
     if isinstance(aliases, str):
         raise TypeError("aliases 必须是命令词集合")
     words = (command, *aliases)
     if any(not isinstance(word, str) or not word or any(ch.isspace() for ch in word) for word in words):
         raise ValueError("命令词必须非空且不含空白")
+    separator = r"\s*" if allow_compact else r"\s+"
     expression = re.compile(
         r"^(?:"
         + "|".join(re.escape(prefix) for prefix in prefixes)
         + r")("
-        + "|".join(re.escape(word) for word in sorted(set(words)))
-        + r")(?:\s+(.*))?$"
+        + "|".join(re.escape(word) for word in sorted(set(words), key=lambda word: (-len(word), word)))
+        + r")(?:"
+        + separator
+        + r"(.*))?$"
     )
 
     def match(event: Event) -> MatchResult | None:

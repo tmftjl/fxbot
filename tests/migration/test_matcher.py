@@ -45,6 +45,28 @@ class MatcherTests(unittest.IsolatedAsyncioTestCase):
         PluginRuntime(self.context, definition).install()
         await self.app.start()
 
+    async def test_compact_command_requires_opt_in(self):
+        strict = command_match("禁用表情")
+        self.assertIsNone(strict(event("#禁用表情打胶")))
+        self.assertEqual(strict(event("#禁用表情 打胶")).arguments, "打胶")
+        compact = command_match("全局禁用表情", allow_compact=True)
+        self.assertEqual(compact(event("#全局禁用表情打胶")).arguments, "打胶")
+        self.assertEqual(compact(event("#全局禁用表情 打胶")).arguments, "打胶")
+        self.assertEqual(compact(event("#全局禁用表情")).arguments, "")
+
+    async def test_on_command_allow_compact_passes_arguments(self):
+        seen = []
+        matcher = on_command("全局禁用表情", name="compact", allow_compact=True)
+
+        @matcher.handle()
+        async def handle(ctx):
+            seen.append(ctx.arguments)
+
+        await self.install(matcher)
+        await self.app.router.dispatch(self.bot, event("#全局禁用表情打胶"))
+        await self.app.router.dispatch(self.bot, event("#全局禁用表情 打胶"))
+        self.assertEqual(seen, ["打胶", "打胶"])
+
     async def test_one_context_reaches_permission_rule_and_all_handlers(self):
         contexts = []
 

@@ -338,6 +338,15 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         message = self.bot._sender.await_args.args[1]["message"]
         self.assertEqual([segment["type"] for segment in message], ["image"])
 
+    async def test_pokedex_query_without_space_after_command(self) -> None:
+        with (
+            patch.object(commands_info, "find_pet", return_value=("1", {"name": "喵喵"})) as find_pet,
+            patch.object(commands_info, "render_pokedex_image", AsyncMock(return_value=b"PNG")),
+        ):
+            result = await self.dispatch("#图鉴喵喵")
+        self.assertEqual(result.failed, ())
+        find_pet.assert_called_once_with("喵喵")
+
     async def test_admin_subscribes_and_member_is_denied(self) -> None:
         denied = await self.dispatch("#开启远行商人", role="member")
         self.assertTrue(denied.denied)

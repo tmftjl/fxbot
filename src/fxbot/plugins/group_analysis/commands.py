@@ -14,7 +14,7 @@ from ...core.application import Application
 from ...permission.authorization import Authorizer
 
 COMMAND_NAME = "group_analysis_daily"
-PATTERN = re.compile(r"^\s*[#＃/／]群聊分析(?:\s+(\d{1,2}))?\s*$")
+PATTERN = re.compile(r"^\s*[#＃/／]群聊分析(?:\s*(\d{1,2}))?\s*$")
 
 
 analysis_matcher = on_regex(PATTERN.pattern, name=COMMAND_NAME, display_name="群聊分析", level="all", scene="group")

@@ -19,7 +19,7 @@ from .resource_downloader import ensure_rocom_resources
 ATTRIBUTE_EFFECTIVENESS_IMAGE = POKEDEX_DIR / "attribute_effectiveness.png"
 
 pokedex_query = on_regex(
-    r"^[#＃]图鉴\s+(.+?)\s*$",
+    r"^[#＃]图鉴\s*(.+?)\s*$",
     name="rocom_pokedex_query",
     display_name="洛克图鉴",
     priority=5,
@@ -29,7 +29,7 @@ pokedex_query = on_regex(
 )
 
 skill_query = on_regex(
-    r"^[#＃]技能信息\s+(.+?)\s*$",
+    r"^[#＃]技能信息\s*(.+?)\s*$",
     name="rocom_skill_query",
     display_name="洛克技能信息",
     priority=5,
@@ -39,7 +39,7 @@ skill_query = on_regex(
 )
 
 breed_query = on_regex(
-    r"^[#＃]配种\s+(\S+)\s+(\S+)\s*$",
+    r"^[#＃]配种\s*(\S+)\s+(\S+)\s*$",
     name="rocom_breed_query",
     display_name="洛克配种查询",
     priority=5,
@@ -49,7 +49,7 @@ breed_query = on_regex(
 )
 
 egg_query = on_regex(
-    r"^[#＃](?:精灵蛋|查蛋)\s+([0-9]+(?:\.[0-9]+)?)\s+([0-9]+(?:\.[0-9]+)?)(?:\s+(炫彩|同乘))?\s*$",
+    r"^[#＃](?:精灵蛋|查蛋)\s*([0-9]+(?:\.[0-9]+)?)\s+([0-9]+(?:\.[0-9]+)?)(?:\s+(炫彩|同乘))?\s*$",
     name="rocom_egg_query",
     display_name="洛克精灵蛋查询",
     priority=5,
@@ -59,7 +59,7 @@ egg_query = on_regex(
 )
 
 pet_search = on_regex(
-    r"^[#＃]查找精灵\s+(.+?)\s*$",
+    r"^[#＃]查找精灵\s*(.+?)\s*$",
     name="rocom_pet_search",
     display_name="洛克查找精灵",
     priority=5,

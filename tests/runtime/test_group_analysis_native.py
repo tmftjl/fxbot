@@ -315,6 +315,12 @@ class ReportPluginTests(unittest.IsolatedAsyncioTestCase):
 class StandaloneReportTests(unittest.TestCase):
     """原始协议查询到数据库、图片发送的完整闭环，不连接真实 QQ 或模型。"""
 
+    def test_command_pattern_accepts_days_without_space(self) -> None:
+        from fxbot.plugins.group_analysis.commands import PATTERN
+
+        self.assertEqual(PATTERN.match("/群聊分析3").group(1), "3")
+        self.assertEqual(PATTERN.match("/群聊分析 3").group(1), "3")
+
     def test_napcat_command_fetches_scoped_history_persists_and_sends_report(self) -> None:
         system = deepcopy(SYSTEM_DEFAULTS)
         system["chat"]["enabled"] = False
