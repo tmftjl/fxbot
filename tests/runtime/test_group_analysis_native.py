@@ -38,6 +38,32 @@ FIRST = SessionTarget("onebot11", "100", "group", "300")
 SECOND = SessionTarget("onebot11", "101", "group", "300")
 
 
+class LocalHistory:
+    """本地历史查询替身，按时间窗口返回消息。"""
+
+    def __init__(self, items):
+        self.items = items
+        self.calls = []
+
+    def messages_between(self, platform, bot_id, target_id, *, kind="group", start, end, limit):
+        self.calls.append(
+            {
+                "platform": platform,
+                "bot_id": bot_id,
+                "target_id": target_id,
+                "kind": kind,
+                "start": start,
+                "end": end,
+                "limit": limit,
+            }
+        )
+        selected = [
+            item for item in sorted(self.items, key=lambda row: row["created_at"])
+            if start <= item["created_at"] < end
+        ]
+        return selected[-limit:]
+
+
 class ReportConfigTests(unittest.TestCase):
     """配置不能猜测平台归属，也不能把错误值强制转换成有效计划。"""
 
@@ -96,8 +122,11 @@ class HourlyLayoutTests(unittest.TestCase):
         self.assertEqual(stats["range_label"], "最近 3 天（截至 11-25 16:25）")
 
 
+DEFAULT_HISTORY = object()
+
+
 class ReportGenerationTests(unittest.IsolatedAsyncioTestCase):
-    """按完整会话去重并持久化，不接受跨连接数据。"""
+    """按完整会话去重并持久化，只读取本地历史，不接受跨连接数据。"""
 
     async def asyncSetUp(self) -> None:
         self.settings = deepcopy(config.DEFAULTS)
@@ -110,55 +139,103 @@ class ReportGenerationTests(unittest.IsolatedAsyncioTestCase):
         )
         self.render = self.enterContext(patch.object(report, "render_report", AsyncMock(return_value=b"PNG")))
         self.bot = OneBot11ExtendedClient("100", AsyncMock())
-        self.history = self.enterContext(
-            patch.object(
-                self.bot,
-                "fetch_group_history",
-                AsyncMock(
-                    return_value=[
-                        HistoryMessage("1", 100000, "200", "成员", "正文"),
-                    ]
-                ),
-            )
-        )
+        self.local = LocalHistory([self.local_item()])
 
-    async def generate(self, bot=None, target=FIRST, **kwargs):
+    @staticmethod
+    def local_item(message_id: str = "1", text: str = "正文", **overrides):
+        item = {
+            "message_id": message_id,
+            "created_at": 100000,
+            "user_id": "200",
+            "user_name": "成员",
+            "text": text,
+            "images": 0,
+            "segments": [{"type": "text", "text": text}],
+        }
+        item.update(overrides)
+        return item
+
+    async def generate(self, bot=None, target=FIRST, history=DEFAULT_HISTORY, **kwargs):
+        if history is DEFAULT_HISTORY:
+            history = self.local
         return await report.generate(
-            bot or self.bot, target, days=1, end=110000, label="测试", report_date="2026-11-13", **kwargs
+            bot or self.bot,
+            target,
+            days=1,
+            end=110000,
+            label="测试",
+            report_date="2026-11-13",
+            history=history,
+            **kwargs,
         )
 
     async def test_result_uses_scoped_target_and_default_persona_session(self) -> None:
         result = await self.generate()
         self.assertTrue(result.ok)
         self.assertEqual(result.image, b"PNG")
-        self.history.assert_awaited_once_with(FIRST, start_time=23600, end_time=110000, limit=1000)
+        self.assertEqual(
+            self.local.calls[0],
+            {
+                "platform": "onebot11",
+                "bot_id": "100",
+                "target_id": "300",
+                "kind": "group",
+                "start": 23600,
+                "end": 110000,
+                "limit": 1000,
+            },
+        )
         report.resolve_persona.assert_called_once_with(FIRST.key())
+        self.bot._sender.assert_not_awaited()
 
     async def test_same_group_id_different_bots_do_not_share_running_lock(self) -> None:
         await self.generate()
         other = OneBot11ExtendedClient("101", AsyncMock())
-        with patch.object(
-            other, "fetch_group_history", AsyncMock(return_value=[HistoryMessage("2", 100000, "200", "成员", "正文")])
-        ):
-            self.assertTrue((await self.generate(other, SECOND)).ok)
+        self.assertTrue((await self.generate(other, SECOND)).ok)
+        self.assertEqual(self.local.calls[1]["bot_id"], "101")
+        other._sender.assert_not_awaited()
 
-    async def test_no_history_capability_returns_unsupported_without_query(self) -> None:
-        bot = OneBot11Client("100", AsyncMock())
-        self.assertEqual((await self.generate(bot)).reason, "unsupported")
+    async def test_missing_history_store_returns_unsupported_without_model(self) -> None:
+        self.assertEqual((await self.generate(history=None)).reason, "unsupported")
         self.analyze.assert_not_awaited()
-        bot._sender.assert_not_awaited()
+        self.bot._sender.assert_not_awaited()
 
-    async def test_malformed_version_is_fetch_failure_not_unhandled_exception(self) -> None:
-        sender = AsyncMock(return_value={})
-        bot = OneBot11ExtendedClient("100", sender)
-        result = await self.generate(bot)
+    async def test_local_history_maps_archive_and_skips_recalled(self) -> None:
+        local = LocalHistory(
+            [
+                self.local_item(
+                    "L1",
+                    "",
+                    images=1,
+                    reply={"message_id": "L0"},
+                    segments=[{"type": "image", "expired": True, "src": ""}],
+                ),
+                self.local_item("L2", "已撤回", recalled=1),
+            ]
+        )
+        result = await self.generate(history=local)
+        self.assertTrue(result.ok)
+        self.assertEqual(self.render.await_args.args[0]["stats"]["total"], 1)
+        self.assertEqual(self.analyze.await_args.args[1][0]["content"], "[回复:L0] [图片]")
+        self.bot._sender.assert_not_awaited()
+
+    async def test_local_history_works_without_platform_history_capability(self) -> None:
+        sender = AsyncMock()
+        result = await self.generate(OneBot11Client("100", sender))
+        self.assertTrue(result.ok)
+        sender.assert_not_awaited()
+
+    async def test_empty_local_history_is_too_few_without_platform_query(self) -> None:
+        result = await self.generate(history=LocalHistory([]))
         self.assertFalse(result.ok)
-        self.assertEqual(result.reason, "fetch_failed")
-        sender.assert_awaited_once_with("get_version_info", {})
+        self.assertEqual(result.reason, "too_few")
         self.analyze.assert_not_awaited()
+        self.bot._sender.assert_not_awaited()
 
     async def test_internal_error_propagates_and_releases_running_marker(self) -> None:
-        self.history.side_effect = RuntimeError("implementation bug")
+        self.enterContext(
+            patch.object(self.local, "messages_between", side_effect=RuntimeError("implementation bug"))
+        )
         with self.assertRaisesRegex(RuntimeError, "implementation bug"):
             await self.generate()
         self.assertFalse(report.is_running(FIRST.key()))
@@ -170,20 +247,21 @@ class ReportGenerationTests(unittest.IsolatedAsyncioTestCase):
             entered.set()
             await asyncio.Event().wait()
 
-        self.history.side_effect = waiting
-        task = asyncio.create_task(self.generate())
-        await asyncio.wait_for(entered.wait(), 1)
-        self.assertTrue(report.is_running(FIRST.key()))
-        self.assertEqual((await self.generate()).reason, "busy")
-        task.cancel()
-        with self.assertRaises(asyncio.CancelledError):
-            await task
+        with patch.object(report, "collect_local_messages", side_effect=waiting):
+            task = asyncio.create_task(self.generate())
+            await asyncio.wait_for(entered.wait(), 1)
+            self.assertTrue(report.is_running(FIRST.key()))
+            self.assertEqual((await self.generate()).reason, "busy")
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
         self.assertFalse(report.is_running(FIRST.key()))
 
     async def test_wrong_connection_rejected_before_history_or_model(self) -> None:
         with self.assertRaises(ValueError):
             await self.generate(target=SECOND)
-        self.history.assert_not_awaited()
+        self.assertEqual(self.local.calls, [])
+        self.bot._sender.assert_not_awaited()
 
     def test_group_allowlist_uses_bare_group_id(self) -> None:
         self.settings["basic"]["groups"] = ["300"]
@@ -220,7 +298,12 @@ class ReportPluginTests(unittest.IsolatedAsyncioTestCase):
         with patch("fxbot.plugins.group_analysis.scheduler.ReportSchedule", return_value=self.feature):
             load_plugins(
                 PluginContext(
-                    self.app, self.scheduler, self.authorizer, self.notifications, self.authorizer.configuration
+                    self.app,
+                    self.scheduler,
+                    self.authorizer,
+                    self.notifications,
+                    self.authorizer.configuration,
+                    LocalHistory([]),
                 ),
                 (PluginDefinition("group_analysis", "fxbot.plugins.group_analysis"),),
             )
@@ -313,7 +396,7 @@ class ReportPluginTests(unittest.IsolatedAsyncioTestCase):
 
 
 class StandaloneReportTests(unittest.TestCase):
-    """原始协议查询到数据库、图片发送的完整闭环，不连接真实 QQ 或模型。"""
+    """本地历史读取到图片发送的完整闭环，不连接真实 QQ 或模型。"""
 
     def test_command_pattern_accepts_days_without_space(self) -> None:
         from fxbot.plugins.group_analysis.commands import PATTERN
@@ -321,7 +404,7 @@ class StandaloneReportTests(unittest.TestCase):
         self.assertEqual(PATTERN.match("/群聊分析3").group(1), "3")
         self.assertEqual(PATTERN.match("/群聊分析 3").group(1), "3")
 
-    def test_napcat_command_fetches_scoped_history_persists_and_sends_report(self) -> None:
+    def test_command_reads_local_history_and_sends_report(self) -> None:
         system = deepcopy(SYSTEM_DEFAULTS)
         system["chat"]["enabled"] = False
         settings = deepcopy(config.DEFAULTS)
@@ -333,12 +416,29 @@ class StandaloneReportTests(unittest.TestCase):
             "chat_quality_analysis_enabled",
         ):
             settings["analysis_features"][key] = False
+        timestamp = int(time.time()) - 100
+        local_items = [
+            {
+                "message_id": "11",
+                "created_at": timestamp,
+                "user_id": "200",
+                "user_name": "成员",
+                "text": "真实历史",
+                "images": 0,
+                "segments": [{"type": "text", "text": "真实历史"}],
+            }
+        ]
         with (
             patch.object(get_manager(), "get_system", side_effect=lambda: deepcopy(system)),
             patch.object(config.REG, "load", side_effect=lambda: deepcopy(settings)),
             patch.object(report, "render_report", AsyncMock(return_value=b"PNG-report")) as render,
         ):
             app = create_app(Settings("test-only"))
+            history_patch = patch.object(
+                app.state.services.history, "messages_between", return_value=local_items
+            )
+            history_patch.start()
+            self.addCleanup(history_patch.stop)
             with TestClient(app) as client:
                 with client.websocket_connect("/onebot/v11/ws", headers=dict(HEADERS)) as websocket:
                     incoming = payload()
@@ -351,24 +451,6 @@ class StandaloneReportTests(unittest.TestCase):
                         data = {}
                         if action["action"] == "get_group_info":
                             data = {"group_id": 300, "group_name": "测试群"}
-                        elif action["action"] == "get_version_info":
-                            data = {"app_name": "NapCat.Onebot"}
-                        elif action["action"] == "get_group_msg_history":
-                            self.assertEqual(action["params"]["group_id"], 300)
-                            self.assertTrue(action["params"]["reverseOrder"])
-                            timestamp = int(time.time())
-                            message = {
-                                "message_id": 11,
-                                "message_seq": 110,
-                                "group_id": 300,
-                                "user_id": 200,
-                                "sender": {"nickname": "成员"},
-                                "message_type": "group",
-                                "time": timestamp - 100,
-                                "message": [{"type": "text", "data": {"text": "真实历史"}}],
-                            }
-                            oldest = {**message, "message_id": 10, "message_seq": 100, "time": timestamp - 90000}
-                            data = {"messages": [oldest, message]}
                         elif action["action"] == "send_group_msg":
                             self.assertEqual(action["params"]["group_id"], 300)
                             data = {"message_id": 99}
@@ -380,14 +462,5 @@ class StandaloneReportTests(unittest.TestCase):
                                 action["params"]["message"][0]["data"]["file"], "base64://UE5HLXJlcG9ydA=="
                             )
                             break
-                    self.assertEqual(
-                        seen,
-                        [
-                            "send_group_msg",
-                            "get_group_info",
-                            "get_version_info",
-                            "get_group_msg_history",
-                            "send_group_msg",
-                        ],
-                    )
+                    self.assertEqual(seen, ["send_group_msg", "get_group_info", "send_group_msg"])
                     self.assertEqual(render.await_args.args[0]["stats"]["total"], 1)

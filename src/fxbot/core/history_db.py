@@ -14,7 +14,7 @@ from dataclasses import dataclass
 
 from ..db.resources import SQLiteDatabase
 from ..config import get_manager
-from .history_payload import MEMORY_SECONDS, media_cache_hours, text_archive
+from .history_payload import MEMORY_SECONDS, media_cache_hours, segments_text, text_archive
 
 Key = tuple[str, str, str, str]
 
@@ -104,6 +104,7 @@ class HistoryDatabase:
                 )
                 connection.execute("INSERT INTO history_state VALUES ('activity_time_v2',1)")
         self._migrate_archive()
+        self._migrate_text_placeholders()
 
     def _reload_cache_config(self) -> None:
         self._media_cache_hours = media_cache_hours()
@@ -134,6 +135,36 @@ class HistoryDatabase:
                     connection.execute("UPDATE history SET payload=? WHERE id=?", (
                         json.dumps(text_archive(item), ensure_ascii=False), row["id"],
                     ))
+                last_id = rows[-1]["id"]
+
+    def _migrate_text_placeholders(self) -> None:
+        """为旧记录补齐图片、表情等非文本占位，并同步富媒体缓存里的文本。"""
+        with self.database.read() as connection:
+            if connection.execute("SELECT 1 FROM history_state WHERE name='text_placeholders_v1'").fetchone():
+                return
+        last_id = 0
+        while True:
+            with self.database.write() as connection:
+                rows = connection.execute(
+                    "SELECT id,payload FROM history WHERE id>? ORDER BY id LIMIT 500", (last_id,)
+                ).fetchall()
+                if not rows:
+                    connection.execute("INSERT OR REPLACE INTO history_state VALUES ('text_placeholders_v1',1)")
+                    break
+                for row in rows:
+                    item = json.loads(row["payload"])
+                    text = segments_text(item.get("segments") or [])
+                    if not text or text == str(item.get("text") or ""):
+                        continue
+                    item["text"] = text
+                    connection.execute(
+                        "UPDATE history SET payload=? WHERE id=?",
+                        (json.dumps(item, ensure_ascii=False, separators=(",", ":")), row["id"]),
+                    )
+                    connection.execute(
+                        "UPDATE history_rich SET payload=json_set(payload,'$.text',?) WHERE id=?",
+                        (text, row["id"]),
+                    )
                 last_id = rows[-1]["id"]
 
     def _store_rich(self, connection: sqlite3.Connection, key: Key, item: dict[str, Any], hours: int) -> None:
@@ -397,6 +428,16 @@ class HistoryDatabase:
         self, key: Key, limit: int, before: int | None = None, after: int | None = None
     ) -> list[dict[str, Any]]:
         return self.page(key, limit, before, after)[0]
+
+    def range_messages(self, key: Key, start: int, end: int, limit: int) -> list[dict[str, Any]]:
+        """取时间窗口内最新的 limit 条消息，按时间升序返回。"""
+        with self.database.read() as connection:
+            rows = connection.execute(
+                "SELECT payload FROM history WHERE platform=? AND bot_id=? AND kind=? AND target_id=? "
+                "AND created_at>=? AND created_at<? ORDER BY created_at DESC, id DESC LIMIT ?",
+                (*key, start, end, limit),
+            ).fetchall()
+        return [json.loads(row[0]) for row in reversed(rows)]
 
     def direction(self, platform: str, bot_id: str, message_id: str) -> str:
         with self.database.read() as connection:

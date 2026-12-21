@@ -12,6 +12,7 @@ from ...core.errors import ActionFailed
 from ...core.plugin import scheduled
 from ...core.scheduler import Daily
 from ...core.application import Application
+from ...core.history import HistoryStore
 from ...runtime.notifications import NotificationService
 
 JOB_NAME = "group_analysis:daily"
@@ -20,9 +21,15 @@ JOB_NAME = "group_analysis:daily"
 class ReportSchedule:
     """配置保存后重新排期；按群号选择能查询到该群的在线 Bot。"""
 
-    def __init__(self, application: Application, notifications: NotificationService) -> None:
+    def __init__(
+        self,
+        application: Application,
+        notifications: NotificationService,
+        history: HistoryStore | None = None,
+    ) -> None:
         self.application = application
         self.notifications = notifications
+        self.history = history
 
     def _valid(self, target: SessionTarget) -> bool:
         return is_enabled() and target.target_id in auto_groups() and group_allowed(target.key())
@@ -30,7 +37,7 @@ class ReportSchedule:
     async def _resolve(self, group_id: str) -> tuple[BotClient, SessionTarget] | None:
         """配置只存群号，发送前找出能查询到该群的在线 Bot。"""
         for bot in self.application.bots:
-            if Capability.HISTORY not in bot.capabilities or Capability.TARGET_LOOKUP not in bot.capabilities:
+            if Capability.TARGET_LOOKUP not in bot.capabilities:
                 continue
             target = SessionTarget(bot.platform, bot.bot_id, "group", group_id)
             try:
@@ -64,6 +71,7 @@ class ReportSchedule:
                 report_date=report_date,
                 group_name=await group_name_for(bot, target),
                 session_id=key,
+                history=self.history,
             )
             if not result.ok:
                 logger.info("自动群日报跳过: {} / {}", key, result.reason)
@@ -87,4 +95,5 @@ def daily_plan(context):
 
 @scheduled(plan=daily_plan, watch_config=True, name="daily")
 async def daily(context):
-    await ReportSchedule(context.app_services.application, context.notifications).run()
+    history = getattr(context.app_services, "history", None)
+    await ReportSchedule(context.app_services.application, context.notifications, history).run()

@@ -16,6 +16,59 @@ def media_cache_hours() -> int:
     return get_manager().get_system()["history"]["media_cache_hours"]
 
 
+def segments_text(segments: Any) -> str:
+    """从归档消息段重建带类型占位的纯文本。"""
+    if not isinstance(segments, list):
+        return ""
+    parts: list[str] = []
+    for segment in segments:
+        if not isinstance(segment, dict):
+            continue
+        kind = str(segment.get("type") or "")
+        if kind == "text":
+            parts.append(str(segment.get("text") or ""))
+        elif kind == "mention":
+            name = str(segment.get("name") or segment.get("user_id") or "").strip()
+            if name:
+                parts.append(f"@{name} ")
+        elif kind == "markdown":
+            content = segment.get("content")
+            if isinstance(content, str):
+                parts.append(content)
+        elif kind == "card":
+            content = segment.get("content") if isinstance(segment.get("content"), dict) else {}
+            title = content.get("title") or content.get("description")
+            parts.append(str(title) if title else "[图文卡片]")
+        elif kind == "image":
+            parts.append("[图片]")
+        elif kind == "face":
+            parts.append("[表情]")
+        elif kind == "video":
+            parts.append("[视频]")
+        elif kind in {"voice", "audio", "record"}:
+            parts.append("[语音]")
+        elif kind == "file":
+            name = str(segment.get("name") or "").strip()
+            parts.append(f"[文件] {name}" if name else "[文件]")
+        elif kind == "forward":
+            parts.append("[转发]")
+        elif kind == "ark":
+            parts.append("[卡片]")
+        elif kind == "unknown":
+            sub = str(segment.get("kind") or "").lower()
+            if sub == "emoji":
+                parts.append("[表情]")
+            elif sub in {"json", "xml", "embed", "ark"} or sub.endswith(("json", "xml")):
+                parts.append("[卡片]")
+            else:
+                text = segment.get("text")
+                if isinstance(text, str) and text:
+                    parts.append(text)
+        elif kind in {"onebot11:json", "onebot11:xml", "qq:ark", "qq:embed"}:
+            parts.append("[卡片]")
+    return "".join(parts).strip()
+
+
 def text_archive(item: dict[str, Any]) -> dict[str, Any]:
     """文本、身份和引用关系永久保存；媒体内容只留类型占位。"""
     archived = deepcopy(item)

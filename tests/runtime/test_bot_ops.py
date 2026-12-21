@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import json
 import asyncio
 import tempfile
 import unittest
@@ -229,11 +230,99 @@ class HistoryStoreTests(unittest.TestCase):
         ]
         self.store._record(event)
         item = self.store.messages("onebot11", "100", "300")[0]
-        self.assertEqual(item["text"], "@小明 你好")
+        self.assertEqual(item["text"], "@小明 你好[转发]")
         self.assertEqual(item["mentions"], [{"user_id": "42", "name": "小明"}])
         self.assertEqual(item["reply"], {"message_id": "m1"})
         self.assertTrue(item["forward"])
         self.assertEqual(item["forward_id"], "fwd-1")
+
+    def test_non_text_segments_are_rendered_as_placeholders(self) -> None:
+        event = group_event("m11", text="")
+        event.message.segments = [
+            MessageSegment("reply", {"message_id": "m1"}),
+            MessageSegment("mention_all"),
+            MessageSegment.text("看图"),
+            MessageSegment("image", {"url": "https://example.com/a.png"}),
+            MessageSegment("onebot11:face", {"id": "14"}),
+            MessageSegment("video", {"url": "https://example.com/v.mp4"}),
+            MessageSegment("voice", {"url": "https://example.com/a.ogg"}),
+            MessageSegment("file", {"file": "https://example.com/a.zip", "name": "资料.zip"}),
+            MessageSegment("forward", {"id": "fwd-1"}),
+            MessageSegment("onebot11:json", {"data": "{}"}),
+        ]
+        self.store._record(event)
+        item = self.store.messages("onebot11", "100", "300")[0]
+        self.assertEqual(
+            item["text"],
+            "@全体成员 看图[图片][表情][视频][语音][文件] 资料.zip[转发][卡片]",
+        )
+        self.assertEqual(item["images"], 1)
+        self.assertEqual(item["mentions"], [{"user_id": "all", "name": "全体成员"}])
+
+    def test_messages_between_returns_window_latest_limit_in_time_order(self) -> None:
+        for index, timestamp in enumerate((100, 200, 300), start=1):
+            event = replace(
+                group_event(f"m{index}", text=f"第{index}条"),
+                occurred_at=datetime.fromtimestamp(timestamp, timezone.utc),
+            )
+            self.store._record(event)
+        items = self.store.messages_between("onebot11", "100", "300", start=150, end=301, limit=10)
+        self.assertEqual([item["text"] for item in items], ["第2条", "第3条"])
+        latest = self.store.messages_between("onebot11", "100", "300", start=150, end=301, limit=1)
+        self.assertEqual([item["text"] for item in latest], ["第3条"])
+        with self.assertRaises(ValueError):
+            self.store.messages_between("onebot11", "100", "300", start=10, end=10, limit=1)
+
+    def test_legacy_records_get_text_placeholders_on_reopen(self) -> None:
+        path = self.store.path
+        self.store._db.close()
+        legacy = {
+            "id": 1797000000001,
+            "revision": 1797000000001,
+            "message_id": "legacy-1",
+            "user_id": "200",
+            "user_name": "成员",
+            "sender": {"id": "200", "name": "成员"},
+            "text": "",
+            "images": 1,
+            "recalled": 0,
+            "created_at": 1797000000,
+            "direction": "in",
+            "media": [],
+            "mentions": [],
+            "reply": None,
+            "forward": False,
+            "forward_id": "",
+            "chat_record": False,
+            "msg_idx": "",
+            "segments": [
+                {"type": "image", "expired": True, "src": ""},
+                {"type": "face", "text": "[表情:14]"},
+            ],
+        }
+        with self.store._db.database.write() as connection:
+            connection.execute(
+                "INSERT INTO history VALUES (?,?,?,?,?,?,?,?,?)",
+                (
+                    legacy["id"], "onebot11", "100", "group", "300", "legacy-1",
+                    legacy["created_at"], json.dumps(legacy, ensure_ascii=False), legacy["revision"],
+                ),
+            )
+            connection.execute(
+                "INSERT INTO history_rich VALUES (?,?,?,?)",
+                (legacy["id"], legacy["created_at"], legacy["created_at"] + 3600,
+                 json.dumps(legacy, ensure_ascii=False)),
+            )
+            connection.execute("DELETE FROM history_state WHERE name='text_placeholders_v1'")
+        reopened = HistoryStore(path)
+        self.addCleanup(reopened._db.close)
+        item = reopened.messages("onebot11", "100", "300")[0]
+        self.assertEqual(item["text"], "[图片][表情]")
+        with reopened._db.database.read() as connection:
+            payload = connection.execute(
+                "SELECT payload FROM history_rich WHERE id=?", (legacy["id"],)
+            ).fetchone()[0]
+        self.assertEqual(json.loads(payload)["text"], "[图片][表情]")
 
     def test_inbound_segments_keep_original_order_and_media(self) -> None:
         event = group_event("mseg", text="")
@@ -247,6 +336,7 @@ class HistoryStoreTests(unittest.TestCase):
         ]
         self.store._record(event)
         item = self.store.messages("onebot11", "100", "300")[0]
+        self.assertEqual(item["text"], "@小明 看图[图片][表情][转发]")
         self.assertEqual(
             [segment["type"] for segment in item["segments"]],
             ["reply", "mention", "text", "image", "face", "forward"],

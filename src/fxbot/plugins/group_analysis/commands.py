@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import time
 
-from ...core import Message, Capability, HandlerContext, MessageSegment
+from ...core import Message, HandlerContext, MessageSegment
 from .config import bounded_days
 from .report import REASON_TEXT, generate, is_running, manual_label, group_name_for
 from ...utils.tz import today_str
@@ -27,7 +27,8 @@ async def analysis(context: HandlerContext) -> None:
 
 async def handle_analysis(context: HandlerContext, application: Application, authorizer: Authorizer) -> None:
     target, bot = context.event.target, context.bot
-    if Capability.HISTORY not in bot.capabilities:
+    history = getattr(context.app_services, "history", None)
+    if history is None:
         await context.finish(REASON_TEXT["unsupported"])
     if is_running(target.key()):
         await context.finish(REASON_TEXT["busy"])
@@ -43,6 +44,7 @@ async def handle_analysis(context: HandlerContext, application: Application, aut
         report_date=today_str(),
         group_name=await group_name_for(bot, target),
         session_id=target.key(),
+        history=history,
     )
     if not result.ok:
         await context.finish(REASON_TEXT[result.reason])

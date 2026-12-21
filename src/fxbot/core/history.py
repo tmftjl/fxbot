@@ -118,6 +118,33 @@ def _file_media(segment: Any) -> tuple[str, dict[str, Any]]:
     return kind, entry
 
 
+def _segment_placeholder(segment: Any) -> str:
+    """为历史文本生成与 NapCat 一致的非文本类型占位。"""
+    kind = segment.type
+    suffix = kind.rsplit(":", 1)[-1]
+    if kind == "image":
+        return "[图片]"
+    if kind == "qq:emoji" or suffix in {"face", "mface"}:
+        return "[表情]"
+    if kind == "video":
+        return "[视频]"
+    if kind in {"voice", "audio", "record"}:
+        return "[语音]"
+    if kind == "file" or suffix in {"file", "onlinefile"}:
+        name = _file_name(segment.data)
+        media_kind = _file_kind(name)
+        if media_kind == "image":
+            return "[图片]"
+        if media_kind == "video":
+            return "[视频]"
+        if media_kind == "voice":
+            return "[语音]"
+        return f"[文件] {name}" if name else "[文件]"
+    if kind in {"onebot11:json", "onebot11:xml", "qq:ark", "qq:embed", "ark"} or suffix in {"json", "xml"}:
+        return "[卡片]"
+    return ""
+
+
 def _format_segments(segments: list[Any]) -> tuple[str, list[dict[str, str]], dict[str, str] | None, bool]:
     """把消息段格式化成可显示文本，并提取提及、引用和合并转发标记。"""
     parts: list[str] = []
@@ -139,12 +166,20 @@ def _format_segments(segments: list[Any]) -> tuple[str, list[dict[str, str]], di
             name = str(segment.data.get("name") or user_id)
             mentions.append({"user_id": user_id, "name": name})
             parts.append(f"@{name} ")
+        elif segment.type == "mention_all":
+            mentions.append({"user_id": "all", "name": "全体成员"})
+            parts.append("@全体成员 ")
         elif segment.type == "reply":
             message_id = segment.data.get("message_id")
             if message_id:
                 reply = {"message_id": str(message_id)}
         elif segment.type in {"forward", "node"} or segment.type.endswith(":forward"):
             forward = True
+            parts.append("[转发]")
+        else:
+            placeholder = _segment_placeholder(segment)
+            if placeholder:
+                parts.append(placeholder)
     return "".join(parts).strip(), mentions, reply, forward
 
 
@@ -1425,6 +1460,28 @@ class HistoryStore:
     def message_direction(self, platform: str, bot_id: str, message_id: str) -> str:
         """返回消息方向；未知消息返回空串。"""
         return self._db.direction(platform, bot_id, message_id)
+
+    def messages_between(
+        self,
+        platform: str,
+        bot_id: str,
+        target_id: str,
+        *,
+        kind: str = "group",
+        start: int,
+        end: int,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        """按时间窗口读取有限历史，返回按时间升序的消息。"""
+        if (
+            type(start) is not int
+            or type(end) is not int
+            or not 0 <= start < end
+            or type(limit) is not int
+            or limit < 1
+        ):
+            raise ValueError("历史时间窗口或条数上限无效")
+        return self._db.range_messages((platform, bot_id, kind, target_id), start, end, limit)
 
     def mark_recalled(self, platform: str, bot_id: str, message_id: str) -> None:
         with self._write_lock:

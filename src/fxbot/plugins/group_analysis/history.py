@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import re
+import asyncio
 from typing import Any
 from datetime import datetime, timedelta
 from dataclasses import dataclass
 
-from ...core import BotClient, SessionTarget, HistoryMessage
+from ...core import SessionTarget, HistoryMessage
+from ...core.history_payload import segments_text
 from ...utils.tz import SHANGHAI_TZ
-from ...core.capabilities import Capability
 
 
 @dataclass(slots=True)
@@ -26,20 +27,54 @@ def day_window(days: int, *, end: int, label: str) -> HistoryWindow:
     return HistoryWindow(start=end - days * 86400, end=end, label=label, days=days)
 
 
-async def collect_messages(
-    bot: BotClient,
+def history_from_local(items: list[dict[str, Any]]) -> list[HistoryMessage]:
+    """把本地历史归档转换成统计所需消息；已撤回消息不参与分析。"""
+    result: list[HistoryMessage] = []
+    for item in items:
+        if item.get("recalled"):
+            continue
+        text = str(item.get("text") or "")
+        if not text.strip():
+            text = segments_text(item.get("segments") or [])
+        reply = item.get("reply")
+        reply_to_id = str(reply.get("message_id") or "") if isinstance(reply, dict) else ""
+        result.append(
+            HistoryMessage(
+                str(item.get("message_id") or ""),
+                int(item.get("created_at") or 0),
+                str(item.get("user_id") or ""),
+                str(item.get("user_name") or ""),
+                text,
+                int(item.get("images") or 0),
+                reply_to_id,
+            )
+        )
+    return result
+
+
+async def collect_local_messages(
+    history: Any,
     target: SessionTarget,
     window: HistoryWindow,
     *,
     limit: int,
     filter_self: bool,
+    bot_id: str,
 ) -> list[HistoryMessage]:
-    """拉取窗口内消息；机器人自己的发言可选排除。"""
-    messages = await bot.capabilities.require(Capability.HISTORY).fetch_group_history(
-        target, start_time=window.start, end_time=window.end, limit=limit
+    """读取本地历史窗口；机器人自己的发言可选排除。"""
+    items = await asyncio.to_thread(
+        history.messages_between,
+        target.platform,
+        target.bot_id,
+        target.target_id,
+        kind=target.kind,
+        start=window.start,
+        end=window.end,
+        limit=limit,
     )
+    messages = history_from_local(items)
     if filter_self:
-        messages = [message for message in messages if message.user_id != bot.bot_id]
+        messages = [message for message in messages if message.user_id != bot_id]
     return [message for message in messages if window.start <= message.timestamp < window.end]
 
 

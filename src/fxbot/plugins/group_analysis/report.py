@@ -6,7 +6,7 @@ import re
 import base64
 import asyncio
 from io import BytesIO
-from typing import Any
+from typing import Any, TYPE_CHECKING
 from datetime import date, timedelta
 from dataclasses import dataclass
 
@@ -16,13 +16,22 @@ from loguru import logger
 
 from fxbot.core.errors import ActionFailed
 
-from ...core import BotClient, Capability, SessionTarget, UnsupportedCapability
+from ...core import BotClient, Capability, HistoryMessage, SessionTarget, UnsupportedCapability
 from .config import get_config, is_enabled, group_allowed, resolve_persona
-from .history import HistoryWindow, build_stats, build_user_stats, collect_messages, build_analysis_messages
+from .history import (
+    HistoryWindow,
+    build_stats,
+    build_user_stats,
+    collect_local_messages,
+    build_analysis_messages,
+)
 from .renderer import render_report
 from .analyzers import analyze
 from ...utils.tz import now
 from ...chat.media import load_image_bytes
+
+if TYPE_CHECKING:
+    from ...core.history import HistoryStore
 
 _RUNNING: set[str] = set()
 _AVATARS: dict[str, str] = {}
@@ -32,7 +41,7 @@ REASON_TEXT = {
     "disabled": "群聊日报功能未启用",
     "group_not_allowed": "本群未启用群聊日报",
     "busy": "该群正在生成日报，请稍后再试",
-    "unsupported": "当前平台不支持拉取群历史消息，无法生成日报",
+    "unsupported": "本地历史不可用，无法生成日报",
     "fetch_failed": "拉取群消息失败，请稍后再试",
     "too_few": "这段时间的消息太少，暂时无法生成日报",
     "failed": "生成日报失败，请稍后再试",
@@ -141,6 +150,7 @@ async def generate(
     report_date: str,
     group_name: str = "",
     session_id: str = "",
+    history: HistoryStore | None = None,
 ) -> ReportResult:
     """同一群同时只跑一份；失败只返回预定义原因，不向用户泄露异常文本。"""
     if target.kind != "group" or (target.platform, target.bot_id) != (bot.platform, bot.bot_id):
@@ -154,26 +164,21 @@ async def generate(
         return ReportResult(False, reason="group_not_allowed")
     if group_id in _RUNNING:
         return ReportResult(False, reason="busy")
-    if Capability.HISTORY not in bot.capabilities:
+    if history is None:
         return ReportResult(False, reason="unsupported")
     _RUNNING.add(group_id)
     try:
         config = get_config()
         basic = config["basic"]
         window = HistoryWindow(start=end - days * 86400, end=end, label=label, days=days)
-        try:
-            messages = await collect_messages(
-                bot,
-                target,
-                window,
-                limit=basic["max_messages"],
-                filter_self=basic["filter_self"],
-            )
-        except UnsupportedCapability:
-            return ReportResult(False, reason="unsupported")
-        except (ActionFailed, TimeoutError, OSError):
-            logger.opt(exception=True).warning(f"[group_analysis] 群 {group_id} 拉取历史消息失败")
-            return ReportResult(False, reason="fetch_failed")
+        messages: list[HistoryMessage] = await collect_local_messages(
+            history,
+            target,
+            window,
+            limit=basic["max_messages"],
+            filter_self=basic["filter_self"],
+            bot_id=bot.bot_id,
+        )
         if len(messages) < basic["min_messages"]:
             return ReportResult(False, reason="too_few")
         features = config["analysis_features"]

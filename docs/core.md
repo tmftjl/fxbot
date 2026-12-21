@@ -437,7 +437,9 @@ V12 未定义的操作直接拒绝。
 通知在异步准入检查后再次验证订阅与连接；离线或已撤销订阅不能改用其他 Bot 发送。
 原生权限检查要求插件和命令节点实际存在；缺失节点不表示开放访问。
 
-群日报使用 `bot.capabilities.require(Capability.HISTORY).fetch_group_history()` 与核心 `HistoryMessage`。
+群日报只通过 `context.app_services.history.messages_between()` 读取核心 `HistoryStore` 的本地
+时间窗口归档，转换成 `HistoryMessage` 后统计与分析；已撤回消息不参与分析，不再查询平台历史。
+手动命令与自动任务都传入当前应用的 `HistoryStore`。
 OneBot V11 客户端提供历史、精华和禁言成员接口，接口注册不等于远端能力确认。
 首次调用扩展动作时通过 `get_version_info` 的 `app_name` 确认已支持的实现：
 接受明确产品族名称（例如 NapCat.Onebot、SnowLuma）；SnowLuma 使用 `reverse_order=True` 与 `message_id`，
@@ -505,5 +507,5 @@ NapCat 使用 `reverseOrder=True` 与 `message_seq`，不通过动作失败切�
 - 文本及身份、引用关系长期保存；富媒体默认仅保留运行期 12 小时，可配置持久缓存 1–8760 小时；
 - 远程媒体保留原链接，浏览器直接加载，不为历史下载原文件或生成缩略图；详见 [Bot 操作台](bot-ops.md)；
 - 插件和后台任务通过 `context.app_services.history` 只读调用
-  `page`、`changes`、`activities`、`find_reply`；
+  `page`、`messages_between`、`changes`、`activities`、`find_reply`；
 - 写入方法不对外暴露，由核心服务自己调用。
