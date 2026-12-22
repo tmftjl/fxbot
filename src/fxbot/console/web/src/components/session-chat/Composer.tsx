@@ -179,7 +179,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const sendCapable = !!bot?.capabilities.send
   const body = mode === 'markdown' ? markdown : text
   const hasContent = mode === 'card' ? Object.values(cardValues).some((value) => value.trim())
-    : mode === 'rich' ? attachments.length > 0 : !!body.trim() || attachments.length > 0
+    : mode === 'rich' ? attachments.length > 0 : !!body.trim() || attachments.length > 0 || mentions.length > 0
 
   useImperativeHandle(
     ref,
