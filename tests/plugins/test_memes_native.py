@@ -95,6 +95,38 @@ FAKE_MEMES = {
             parser_options=[ParserOption(names=["-t", "--text"], args=[ParserArg("value", "str")], help_text="文字")],
         ),
     ),
+    "symmetric": meme_info(
+        "symmetric",
+        ["对称"],
+        min_images=1,
+        max_images=1,
+        tags={"image"},
+        args_type=MemeArgsType(
+            args_model={"properties": {"direction": {"enum": ["left", "right", "top", "bottom"]}}},
+            args_examples=[{"direction": "left"}, {"direction": "right"}],
+            parser_options=[
+                ParserOption(
+                    names=["-d", "--direction"],
+                    args=[ParserArg("direction", "{left,right,top,bottom}", default="left")],
+                    dest="direction",
+                    default="left",
+                    help_text="对称方向",
+                ),
+                ParserOption(
+                    names=["--left", "/左"], dest="direction", action="store_const", help_text="左"
+                ),
+                ParserOption(
+                    names=["--right", "/右"], dest="direction", action="store_const", help_text="右"
+                ),
+                ParserOption(
+                    names=["--top", "/上"], dest="direction", action="store_const", help_text="上"
+                ),
+                ParserOption(
+                    names=["--bottom", "/下"], dest="direction", action="store_const", help_text="下"
+                ),
+            ],
+        ),
+    ),
 }
 
 
@@ -352,6 +384,42 @@ class MemeRouteTests(unittest.IsolatedAsyncioTestCase):
         self.record.assert_awaited_once()
         self.assertEqual(self.calls[-1][0], "send_group_msg")
         self.assertEqual([segment["type"] for segment in self.calls[-1][1]["message"]], ["image"])
+
+    async def test_symmetric_direction_trigger_formats(self) -> None:
+        cases = (
+            ("#对称 右", "right"),
+            ("#对称右", "right"),
+            ("#右对称", "right"),
+            ("#对称 左", "left"),
+            ("#对称左", "left"),
+            ("#左对称", "left"),
+            ("#对称 上", "top"),
+            ("#上对称", "top"),
+            ("#对称 下", "bottom"),
+            ("#下对称", "bottom"),
+        )
+        for text, direction in cases:
+            with self.subTest(text=text):
+                event = self.event([MessageSegment.text(text)])
+                context = HandlerContext(self.bot, event, MatchResult(event.message.plain_text().strip()))
+                self.assertTrue(await native.meme_trigger_rule(context))
+                self.assertEqual(context.state[native.MEME_TRIGGER_KEY], "对称")
+                self.assertEqual(context.state.get(native.MEME_ARGS_KEY), {"direction": direction})
+                self.assertEqual(context.state[native.MEME_MSG_KEY].plain_text(), "")
+
+    async def test_symmetric_right_formats_pass_direction_to_service(self) -> None:
+        self.patch_attr(native, "_sender_avatar_url", return_value="https://avatar.test/a.png")
+        self.patch_attr(native, "download_url", new_callable=AsyncMock, return_value=b"avatar")
+        for text in ("#对称 右", "#对称右", "#右对称"):
+            with self.subTest(text=text):
+                self.calls.clear()
+                self.generate.reset_mock()
+                result = await self.dispatch([MessageSegment.text(text)])
+                self.assertIn("memes:make", result.handled)
+                self.generate.assert_awaited_once_with(
+                    "symmetric", [b"avatar"], [], args={"direction": "right"}
+                )
+                self.assertEqual(self.calls[-1][0], "send_group_msg")
 
     async def test_random_meme_attaches_no_mention_button(self) -> None:
         self.patch_attr(native, "_sender_avatar_url", return_value="https://avatar.test/a.png")

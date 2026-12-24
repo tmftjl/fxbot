@@ -7,7 +7,7 @@ import shlex
 import base64
 import random
 import hashlib
-from typing import Optional
+from typing import Any, Optional
 from datetime import datetime, timezone, timedelta
 from itertools import chain
 
@@ -51,8 +51,70 @@ from ...utils.no_mention import send_image_with_no_mention_button
 
 MEME_TRIGGER_KEY = "_memes_trigger"
 MEME_MSG_KEY = "_memes_msg"
+MEME_ARGS_KEY = "_memes_args"
 
 DEFAULT_PREFIXES = ("#", "＃", "/")
+_DIRECTION_VALUES = {
+    "left": "left",
+    "right": "right",
+    "top": "top",
+    "bottom": "bottom",
+    "左": "left",
+    "右": "right",
+    "上": "top",
+    "下": "bottom",
+}
+_EMBEDDED_DIRECTIONS = tuple(sorted(_DIRECTION_VALUES.items(), key=lambda item: -len(item[0])))
+
+
+def _direction_from_token(token: str) -> Optional[str]:
+    """解析中英文方向词以及 --right / /右 形式。"""
+    value = token.strip().lower()
+    if value in _DIRECTION_VALUES:
+        return _DIRECTION_VALUES[value]
+    for prefix in ("--", "-", "/"):
+        if value.startswith(prefix):
+            candidate = value[len(prefix) :]
+            if candidate in _DIRECTION_VALUES:
+                return _DIRECTION_VALUES[candidate]
+    return None
+
+
+def _supports_direction(trigger: str) -> bool:
+    """判断触发词对应的表情是否声明了 direction 参数。"""
+    for meme_key in _trigger_map_snapshot().get(trigger.lower(), ()):
+        meme = meme_manager.get_meme(meme_key)
+        if meme is None or meme.params_type.args_type is None:
+            continue
+        args_type = meme.params_type.args_type
+        model = args_type.args_model
+        if isinstance(model, dict):
+            properties = model.get("properties")
+            if "direction" in model or (isinstance(properties, dict) and "direction" in properties):
+                return True
+        for option in args_type.parser_options:
+            if option.dest == "direction":
+                return True
+            if any(argument.name == "direction" for argument in option.args):
+                return True
+            if any(name.lstrip("-/").lower() == "direction" for name in option.names):
+                return True
+    return False
+
+
+def _split_direction_trigger(trigger: str, trigger_map: dict[str, list[str]]) -> Optional[tuple[str, str]]:
+    """识别「对称右」「右对称」这类把方向嵌在触发词里的写法。"""
+    lowered = trigger.lower()
+    for alias, direction in _EMBEDDED_DIRECTIONS:
+        if len(trigger) > len(alias) and lowered.endswith(alias):
+            base = trigger[: -len(alias)]
+            if base.lower() in trigger_map and _supports_direction(base):
+                return base, direction
+        if len(trigger) > len(alias) and lowered.startswith(alias):
+            base = trigger[len(alias) :]
+            if base.lower() in trigger_map and _supports_direction(base):
+                return base, direction
+    return None
 
 _PRIORITY3_COMMANDS = (
     command_match("随机表情"),
@@ -171,22 +233,38 @@ async def meme_trigger_rule(ctx: HandlerContext) -> bool:
         return False
 
     parts = rest.split(maxsplit=1)
-    trigger = parts[0].strip()
-    if not trigger:
+    raw_trigger = parts[0].strip()
+    if not raw_trigger:
         return False
     if not meme_manager.ready:
         meme_manager.request_initialization()
         return False
-    if trigger.lower() not in _trigger_map_snapshot():
-        return False
+    trigger_map = _trigger_map_snapshot()
+    args: dict[str, Any] = {}
+    if raw_trigger.lower() in trigger_map:
+        trigger = raw_trigger
+    else:
+        matched = _split_direction_trigger(raw_trigger, trigger_map)
+        if matched is None:
+            return False
+        trigger, direction = matched
+        args["direction"] = direction
 
     arg_text = parts[1] if len(parts) > 1 else ""
+    if arg_text:
+        pieces = arg_text.split(maxsplit=1)
+        direction = _direction_from_token(pieces[0])
+        if direction and _supports_direction(trigger):
+            args["direction"] = direction
+            arg_text = pieces[1].lstrip() if len(pieces) > 1 else ""
     new_segments: list[MessageSegment] = []
     if arg_text:
         new_segments.append(MessageSegment.text(arg_text.lstrip()))
     new_segments.extend(segments[index + 1 :])
     ctx.state[MEME_TRIGGER_KEY] = trigger
     ctx.state[MEME_MSG_KEY] = Message(new_segments)
+    if args:
+        ctx.state[MEME_ARGS_KEY] = args
     return True
 
 
@@ -1148,9 +1226,12 @@ async def _meme(ctx: HandlerContext):
 
     texts, images, _ = await extract_inputs(ctx, meme, msg)
     texts = await normalize_meme_params(ctx, meme, texts, images)
+    args = ctx.state.get(MEME_ARGS_KEY)
+    if not isinstance(args, dict):
+        args = {}
 
     try:
-        result = await generate_meme(meme.key, images, texts, args={})
+        result = await generate_meme(meme.key, images, texts, args=args)
         await record_meme_generation(ctx.event, meme.key)
     except MemeGeneratorException as error:
         await ctx.finish(error.message)
