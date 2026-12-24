@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import json
+import sqlite3
 import asyncio
 import tempfile
 import unittest
@@ -308,21 +309,80 @@ class HistoryStoreTests(unittest.TestCase):
                     legacy["created_at"], json.dumps(legacy, ensure_ascii=False), legacy["revision"],
                 ),
             )
-            connection.execute(
-                "INSERT INTO history_rich VALUES (?,?,?,?)",
-                (legacy["id"], legacy["created_at"], legacy["created_at"] + 3600,
-                 json.dumps(legacy, ensure_ascii=False)),
-            )
             connection.execute("DELETE FROM history_state WHERE name='text_placeholders_v1'")
         reopened = HistoryStore(path)
         self.addCleanup(reopened._db.close)
         item = reopened.messages("onebot11", "100", "300")[0]
         self.assertEqual(item["text"], "[图片][表情]")
+
+    def test_archived_image_keeps_original_link(self) -> None:
+        event = group_event("img-link", text="")
+        event.message.segments = [
+            MessageSegment("image", {"url": "https://example.com/a.png", "width": 100, "height": 80})
+        ]
+        self.store._record(event)
+        reopened = HistoryStore(self.store.path)
+        self.addCleanup(reopened._db.close)
+        item = reopened.messages("onebot11", "100", "300")[0]
+        image = item["segments"][0]
+        self.assertEqual(image["src"], "https://example.com/a.png")
+        self.assertEqual((image["width"], image["height"]), (100, 80))
+        self.assertFalse(image.get("expired"))
+        self.assertEqual(item["media"][0]["src"], "https://example.com/a.png")
+
+    def test_legacy_rich_cache_links_merge_into_archive_before_drop(self) -> None:
+        path = self.store.path
+        self.store._db.close()
+        connection = sqlite3.connect(path)
+        try:
+            connection.execute(
+                "CREATE TABLE history_rich (id INTEGER PRIMARY KEY, created_at INTEGER NOT NULL, "
+                "expires_at INTEGER NOT NULL, payload TEXT NOT NULL)"
+            )
+            archived = {
+                "id": 1797000000002,
+                "revision": 1797000000002,
+                "message_id": "legacy-rich",
+                "user_id": "200",
+                "user_name": "成员",
+                "text": "[图片]",
+                "images": 1,
+                "recalled": 0,
+                "created_at": 1797000000,
+                "direction": "in",
+                "media": [{"type": "image", "expired": True, "src": ""}],
+                "segments": [{"type": "image", "expired": True, "src": ""}],
+            }
+            rich = {
+                **archived,
+                "media": [{"type": "image", "src": "https://example.com/old.png"}],
+                "segments": [{"type": "image", "src": "https://example.com/old.png"}],
+            }
+            connection.execute(
+                "INSERT INTO history VALUES (?,?,?,?,?,?,?,?,?)",
+                (
+                    archived["id"], "onebot11", "100", "group", "300", "legacy-rich",
+                    archived["created_at"], json.dumps(archived, ensure_ascii=False), archived["revision"],
+                ),
+            )
+            connection.execute(
+                "INSERT INTO history_rich VALUES (?,?,?,?)",
+                (archived["id"], archived["created_at"], archived["created_at"] + 3600, json.dumps(rich)),
+            )
+            connection.execute("DELETE FROM history_state WHERE name='media_archive_v1'")
+            connection.commit()
+        finally:
+            connection.close()
+        reopened = HistoryStore(path)
+        self.addCleanup(reopened._db.close)
+        item = reopened.messages("onebot11", "100", "300")[0]
+        self.assertEqual(item["segments"][0]["src"], "https://example.com/old.png")
+        self.assertEqual(item["media"][0]["src"], "https://example.com/old.png")
         with reopened._db.database.read() as connection:
-            payload = connection.execute(
-                "SELECT payload FROM history_rich WHERE id=?", (legacy["id"],)
-            ).fetchone()[0]
-        self.assertEqual(json.loads(payload)["text"], "[图片][表情]")
+            table = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_rich'"
+            ).fetchone()
+        self.assertIsNone(table)
 
     def test_inbound_segments_keep_original_order_and_media(self) -> None:
         event = group_event("mseg", text="")

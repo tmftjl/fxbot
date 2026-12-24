@@ -9,7 +9,6 @@ from urllib.parse import urlsplit
 _TIME_RANGE = re.compile(r"^([01]?\d|2[0-3]):[0-5]\d-([01]?\d|2[0-3]):[0-5]\d$")
 
 SYSTEM_DEFAULTS = {
-    "history": {"media_cache_hours": 0},
     "membership": {
         "enabled": False,
         "free_bot_ids": [],
@@ -252,12 +251,6 @@ def validate_system_config(data: dict[str, Any]) -> None:
     """校验对话相关配置；非法值直接抛出，由调用方决定拒绝保存或回退默认。"""
     if not isinstance(data, dict):
         raise ValueError("配置必须是对象")
-    history = data.get("history", {})
-    if not isinstance(history, dict):
-        raise ValueError("history 必须是对象")
-    hours = history.get("media_cache_hours", 0)
-    if type(hours) is not int or not 0 <= hours <= 8760:
-        raise ValueError("history.media_cache_hours 必须是 0 到 8760 的整数")
     system = data.get("system", {})
     if not isinstance(system, dict):
         raise ValueError("system 必须是对象")

@@ -1,4 +1,4 @@
-"""消息文本归档与富媒体缓存的边界。"""
+"""消息文本归档与富媒体引用边界。"""
 
 from __future__ import annotations
 
@@ -6,14 +6,34 @@ from copy import deepcopy
 import re
 from typing import Any
 
-from ..config import get_manager
-
-MEMORY_SECONDS = 12 * 3600
 RICH_TYPES = frozenset({"image", "video", "voice", "file", "forward", "card", "button", "ark"})
+ARCHIVED_SOURCE_PREFIXES = ("http://", "https://", "data:image/", "preview:", "local:")
+MEDIA_TYPES = frozenset({"image", "video", "voice", "file"})
 
 
-def media_cache_hours() -> int:
-    return get_manager().get_system()["history"]["media_cache_hours"]
+def _archived_source(value: Any) -> str:
+    """只归档可直接引用或仍可预览的来源，不保存本地路径和裸 base64。"""
+    if isinstance(value, str) and value.startswith(ARCHIVED_SOURCE_PREFIXES):
+        return value
+    return ""
+
+
+def _archived_media(segment: dict[str, Any]) -> dict[str, Any]:
+    """保留原始链接和尺寸；没有可用来源时退回归档占位。"""
+    kind = str(segment.get("type") or "image")
+    src = _archived_source(segment.get("src"))
+    entry: dict[str, Any] = {"type": kind}
+    if src:
+        entry["src"] = src
+        for key in ("width", "height", "name", "size"):
+            if segment.get(key) is not None:
+                entry[key] = segment[key]
+        return entry
+    entry["expired"] = True
+    entry["src"] = ""
+    if segment.get("name"):
+        entry["name"] = segment["name"]
+    return entry
 
 
 def segments_text(segments: Any) -> str:
@@ -70,15 +90,16 @@ def segments_text(segments: Any) -> str:
 
 
 def text_archive(item: dict[str, Any]) -> dict[str, Any]:
-    """文本、身份和引用关系永久保存；媒体内容只留类型占位。"""
+    """文本、身份和引用关系永久保存；媒体保留原始链接，失效后由客户端按占位展示。"""
     archived = deepcopy(item)
     segments = []
+    media: list[dict[str, Any]] = []
     expired = False
     original_segments = item.get("segments") or []
     if not original_segments:
         original_segments = [{"type": "text", "text": item["text"]}] if item.get("text") else []
-        for media in item.get("media", []):
-            original_segments.append(media if isinstance(media, dict) else {"type": "image"})
+        for entry in item.get("media", []):
+            original_segments.append(entry if isinstance(entry, dict) else {"type": "image"})
         if item.get("images") and not item.get("media"):
             original_segments.append({"type": "image"})
         if item.get("forward"):
@@ -88,13 +109,15 @@ def text_archive(item: dict[str, Any]) -> dict[str, Any]:
         if kind == "forward":
             # 转发是包含正文的消息集合；文本和原始远程媒体引用随归档保存。
             segments.append(deepcopy(segment))
+        elif kind in MEDIA_TYPES:
+            entry = _archived_media(segment)
+            if not entry.get("src"):
+                expired = True
+            media.append(dict(entry))
+            segments.append(entry)
         elif kind in RICH_TYPES:
             expired = True
             placeholder: dict[str, Any] = {"type": kind, "expired": True}
-            if kind in {"image", "video", "voice", "file"}:
-                placeholder["src"] = ""
-            if segment.get("name"):
-                placeholder["name"] = segment["name"]
             if kind == "card":
                 placeholder["content"] = {
                     key: value for key, value in segment.get("content", {}).items()
@@ -118,5 +141,5 @@ def text_archive(item: dict[str, Any]) -> dict[str, Any]:
     reply = archived.get("reply")
     if isinstance(reply, dict):
         reply.pop("segments", None)
-    archived.update(segments=segments, media=[], media_expired=expired or bool(item.get("media")))
+    archived.update(segments=segments, media=media, media_expired=expired)
     return archived

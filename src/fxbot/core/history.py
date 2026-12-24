@@ -30,12 +30,12 @@ from .types import Event, Message, MessageSegment
 from .history_db import HistoryDatabase
 from ..utils.paths import data_dir, cache_dir
 from .capabilities import Capability
-from .history_payload import MEMORY_SECONDS
 
 HISTORY_NAME = "history.db"
 MESSAGES_PER_TARGET = 100
 MAX_CACHED_TARGETS = 128
 CACHE_CLEAN_INTERVAL = 60
+MEMORY_SECONDS = 12 * 3600
 
 
 
@@ -978,17 +978,16 @@ class HistoryStore:
             records.clear()
 
     async def _cleanup_loop(self) -> None:
-        """定期清理到期富媒体缓存；文本归档不自动删除。"""
+        """定期维护数据库并清理旧的运行期媒体预览。"""
         while True:
             try:
-                await asyncio.to_thread(self._db.prune)
                 prune_media_previews()
                 if time.monotonic() - self._last_history_maintenance >= 3600:
                     await asyncio.to_thread(self._db.maintain)
                     self._last_history_maintenance = time.monotonic()
                 removed = await asyncio.to_thread(self._prune_media_locked)
                 if removed:
-                    logger.info("[History] 清理媒体缓存 {} 个", removed)
+                    logger.info("[History] 清理旧媒体缓存 {} 个", removed)
             except Exception:
                 logger.opt(exception=True).warning("[History] 清理媒体缓存失败")
             await asyncio.sleep(CACHE_CLEAN_INTERVAL)
