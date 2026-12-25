@@ -187,8 +187,61 @@ const SPARK_HEIGHT = 124;
 const DAY_ROW_HEIGHT = 16;
 const DAY_BAR_THICKNESS = 8;
 const DAY_CHART_HEIGHT = 360;
-/** 近 60 天总量条形图占满整行后的高度：宽是高的十几倍，压太扁就成了装饰线条。 */
+/** 近 30 天总量条形图半行宽度下的高度：压太扁就成了装饰线条。 */
 const RECENT_TREND_HEIGHT = 132;
+
+interface RecentTrendTotals {
+  dates: string[];
+  values: number[];
+  total: number;
+}
+
+/* 近 30 天每日总量竖条图。画成竖条而不是折线：横向的线在扁比例下会压成一条装饰，
+   竖条则顺着宽度自然排开，每天一根，缺哪天一眼就看出来。 */
+function recentTrendOption(totals: RecentTrendTotals, color: string): EChartsOption {
+  return {
+    animationDuration: 700,
+    animationEasing: 'cubicOut' as const,
+    grid: { left: 2, right: 8, top: 18, bottom: 4, containLabel: true },
+    xAxis: {
+      type: 'category',
+      data: totals.dates,
+      axisLine: { show: false },
+      axisTick: { show: false },
+      axisLabel: { fontSize: 9, hideOverlap: true, margin: 6 },
+    },
+    yAxis: {
+      type: 'value',
+      minInterval: 1,
+      axisLine: { show: false },
+      axisTick: { show: false },
+      axisLabel: { show: false },
+      splitNumber: 2,
+      splitLine: { lineStyle: { type: 'dashed', opacity: 0.45 } },
+      max: (value: { max: number }) => (value.max > 0 ? Math.ceil(value.max * 1.15) : 1),
+    },
+    tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' }, confine: true },
+    series: [
+      {
+        type: 'bar',
+        data: totals.values,
+        barMaxWidth: 12,
+        itemStyle: { color: barFill(color), borderRadius: [3, 3, 0, 0] },
+        emphasis: { itemStyle: { color } },
+        label: {
+          show: true,
+          position: 'top',
+          distance: 2,
+          fontSize: 8,
+          formatter: (params: any) => {
+            const val = Number(params?.value);
+            return val > 0 ? compactTick(val) : '';
+          },
+        },
+      },
+    ],
+  };
+}
 
 type DayBlockKey = 'command' | 'group' | 'personal';
 
@@ -866,11 +919,12 @@ export default function Dashboard() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [monthlyUserGroupData, ramp, todayMD],
   );
-  /* 近 60 天每日命令总数。dailyCommandCounts 一直在拉，但此前只当日历角标和「禁用无数据日」用，
-     一整条时间序列摆在手里却从没画出来 —— 页面底部的空白就是这么来的。
-     键是 yyyy-MM-dd，字典序即时间序，排完直接切片成 MM-DD 当 X 轴。 */
-  const recentCommandTotals = useMemo(() => {
-    const entries = Object.entries(dailyCommandCounts).sort(([a], [b]) => (a < b ? -1 : 1));
+  /* 近 30 天每日命令总数。dailyCommandCounts 仍按 60 天拉（日历角标和「禁用无数据日」要用），
+     这里只取末尾 30 天；键是 yyyy-MM-dd，字典序即时间序，排完直接切片成 MM-DD 当 X 轴。 */
+  const recentCommandTotals = useMemo<RecentTrendTotals>(() => {
+    const entries = Object.entries(dailyCommandCounts)
+      .sort(([a], [b]) => (a < b ? -1 : 1))
+      .slice(-30);
     return {
       dates: entries.map(([d]) => d.slice(5)),
       values: entries.map(([, v]) => v),
@@ -878,52 +932,24 @@ export default function Dashboard() {
     };
   }, [dailyCommandCounts]);
 
-  /* 画成竖条而不是折线：整行宽度是高度的十几倍，横向的线在这个比例下会压成一条装饰，
-     竖条则顺着宽度自然排开，每天一根，缺哪天一眼就看出来。 */
-  const recentTrendOption = useMemo<EChartsOption>(
-    () => ({
-      animationDuration: 700,
-      animationEasing: 'cubicOut' as const,
-      grid: { left: 2, right: 8, top: 18, bottom: 4, containLabel: true },
-      xAxis: {
-        type: 'category',
-        data: recentCommandTotals.dates,
-        axisLine: { show: false },
-        axisTick: { show: false },
-        axisLabel: { fontSize: 9, hideOverlap: true, margin: 6 },
-      },
-      yAxis: {
-        type: 'value',
-        minInterval: 1,
-        axisLine: { show: false },
-        axisTick: { show: false },
-        axisLabel: { show: false },
-        splitNumber: 2,
-        splitLine: { lineStyle: { type: 'dashed', opacity: 0.45 } },
-        max: (value: { max: number }) => (value.max > 0 ? Math.ceil(value.max * 1.15) : 1),
-      },
-      tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' }, confine: true },
-      series: [
-        {
-          type: 'bar',
-          data: recentCommandTotals.values,
-          barMaxWidth: 12,
-          itemStyle: { color: barFill(ramp[0]), borderRadius: [3, 3, 0, 0] },
-          emphasis: { itemStyle: { color: ramp[0] } },
-          label: {
-            show: true,
-            position: 'top',
-            distance: 2,
-            fontSize: 8,
-            formatter: (params: any) => {
-              const val = Number(params?.value);
-              return val > 0 ? compactTick(val) : '';
-            },
-          },
-        },
-      ],
-    }),
+  /* 近 30 天每日发送消息数：/commands 本身就返回最近 30 个自然日，
+     sentCommands 是成功 send 的出站消息数（与月度小图「发送命令」同一口径）。 */
+  const recentSentTotals = useMemo<RecentTrendTotals>(() => {
+    const rows = [...monthlyCommandData].sort((a, b) => (a.date < b.date ? -1 : 1)).slice(-30);
+    return {
+      dates: rows.map((d) => d.date.slice(5)),
+      values: rows.map((d) => d.sentCommands ?? 0),
+      total: rows.reduce((sum, d) => sum + (d.sentCommands ?? 0), 0),
+    };
+  }, [monthlyCommandData]);
+
+  const recentCommandOption = useMemo<EChartsOption>(
+    () => recentTrendOption(recentCommandTotals, ramp[0]),
     [recentCommandTotals, ramp],
+  );
+  const recentSentOption = useMemo<EChartsOption>(
+    () => recentTrendOption(recentSentTotals, ramp[1]),
+    [recentSentTotals, ramp],
   );
 
   const [expandedDay, setExpandedDay] = useState<DayBlockKey | null>(null);
@@ -1481,11 +1507,11 @@ export default function Dashboard() {
           />
         </div>
 
-        {/* 近 60 天总量单独占一整行：60 根竖条在四分之一宽的格子里会挤成一片，
-            摊到全宽才有「哪几天塌了」这种可读性。合计数挂在标题右侧当读数。 */}
-        <div className="mt-3">
+        {/* 近 30 天两张竖条图并排：左命令数、右发送消息数。
+            30 根竖条各占半宽仍有「哪几天塌了」的可读性；合计数挂在各自标题右侧当读数。 */}
+        <div className={cn('grid grid-cols-1 items-start md:grid-cols-2', pageGapClass)}>
           <DataBlock
-            title={"近 60 天命令总数"}
+            title={"近 30 天命令数"}
             icon={ChartColumn}
             extra={
               <span className="text-xs tabular-nums text-muted-foreground">
@@ -1493,7 +1519,19 @@ export default function Dashboard() {
               </span>
             }
           >
-            <EChartsWrapper option={recentTrendOption} height={RECENT_TREND_HEIGHT} />
+            <EChartsWrapper option={recentCommandOption} height={RECENT_TREND_HEIGHT} />
+          </DataBlock>
+
+          <DataBlock
+            title={"近 30 天发送消息数"}
+            icon={MessageSquare}
+            extra={
+              <span className="text-xs tabular-nums text-muted-foreground">
+                {`合计 ${recentSentTotals.total} 条`}
+              </span>
+            }
+          >
+            <EChartsWrapper option={recentSentOption} height={RECENT_TREND_HEIGHT} />
           </DataBlock>
         </div>
       </div>
