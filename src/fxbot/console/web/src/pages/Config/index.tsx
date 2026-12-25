@@ -87,8 +87,14 @@ export default function ConfigPage() {
 
   const allTabs = useMemo<ConfigTab[]>(() => {
     const configured = new Set(tabs.map((tab) => tab.key))
+    const known = new Set(Object.keys(details))
     const permissionOnly = Object.keys(permissions?.sub_plugins ?? {})
-      .filter((key) => !configured.has(key) && key !== 'system')
+      .filter(
+        (key) =>
+          !configured.has(key) &&
+          key !== 'system' &&
+          (key === 'chat' || key === 'runtime' || known.has(key)),
+      )
       .sort((left, right) => {
         const leftName = details[left]?.name || left
         const rightName = details[right]?.name || right
@@ -112,9 +118,9 @@ export default function ConfigPage() {
   const activeCard = cards.find((card) => card.key === activeCardKey) ?? cards[0] ?? null
 
   useEffect(() => {
-    setActiveCardKey(cards[0]?.key ?? '')
+    setActiveCardKey(cards[0]?.key ?? '__permission__')
     setSearch('')
-    // 切换插件时回到该插件的第一个配置卡片。
+    // 切换插件时回到该插件的第一个配置卡片；没有配置卡片时默认打开权限配置。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeTab?.key])
 

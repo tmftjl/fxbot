@@ -12,6 +12,7 @@ from ...core.quote import resolve_quote, reply_message_id
 from ...core.errors import ActionFailed
 from ...core.plugin import on_regex
 from ...utils.duration import parse_duration
+from .recall import handle_bulk_recall
 
 
 def targets(context: HandlerContext, argument: str) -> list[str]:
@@ -304,6 +305,8 @@ recall_msg_matcher = on_regex(r"^[#＃]撤回", name="recall_msg", display_name=
 
 @recall_msg_matcher.handle()
 async def recall_msg(context: HandlerContext) -> None:
+    if await handle_bulk_recall(context):
+        return
     await moderation(context.app_services).handle("recall_msg", context)
 
 
