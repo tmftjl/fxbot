@@ -19,6 +19,7 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Input } from '@/components/ui/input'
+import { Switch } from '@/components/ui/switch'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { Skeleton } from '@/components/ui/skeleton'
 import { SchemaForm } from '@/components/ops/SchemaForm'
@@ -614,9 +615,20 @@ export default function ConfigPage() {
                                         <Badge variant="outline" className="text-2xs">
                                           {levelLabel(layer.level)}
                                         </Badge>
-                                        <Badge variant="secondary" className="text-2xs">
-                                          {layer.enabled !== false ? '已启用' : '已禁用'}
-                                        </Badge>
+                                        <label className="flex shrink-0 cursor-pointer items-center gap-2 text-sm">
+                                          <Switch
+                                            checked={layer.enabled !== false}
+                                            disabled={saving}
+                                            aria-label="启用该命令"
+                                            onCheckedChange={(checked) =>
+                                              updatePermissionLayer(activeTab.key, commandId, {
+                                                ...layer,
+                                                enabled: checked,
+                                              })
+                                            }
+                                          />
+                                          <span className="text-muted-foreground">启用</span>
+                                        </label>
                                       </div>
                                     </div>
                                     <div className="flex flex-wrap items-center gap-1.5 text-2xs text-muted-foreground">
