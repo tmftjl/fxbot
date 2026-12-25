@@ -127,10 +127,7 @@ class RecallCommandTests(unittest.IsolatedAsyncioTestCase):
             recall._WATCHES[("onebot11", "100", "300", "42")],
             (10_000, 10_600),
         )
-        self.assertEqual(
-            bot.sent[-1].plain_text(),
-            "已开启自动撤回：接下来 10分钟内该成员的新消息会被自动撤回",
-        )
+        self.assertEqual(bot.sent, [])
 
     async def test_close_watch_for_target_and_whole_group(self) -> None:
         bot = FakeRecallBot()
@@ -197,7 +194,7 @@ class RecallCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.deleted, ["m2", "m1"])
         self.assertEqual(history.calls[0][0], "recent")
         self.assertEqual(history.calls[0][2]["limit"], 3)
-        self.assertEqual(bot.sent[-1].plain_text(), "已撤回 2 条消息")
+        self.assertEqual(bot.sent, [])
 
     async def test_reply_target_uses_history_author_and_protected_target_rejected(self) -> None:
         bot = FakeRecallBot()
@@ -226,7 +223,7 @@ class RecallCommandTests(unittest.IsolatedAsyncioTestCase):
         context = make_context(bot, event, history)
         await self.run_recall(context)
         self.assertEqual(bot.deleted, ["m2"])
-        self.assertEqual(bot.sent[-1].plain_text(), "已撤回 1 条消息，失败 1 条")
+        self.assertEqual(bot.sent[-1].plain_text(), "撤回失败 1 条：消息已过期")
 
     async def test_missing_target_is_reported(self) -> None:
         bot = FakeRecallBot()

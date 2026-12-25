@@ -35,13 +35,6 @@ def _parse_command(text: str) -> tuple[str, int, str] | None:
     return "count", number, rest
 
 
-def _format_duration(seconds: int) -> str:
-    for unit, size in (("天", 86400), ("小时", 3600), ("分钟", 60)):
-        if seconds % size == 0:
-            return f"{seconds // size}{unit}"
-    return f"{seconds}秒"
-
-
 def _watch_key(event) -> tuple[str, str, str, str]:
     return (event.platform, event.bot_id, event.target.target_id, event.user_id)
 
@@ -167,9 +160,7 @@ async def handle_bulk_recall(context: HandlerContext) -> bool:
     if mode == "watch":
         _purge_watches(now)
         _WATCHES[(event.platform, event.bot_id, event.target.target_id, target_id)] = (now, now + amount)
-        await context.finish(
-            f"已开启自动撤回：接下来 {_format_duration(amount)}内该成员的新消息会被自动撤回"
-        )
+        await context.finish()
         return True
 
     history = getattr(context.app_services, "history", None)
@@ -219,9 +210,9 @@ async def handle_bulk_recall(context: HandlerContext) -> bool:
         await context.finish(f"撤回失败：{last_error}")
         return True
     if failed:
-        await context.finish(f"已撤回 {success} 条消息，失败 {failed} 条")
+        await context.finish(f"撤回失败 {failed} 条：{last_error}")
         return True
-    await context.finish(f"已撤回 {success} 条消息")
+    await context.finish()
     return True
 
 
