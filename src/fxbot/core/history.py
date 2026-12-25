@@ -1482,6 +1482,24 @@ class HistoryStore:
             raise ValueError("历史时间窗口或条数上限无效")
         return self._db.range_messages((platform, bot_id, kind, target_id), start, end, limit)
 
+    def recent_messages_by_user(
+        self,
+        platform: str,
+        bot_id: str,
+        target_id: str,
+        *,
+        kind: str = "group",
+        user_id: str,
+        before: int,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        """读取指定成员在 before 之前最近的未撤回消息，按时间升序返回。"""
+        if not isinstance(user_id, str) or not user_id:
+            raise ValueError("历史查询必须提供有效成员 ID")
+        if type(before) is not int or before < 0 or type(limit) is not int or limit < 1:
+            raise ValueError("历史游标或条数上限无效")
+        return self._db.recent_user_messages((platform, bot_id, kind, target_id), user_id, before, limit)
+
     def mark_recalled(self, platform: str, bot_id: str, message_id: str) -> None:
         with self._write_lock:
             with self._lock:

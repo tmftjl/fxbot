@@ -401,6 +401,20 @@ class HistoryDatabase:
             ).fetchall()
         return [json.loads(row[0]) for row in reversed(rows)]
 
+    def recent_user_messages(
+        self, key: Key, user_id: str, before: int, limit: int
+    ) -> list[dict[str, Any]]:
+        """取指定成员在 before 之前最近的 limit 条未撤回消息，按时间升序返回。"""
+        with self.database.read() as connection:
+            rows = connection.execute(
+                "SELECT payload FROM history WHERE platform=? AND bot_id=? AND kind=? AND target_id=? "
+                "AND json_extract(payload,'$.user_id')=? AND created_at<? "
+                "AND COALESCE(json_extract(payload,'$.recalled'),0)=0 "
+                "ORDER BY created_at DESC, id DESC LIMIT ?",
+                (*key, user_id, before, limit),
+            ).fetchall()
+        return [json.loads(row[0]) for row in reversed(rows)]
+
     def direction(self, platform: str, bot_id: str, message_id: str) -> str:
         with self.database.read() as connection:
             row = connection.execute(

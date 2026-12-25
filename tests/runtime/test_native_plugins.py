@@ -364,6 +364,27 @@ class NativePluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(words.load(GROUP), words._default())
         self.assertEqual(words.path(GROUP).read_text(encoding="utf-8"), "{bad")
 
+    async def test_banword_mute_time_accepts_short_units(self):
+        from fxbot.core.router import _Finished
+
+        words = Banwords(self.service)
+        words.directory = self.root
+        for text, expected in (("30s", 30), ("10m", 600), ("2h", 7200), ("1d", 86400)):
+            with self.subTest(text=text):
+                event = replace(
+                    self.event,
+                    message=Message.text(f"#设置违禁词禁言时间 {text}"),
+                    original_message=None,
+                )
+                context = HandlerContext(
+                    self.bot,
+                    event,
+                    MatchResult(f"#设置违禁词禁言时间 {text}", groups=(text,)),
+                )
+                with self.assertRaises(_Finished):
+                    await words.handle("banword_mute_time", context)
+                self.assertEqual(words.load(GROUP)["config"]["mute_seconds"], expected)
+
     async def test_like_is_one_bounded_request_per_actor_day(self):
         likes = Likes()
         likes.path = self.root / "likes.json"
@@ -1534,6 +1555,11 @@ class NativePluginTests(unittest.IsolatedAsyncioTestCase):
 class NativeValidationTests(unittest.TestCase):
     def test_duration_requires_unambiguous_input(self):
         self.assertEqual(parse_duration("10分钟"), 600)
+        self.assertEqual(parse_duration("30s"), 30)
+        self.assertEqual(parse_duration("10m"), 600)
+        self.assertEqual(parse_duration("2h"), 7200)
+        self.assertEqual(parse_duration("1d"), 86400)
+        self.assertEqual(parse_duration("1h30m"), 5400)
         for text in ("差不多一会儿", "1h later", "-3"):
             with self.assertRaises(ValueError):
                 parse_duration(text)

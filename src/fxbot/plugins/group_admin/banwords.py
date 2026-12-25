@@ -16,6 +16,7 @@ from ...utils.tz import now_str
 from ...core.plugin import on_regex, on_message
 from ...utils.paths import data_dir
 from ...utils.json_file import read_json, write_json
+from ...utils.duration import parse_duration
 
 
 class Banwords:
@@ -29,7 +30,7 @@ class Banwords:
             ("banword_list", r"^[#＃]违禁词列表$"),
             ("banword_on", r"^[#＃]开启违禁词$"),
             ("banword_off", r"^[#＃]关闭违禁词$"),
-            ("banword_mute_time", r"^[#＃]设置违禁词禁言时间\s*(\d+)$"),
+            ("banword_mute_time", r"^[#＃]设置违禁词禁言时间\s*(.+)$"),
         )
         self.patterns = {name: re.compile(pattern) for name, pattern in definitions}
 
@@ -144,9 +145,13 @@ class Banwords:
         elif action == "banword_off":
             config["enabled"] = False
         elif action == "banword_mute_time":
-            config["mute_seconds"] = int(match.group(1))
-            if not 1 <= config["mute_seconds"] <= 2592000:
+            try:
+                seconds = parse_duration(match.group(1), default=0)
+            except ValueError:
+                await context.finish("请填写明确的时长，例如 30s、10m、2h、1d")
+            if not 1 <= seconds <= 2592000:
                 await context.finish("禁言时间必须在 1 到 2592000 秒之间")
+            config["mute_seconds"] = seconds
         else:
             await context.finish(
                 "\n".join(
@@ -267,7 +272,7 @@ async def banword_off(context: HandlerContext) -> None:
 
 
 banword_mute_time_matcher = on_regex(
-    r"^[#＃]设置违禁词禁言时间\s*(\d+)$",
+    r"^[#＃]设置违禁词禁言时间\s*(.+)$",
     name="banword_mute_time",
     display_name="违禁词禁言时长",
     level="admin",

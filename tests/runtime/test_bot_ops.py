@@ -274,6 +274,32 @@ class HistoryStoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.messages_between("onebot11", "100", "300", start=10, end=10, limit=1)
 
+    def test_recent_messages_by_user_filters_user_and_recalled(self) -> None:
+        for message_id, timestamp, user_id, text in (
+            ("u1", 100, "200", "第一条"),
+            ("u2", 200, "201", "别人"),
+            ("u3", 300, "200", "第二条"),
+            ("u4", 400, "200", "第三条"),
+        ):
+            event = replace(
+                group_event(message_id, text=text, user_id=user_id),
+                occurred_at=datetime.fromtimestamp(timestamp, timezone.utc),
+            )
+            self.store._record(event)
+        self.store.mark_recalled("onebot11", "100", "u3")
+        recent = self.store.recent_messages_by_user(
+            "onebot11", "100", "300", user_id="200", before=401, limit=10
+        )
+        self.assertEqual([item["message_id"] for item in recent], ["u1", "u4"])
+        limited = self.store.recent_messages_by_user(
+            "onebot11", "100", "300", user_id="200", before=401, limit=1
+        )
+        self.assertEqual([item["message_id"] for item in limited], ["u4"])
+        with self.assertRaises(ValueError):
+            self.store.recent_messages_by_user("onebot11", "100", "300", user_id="", before=1, limit=1)
+        with self.assertRaises(ValueError):
+            self.store.recent_messages_by_user("onebot11", "100", "300", user_id="200", before=-1, limit=1)
+
     def test_legacy_records_get_text_placeholders_on_reopen(self) -> None:
         path = self.store.path
         self.store._db.close()

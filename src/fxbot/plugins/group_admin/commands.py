@@ -11,27 +11,7 @@ from .service import GroupAdminService
 from ...core.quote import resolve_quote, reply_message_id
 from ...core.errors import ActionFailed
 from ...core.plugin import on_regex
-
-
-def parse_duration(text: str, default: int = 600) -> int:
-    if not text.strip():
-        return default
-    match = re.fullmatch(r"\s*(\d+)\s*(秒|s|分钟|分|m|小时|时|h|天|d)?\s*", text, re.I)
-    if not match:
-        raise ValueError("请填写明确的时长，例如 60秒、10分钟")
-    units = {
-        "秒": 1,
-        "s": 1,
-        "分": 60,
-        "分钟": 60,
-        "m": 60,
-        "时": 3600,
-        "小时": 3600,
-        "h": 3600,
-        "天": 86400,
-        "d": 86400,
-    }
-    return max(1, min(2592000, int(match.group(1)) * units[(match.group(2) or "秒").lower()]))
+from ...utils.duration import parse_duration
 
 
 def targets(context: HandlerContext, argument: str) -> list[str]:
