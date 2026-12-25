@@ -84,9 +84,26 @@ export default function ConfigPage() {
   const [saving, setSaving] = useState(false)
   const [confirmReload, setConfirmReload] = useState(false)
 
+  const allTabs = useMemo<ConfigTab[]>(() => {
+    const configured = new Set(tabs.map((tab) => tab.key))
+    const permissionOnly = Object.keys(permissions?.sub_plugins ?? {})
+      .filter((key) => !configured.has(key) && key !== 'system')
+      .sort((left, right) => {
+        const leftName = details[left]?.name || left
+        const rightName = details[right]?.name || right
+        return leftName.localeCompare(rightName, 'zh-CN')
+      })
+      .map<ConfigTab>((key) => ({
+        key,
+        title: details[key]?.name || key,
+        cards: [],
+      }))
+    return [...tabs, ...permissionOnly]
+  }, [tabs, permissions, details])
+
   const activeTab = useMemo(
-    () => tabs.find((tab) => tab.key === activeKey) ?? null,
-    [tabs, activeKey],
+    () => allTabs.find((tab) => tab.key === activeKey) ?? null,
+    [allTabs, activeKey],
   )
   const activeDetails = activeTab ? details[activeTab.key] : undefined
   const activeName = activeDetails?.name || activeTab?.title || ''
@@ -187,8 +204,12 @@ export default function ConfigPage() {
       setConfigs(snapshot.configs)
       setRevisions(snapshot.revisions)
       setBaseline(JSON.stringify(snapshot.configs))
+      const availableKeys = new Set([
+        ...safeTabs.map((tab) => tab.key),
+        ...Object.keys(permissionsData?.sub_plugins ?? {}),
+      ])
       setActiveKey((previous) =>
-        safeTabs.some((tab) => tab.key === previous) ? previous : (safeTabs[0]?.key ?? ''),
+        availableKeys.has(previous) ? previous : (safeTabs[0]?.key ?? ''),
       )
       setConflict(false)
       setLoaded(true)
@@ -271,13 +292,13 @@ export default function ConfigPage() {
         <p className="mt-1 text-sm text-muted-foreground">管理已加载插件的参数和服务配置</p>
       </div>
       <div className="flex flex-wrap items-center gap-2">
-        {tabs.length > 0 && (
+        {allTabs.length > 0 && (
           <Select value={activeKey} onValueChange={setActiveKey}>
             <SelectTrigger className="h-9 w-full sm:w-[280px]" aria-label="选择插件">
               <SelectValue placeholder="选择插件" />
             </SelectTrigger>
             <SelectContent>
-              {tabs.map((tab) => (
+              {allTabs.map((tab) => (
                 <SelectItem key={tab.key} value={tab.key}>
                   <span className="mr-2 inline-flex h-5 w-5 items-center justify-center rounded-full bg-primary/15 text-2xs font-semibold text-primary">
                     {(details[tab.key]?.name || tab.title || tab.key).slice(0, 1).toUpperCase()}
