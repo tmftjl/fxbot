@@ -85,9 +85,14 @@ export function PermissionLayerEditor({
 
   return (
     <div className="space-y-3">
-      <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+      <div
+        className={cn(
+          'flex items-center gap-y-2',
+          compact ? 'flex-nowrap gap-x-3' : 'flex-wrap gap-x-5',
+        )}
+      >
         {showEnabled && (
-          <label className="flex items-center gap-2 text-sm">
+          <label className="flex shrink-0 items-center gap-2 text-sm">
             <Switch
               checked={layer.enabled !== false}
               disabled={disabled}
@@ -96,14 +101,14 @@ export function PermissionLayerEditor({
             <span className="text-muted-foreground">启用</span>
           </label>
         )}
-        <div className="flex items-center gap-2">
-          <span className="text-sm text-muted-foreground">场景</span>
+        <div className={cn('flex items-center gap-2', compact && 'min-w-0 flex-1')}>
+          <span className="shrink-0 text-sm text-muted-foreground">场景</span>
           <Select
             value={layer.scene}
             disabled={disabled}
             onValueChange={(value) => update({ scene: value as PermissionScene })}
           >
-            <SelectTrigger className="h-9 w-[7.5rem]" aria-label="场景">
+            <SelectTrigger className={cn('h-9', compact ? 'min-w-0 flex-1' : 'w-[7.5rem]')} aria-label="场景">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -115,14 +120,14 @@ export function PermissionLayerEditor({
             </SelectContent>
           </Select>
         </div>
-        <div className="flex items-center gap-2">
-          <span className="text-sm text-muted-foreground">等级</span>
+        <div className={cn('flex items-center gap-2', compact && 'min-w-0 flex-1')}>
+          <span className="shrink-0 text-sm text-muted-foreground">等级</span>
           <Select
             value={layer.level}
             disabled={disabled}
             onValueChange={(value) => update({ level: value as PermissionLevel })}
           >
-            <SelectTrigger className="h-9 w-[8.5rem]" aria-label="权限等级">
+            <SelectTrigger className={cn('h-9', compact ? 'min-w-0 flex-1' : 'w-[8.5rem]')} aria-label="权限等级">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
