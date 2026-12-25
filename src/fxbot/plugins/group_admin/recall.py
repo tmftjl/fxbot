@@ -15,6 +15,7 @@ from ...permission import PermLevel
 from ...utils.duration import parse_duration
 
 _PATTERN = r"^[#＃]撤回\s*(\d+)\s*(分钟|小时|秒钟?|分|秒|时|天|[smhdSMHD])?\s*(.*)$"
+_CLOSE_PATTERN = re.compile(r"^[#＃]关闭撤回(?:\s*(.*))?$")
 # (platform, bot_id, group_id, user_id) -> (开始时间, 截止时间)（秒）
 _WATCHES: dict[tuple[str, str, str, str], tuple[int, int]] = {}
 
@@ -116,10 +117,33 @@ async def _allowed_target(context: HandlerContext, target_id: str) -> bool:
     return target_level < PermLevel.BOT_ADMIN and operator_level > target_level
 
 
+async def _close_watches(context: HandlerContext, rest: str) -> None:
+    event = context.event
+    _purge_watches(int(event.occurred_at.timestamp()))
+    target_id = await _resolve_target(context, rest)
+    prefix = (event.platform, event.bot_id, event.target.target_id)
+    if target_id:
+        key = (*prefix, target_id)
+        if _WATCHES.pop(key, None) is None:
+            await context.finish("该成员当前没有开启自动撤回")
+        await context.finish("已关闭该成员的自动撤回")
+    keys = [key for key in _WATCHES if key[:3] == prefix]
+    if not keys:
+        await context.finish("当前没有开启自动撤回")
+    for key in keys:
+        _WATCHES.pop(key, None)
+    await context.finish(f"已关闭本群 {len(keys)} 个成员的自动撤回")
+
+
 async def handle_bulk_recall(context: HandlerContext) -> bool:
-    """处理 #撤回10 / #撤回10m 等格式；不属于这些格式时返回 False。"""
+    """处理 #撤回10 / #撤回10m / #关闭撤回 等格式；不属于这些格式时返回 False。"""
+    text = context.event.message.plain_text().strip()
+    close = _CLOSE_PATTERN.match(text)
+    if close is not None:
+        await _close_watches(context, (close.group(1) or "").strip())
+        return True
     try:
-        parsed = _parse_command(context.event.message.plain_text())
+        parsed = _parse_command(text)
     except ValueError:
         await context.finish("撤回格式无效，请使用 #撤回10 或 #撤回10m")
         return True

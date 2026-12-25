@@ -132,6 +132,30 @@ class RecallCommandTests(unittest.IsolatedAsyncioTestCase):
             "已开启自动撤回：接下来 10分钟内该成员的新消息会被自动撤回",
         )
 
+    async def test_close_watch_for_target_and_whole_group(self) -> None:
+        bot = FakeRecallBot()
+        history = FakeHistory([])
+        recall._WATCHES[("onebot11", "100", "300", "42")] = (10_000, 10_600)
+        recall._WATCHES[("onebot11", "100", "300", "43")] = (10_000, 10_600)
+        recall._WATCHES[("onebot11", "100", "301", "42")] = (10_000, 10_600)
+
+        context = make_context(bot, make_event("#关闭撤回", mentions=["42"]), history)
+        await self.run_recall(context)
+        self.assertNotIn(("onebot11", "100", "300", "42"), recall._WATCHES)
+        self.assertIn(("onebot11", "100", "300", "43"), recall._WATCHES)
+        self.assertIn(("onebot11", "100", "301", "42"), recall._WATCHES)
+        self.assertEqual(bot.sent[-1].plain_text(), "已关闭该成员的自动撤回")
+
+        context = make_context(bot, make_event("#关闭撤回"), history)
+        await self.run_recall(context)
+        self.assertNotIn(("onebot11", "100", "300", "43"), recall._WATCHES)
+        self.assertIn(("onebot11", "100", "301", "42"), recall._WATCHES)
+        self.assertEqual(bot.sent[-1].plain_text(), "已关闭本群 1 个成员的自动撤回")
+
+        context = make_context(bot, make_event("#关闭撤回"), history)
+        await self.run_recall(context)
+        self.assertEqual(bot.sent[-1].plain_text(), "当前没有开启自动撤回")
+
     async def test_watch_recalls_new_messages_until_expiry(self) -> None:
         bot = FakeRecallBot()
         history = FakeHistory([])

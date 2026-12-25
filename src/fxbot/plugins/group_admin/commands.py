@@ -300,7 +300,9 @@ async def unset_admin(context: HandlerContext) -> None:
     await moderation(context.app_services).handle("unset_admin", context)
 
 
-recall_msg_matcher = on_regex(r"^[#＃]撤回", name="recall_msg", display_name="撤回消息", level="admin", scene="group")
+recall_msg_matcher = on_regex(
+    r"^[#＃](?:关闭撤回|撤回)", name="recall_msg", display_name="撤回消息", level="admin", scene="group"
+)
 
 
 @recall_msg_matcher.handle()
