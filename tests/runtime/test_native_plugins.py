@@ -1018,6 +1018,10 @@ class NativePluginTests(unittest.IsolatedAsyncioTestCase):
             json.loads(path.read_text(encoding="utf-8")),
             {"groups": {"GROUP": {"parse_enabled": True, "upload_enabled": False}}},
         )
+        self.assertEqual(
+            bot.send.await_args.args[1].plain_text(),
+            "本群已禁止上传群文件，超过 30MB 的视频只发送摘要",
+        )
 
     async def test_video_summary_button_reflects_upload_state(self):
         from fxbot.core.capabilities import Capabilities

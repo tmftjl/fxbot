@@ -136,7 +136,7 @@ class VideoParser:
                 image_paths = await download_images(result, directory=directory)
             large_video = video_path is not None and video_path.stat().st_size > GROUP_FILE_SOFT_LIMIT
             if large_video and not state.is_upload_enabled(context.event.target):
-                logger.info("本群禁止上传群文件，已跳过超过 30MB 的视频")
+                logger.info("本群禁止上传群文件，超过 30MB 的视频只发送摘要")
                 video_path = None
             if (
                 video_path is None
@@ -196,7 +196,7 @@ class VideoParser:
             state.set_upload_enabled(context.event.target, True)
             await context.finish("本群已恢复上传群文件")
         state.set_upload_enabled(context.event.target, False)
-        await context.finish("本群已禁止上传群文件，后续解析只发送摘要")
+        await context.finish("本群已禁止上传群文件，超过 30MB 的视频只发送摘要")
 
     async def global_toggle(self, context: HandlerContext) -> None:
         enabled = "开启" in context.arguments

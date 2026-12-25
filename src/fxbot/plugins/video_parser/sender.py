@@ -71,7 +71,7 @@ def _summary_message(context: HandlerContext, result: VideoResult, *, large_vide
         else:
             buttons.append(_button("video_parser.upload", "开启上传群文件", "已开启", BUTTON_UPLOAD))
             text = (
-                f"{text}\n\n提示：本群已禁止上传群文件，超过 30MB 的视频将不再发送，"
+                f"{text}\n\n提示：本群已禁止上传群文件，超过 30MB 的视频只发送摘要，"
                 "点下方「开启上传群文件」可恢复。"
             )
     keyboard = {"content": {"rows": [{"buttons": buttons}]}}
