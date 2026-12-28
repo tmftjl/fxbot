@@ -43,7 +43,6 @@ import {
 import { PinnedPage, pageStackClass } from '@/components/layout/PinnedPage'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import {
@@ -618,7 +617,7 @@ export default function DatabasePage() {
     rowsContent = (
       <Table wrapperClassName="md:min-h-0 md:flex-1">
         <TableHeader>
-          <TableRow className="bg-muted/40">
+          <TableRow>
             {schema.columns.map((column) => {
               const active = activeOrder?.column === column.name ? activeOrder.direction : null
               const isPrimary = schema.primary_key.includes(column.name)
@@ -1080,8 +1079,7 @@ export default function DatabasePage() {
             />
           )}
 
-          <Card className="overflow-hidden md:flex md:min-h-0 md:flex-1 md:flex-col">
-            <CardContent className="p-0 md:flex md:min-h-0 md:flex-1 md:flex-col">
+          <div className="flex min-w-0 flex-col md:min-h-0 md:flex-1">
               {rowsError && rows && (
                 <div className="p-3 pb-0">
                   <ErrorBlock message={rowsError} onRetry={() => void loadRows()} retrying={rowsLoading} />
@@ -1135,8 +1133,7 @@ export default function DatabasePage() {
                   </div>
                 </>
               )}
-            </CardContent>
-          </Card>
+          </div>
       </div>
     )
   }
