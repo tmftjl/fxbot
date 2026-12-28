@@ -43,7 +43,7 @@ import {
 import { PinnedPage, pageStackClass } from '@/components/layout/PinnedPage'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { Card, CardContent } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import {
@@ -616,7 +616,7 @@ export default function DatabasePage() {
     )
   } else {
     rowsContent = (
-      <Table wrapperClassName="max-h-[62vh]">
+      <Table wrapperClassName="md:min-h-0 md:flex-1">
         <TableHeader>
           <TableRow className="bg-muted/40">
             {schema.columns.map((column) => {
@@ -1071,7 +1071,7 @@ export default function DatabasePage() {
     )
   } else {
     body = (
-      <div className={cn('min-w-0', pageStackClass)}>
+      <div className={cn('min-w-0 md:min-h-0 md:flex-1', pageStackClass)}>
           {(taskView || taskLookupError) && (
             <TaskStatusCard
               task={taskView}
@@ -1080,44 +1080,8 @@ export default function DatabasePage() {
             />
           )}
 
-          <Card className="overflow-hidden">
-            <CardHeader className="gap-2 py-3 sm:flex-row sm:items-center sm:justify-between">
-              <div className="min-w-0">
-                <CardTitle className="flex flex-wrap items-center gap-2 text-base">
-                  <Table2 className="h-4 w-4 shrink-0 text-muted-foreground" />
-                  <span className="truncate">{tableName ? tableLabel(tableName) : '未选择表'}</span>
-                  {tableName && (
-                    <span className="truncate font-mono text-xs font-normal text-muted-foreground">
-                      {tableName}
-                    </span>
-                  )}
-                  {schema && !hasWriteAction(schema.actions) && (
-                    <Badge variant="outline" title={readonly ?? undefined}>
-                      只读
-                    </Badge>
-                  )}
-                  {rowsLoading && <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" />}
-                </CardTitle>
-                <p className="mt-1 text-xs text-muted-foreground">
-                  {rows
-                    ? `共 ${rows.total} 行 · 第 ${page} / ${totalPages} 页 · 每页 ${rows.per_page} 行`
-                    : '分页读取，每页 50 或 200 行'}
-                  {filters.length > 0 ? ` · ${filters.length} 个筛选条件` : ''}
-                  {activeOrder ? ` · 按 ${activeOrder.column} ${activeOrder.direction === 'asc' ? '升序' : '降序'}` : ''}
-                </p>
-              </div>
-              <Button
-                variant="outline"
-                size="sm"
-                className="h-9 shrink-0"
-                disabled={!tableName || rowsLoading}
-                onClick={() => void loadRows()}
-              >
-                <RefreshCw className={cn('h-3.5 w-3.5', rowsLoading && 'animate-spin')} />
-                刷新当前页
-              </Button>
-            </CardHeader>
-            <CardContent className="p-0">
+          <Card className="overflow-hidden md:flex md:min-h-0 md:flex-1 md:flex-col">
+            <CardContent className="p-0 md:flex md:min-h-0 md:flex-1 md:flex-col">
               {rowsError && rows && (
                 <div className="p-3 pb-0">
                   <ErrorBlock message={rowsError} onRetry={() => void loadRows()} retrying={rowsLoading} />
@@ -1179,7 +1143,7 @@ export default function DatabasePage() {
 
   return (
     <>
-      <PinnedPage header={header} toolbar={toolbar}>
+      <PinnedPage header={header} toolbar={toolbar} bodyClassName="database-page-body">
         {body}
       </PinnedPage>
 

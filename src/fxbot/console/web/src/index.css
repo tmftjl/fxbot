@@ -337,6 +337,11 @@
     padding-bottom: var(--layout-gutter);
   }
 
+  /* 数据库页只保留表格内部滚动，避免页面与表格出现双滚动条 */
+  .page-pinned-body.database-page-body {
+    overflow: hidden;
+  }
+
   main:has(.page-fill) .layout-page-inner {
     height: 100%;
     min-height: 0;

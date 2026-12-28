@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date, timedelta
 from urllib.parse import quote, unquote
 
-from .stats_store import StatsStore, day_bounds
+from .stats_store import LEGACY_DIMENSION, StatsStore, day_bounds
 from ..utils.tz import today_str
 
 
@@ -25,11 +25,15 @@ def _scope(bot_id: str) -> tuple[str, list[str]]:
 def query_dashboard(store: StatsStore, section: str, bot_id: str = "all", day: str = "", days: int = 60,
                     command_routes: frozenset[str] = frozenset(), end_day: str = ""):
     today = date.fromisoformat(today_str())
+    yesterday = today - timedelta(days=1)
     scope, params = _scope(bot_id)
     with store.database.read() as connection:
         if section == "bots":
+            # 日聚合表覆盖所有有消息/路由活动的 Bot，避免扫原始事件表。
             rows = connection.execute(
-                "SELECT DISTINCT platform,bot_id FROM stats_event WHERE platform!='' AND bot_id!='' ORDER BY platform,bot_id"
+                "SELECT DISTINCT platform,bot_id FROM stats_daily "
+                "WHERE platform!='' AND bot_id!='' AND platform!=? ORDER BY platform,bot_id",
+                (LEGACY_DIMENSION,),
             ).fetchall()
             return [{"id": "all", "name": "汇总"}, *[
                 {"id": bot_key(row["platform"], row["bot_id"]), "name": f"{row['bot_id']} · {row['platform']}"}
@@ -46,34 +50,41 @@ def query_dashboard(store: StatsStore, section: str, bot_id: str = "all", day: s
             last = today
         start, end = day_bounds(first.isoformat(), last.isoformat())
         if section == "metrics":
-            def active(start_day: date, end_day: date, groups: bool = False) -> set[tuple[str, str]]:
-                lo, hi = day_bounds(start_day.isoformat(), end_day.isoformat())
-                identity = "target_id" if groups else "user_id"
-                condition = " AND kind='group'" if groups else " AND user_id!=''"
-                return {
-                    (row["platform"], row["identity"])
-                    for row in connection.execute(
-                        f"SELECT DISTINCT platform,{identity} AS identity FROM stats_event "
-                        "WHERE event_type='message_received' AND ts>=? AND ts<?" + scope + condition,
-                        [lo, hi, *params],
-                    )
-                }
-            daily = active(today, today)
-            monthly = active(first, today)
-            yesterday = active(today - timedelta(days=1), today - timedelta(days=1))
-            dag = len(active(today, today, True))
-            mag = len(active(first, today, True))
-            lo, hi = day_bounds(today.isoformat(), today.isoformat())
+            today_text, yesterday_text = today.isoformat(), yesterday.isoformat()
+            first_text = first.isoformat()
+            user_rows = connection.execute(
+                "SELECT platform,user_id,"
+                "MAX(CASE WHEN day=? THEN 1 ELSE 0 END) AS active_today,"
+                "MAX(CASE WHEN day=? THEN 1 ELSE 0 END) AS active_yesterday "
+                "FROM stats_daily_user WHERE day>=? AND day<=? AND user_id!=''" + scope +
+                " GROUP BY platform,user_id",
+                [today_text, yesterday_text, first_text, today_text, *params],
+            ).fetchall()
+            dau = sum(int(row["active_today"]) for row in user_rows)
+            yesterday_users = sum(int(row["active_yesterday"]) for row in user_rows)
+            overlap = sum(
+                1 for row in user_rows if row["active_today"] and row["active_yesterday"]
+            )
+            mau = len(user_rows)
+            group_rows = connection.execute(
+                "SELECT platform,target_id,MAX(CASE WHEN day=? THEN 1 ELSE 0 END) AS active_today "
+                "FROM stats_daily WHERE day>=? AND day<=? AND kind='group' AND direction='in' "
+                "AND count>0 AND platform<>?" + scope + " GROUP BY platform,target_id",
+                [today_text, first_text, today_text, LEGACY_DIMENSION, *params],
+            ).fetchall()
+            dag = sum(int(row["active_today"]) for row in group_rows)
+            mag = len(group_rows)
+            lo, hi = day_bounds(today_text, today_text)
             new_users = connection.execute(
                 "SELECT COUNT(*) FROM (SELECT platform,user_id,MIN(first_seen) AS first_seen "
                 "FROM dashboard_user_first_seen WHERE 1=1" + scope +
                 " GROUP BY platform,user_id HAVING MIN(first_seen)>=? AND MIN(first_seen)<?)", [*params, lo, hi],
             ).fetchone()[0]
             return {
-                "dau": len(daily), "dag": dag, "mau": len(monthly), "mag": mag,
-                "retention": f"{len(daily & yesterday) / len(yesterday) * 100:.1f}%" if yesterday else "0%",
-                "newUsers": new_users, "churnedUsers": len(yesterday - daily),
-                "dauMauRatio": f"{len(daily) / len(monthly) * 100:.2f}" if monthly else "0",
+                "dau": dau, "dag": dag, "mau": mau, "mag": mag,
+                "retention": f"{overlap / yesterday_users * 100:.1f}%" if yesterday_users else "0%",
+                "newUsers": new_users, "churnedUsers": yesterday_users - overlap,
+                "dauMauRatio": f"{dau / mau * 100:.2f}" if mau else "0",
                 "dagMagRatio": f"{dag / mag * 100:.2f}" if mag else "0",
             }
         daily_rows: dict[str, dict] = {}
@@ -83,39 +94,39 @@ def query_dashboard(store: StatsStore, section: str, bot_id: str = "all", day: s
                                  "commandCalls": 0, "imageGenerated": 0, "users": 0, "groups": 0}
         commands: dict[str, int] = {}
         triggers: dict[str, dict] = {}
-        # 日桶在数据库内聚合，避免每个接口把整月原始事件搬进 Python。
-        day_sql = "date(ts,'unixepoch','+8 hours')"
-        if section in {"commands", "users"}:
-            if section == "users":
-                fields = (
-                    "COUNT(DISTINCT CASE WHEN user_id!='' THEN platform || ':' || user_id END) AS users, "
-                    "COUNT(DISTINCT CASE WHEN kind='group' THEN platform || ':' || target_id END) AS groups"
-                )
-                condition = " AND event_type='message_received'"
-            else:
-                fields = (
-                    "SUM(event_type='message_received') AS receivedCommands, "
-                    "SUM(event_type='send' AND success=1) AS sentCommands"
-                )
-                condition = " AND event_type IN ('message_received','send')"
-            totals = connection.execute(
-                f"SELECT {day_sql} AS day,{fields} FROM stats_event WHERE ts>=? AND ts<?" + scope
-                + condition + " GROUP BY day", [start, end, *params],
+        # 日桶直接读取聚合表；原始事件只用于需要命令维度的路由统计。
+        if section == "commands":
+            rows = connection.execute(
+                "SELECT day,"
+                "COALESCE(SUM(CASE WHEN direction='in' THEN count ELSE 0 END),0) AS receivedCommands,"
+                "COALESCE(SUM(CASE WHEN direction='out' THEN success ELSE 0 END),0) AS sentCommands,"
+                "COALESCE(SUM(CASE WHEN direction='out' THEN image_count ELSE 0 END),0) AS imageGenerated "
+                "FROM stats_daily WHERE day>=? AND day<=? AND platform<>?" + scope + " GROUP BY day",
+                [first.isoformat(), last.isoformat(), LEGACY_DIMENSION, *params],
             ).fetchall()
-            for row in totals:
+            for row in rows:
                 bucket = daily_rows[row["day"]]
-                for field in ("users", "groups") if section == "users" else ("receivedCommands", "sentCommands"):
-                    bucket[field] = row[field]
-            if section == "commands":
-                images = connection.execute(
-                    f"SELECT {day_sql} AS day,media_type,COUNT(*) AS count FROM stats_event "
-                    "WHERE ts>=? AND ts<? AND event_type='send' AND success=1" + scope
-                    + " GROUP BY day,media_type", [start, end, *params],
-                ).fetchall()
-                for row in images:
-                    daily_rows[row["day"]]["imageGenerated"] += row["count"] * row["media_type"].split(",").count("image")
+                for field in ("receivedCommands", "sentCommands", "imageGenerated"):
+                    bucket[field] = int(row[field])
+        elif section == "users":
+            user_days = connection.execute(
+                "SELECT day,COUNT(DISTINCT platform || ':' || user_id) AS users "
+                "FROM stats_daily_user WHERE day>=? AND day<=? AND user_id!=''" + scope + " GROUP BY day",
+                [first.isoformat(), last.isoformat(), *params],
+            ).fetchall()
+            for row in user_days:
+                daily_rows[row["day"]]["users"] = int(row["users"])
+            group_days = connection.execute(
+                "SELECT day,COUNT(DISTINCT platform || ':' || target_id) AS groups "
+                "FROM stats_daily WHERE day>=? AND day<=? AND platform<>? AND kind='group' "
+                "AND direction='in' AND count>0" + scope + " GROUP BY day",
+                [first.isoformat(), last.isoformat(), LEGACY_DIMENSION, *params],
+            ).fetchall()
+            for row in group_days:
+                daily_rows[row["day"]]["groups"] = int(row["groups"])
         if section != "users" and command_routes:
             routes = sorted(command_routes)
+            day_sql = "date(ts,'unixepoch','+8 hours')"
             identity = "target_id" if section == "group" else "user_id"
             fields = f"platform,{identity} AS identity," if section in {"group", "personal"} else ""
             grouping = f",platform,{identity}" if fields else ""
