@@ -1079,7 +1079,7 @@ export default function DatabasePage() {
             />
           )}
 
-          <div className="flex min-w-0 flex-col md:min-h-0 md:flex-1">
+          <div className="flex min-w-0 flex-col bg-card md:min-h-0 md:flex-1">
               {rowsError && rows && (
                 <div className="p-3 pb-0">
                   <ErrorBlock message={rowsError} onRetry={() => void loadRows()} retrying={rowsLoading} />
