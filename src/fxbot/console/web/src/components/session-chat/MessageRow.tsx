@@ -30,7 +30,7 @@ import {
 import { copyImage, copyText } from '@/lib/clipboard'
 import { cn } from '@/lib/utils'
 import type { BotOpsBot, BotOpsMessage, MsgSeg } from '@/lib/api/botops'
-import { SegmentView } from './SegmentView'
+import { SegmentView, wrapDisplayText } from './SegmentView'
 
 interface MessageRowProps {
   message: BotOpsMessage
@@ -272,7 +272,7 @@ export const MessageRow = memo(function MessageRow({
             </div>
           ) : (
             <span className="text-xs text-muted-foreground">
-              {recalled ? '消息已撤回' : message.text || '[消息]'}
+              {recalled ? '消息已撤回' : wrapDisplayText(message.text || '[消息]')}
             </span>
           )}
           {message.chat_record && (

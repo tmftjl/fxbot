@@ -34,6 +34,38 @@ const MEDIA_LABEL: Record<'image' | 'video' | 'voice' | 'file', string> = {
   file: '文件',
 }
 
+export const DISPLAY_TEXT_MAX_CHARS = 40
+const DISPLAY_TEXT_BREAK_CHARS = new Set(Array.from(' \t/、，。；：,.;:!?！？）)】]'))
+
+/** 展示层按最长字符数折行，优先在空格或标点处断开。 */
+export function wrapDisplayText(text: string, limit = DISPLAY_TEXT_MAX_CHARS): string {
+  if (!text || limit <= 0) return text
+  const result: string[] = []
+  for (const original of text.split('\n')) {
+    let chars = Array.from(original)
+    if (chars.length <= limit) {
+      result.push(original)
+      continue
+    }
+    while (chars.length > limit) {
+      let cut = limit
+      for (let index = limit - 1; index >= Math.floor(limit / 2); index -= 1) {
+        if (DISPLAY_TEXT_BREAK_CHARS.has(chars[index])) {
+          cut = index + 1
+          break
+        }
+      }
+      const part = chars.slice(0, cut)
+      while (part.length && /\s/.test(part[part.length - 1])) part.pop()
+      result.push(part.join(''))
+      chars = chars.slice(cut)
+      while (chars.length && /\s/.test(chars[0])) chars.shift()
+    }
+    if (chars.length) result.push(chars.join(''))
+  }
+  return result.join('\n')
+}
+
 function sizeText(size?: number): string {
   if (size === undefined || size < 0) return ''
   if (size < 1024) return `${size} B`
@@ -461,7 +493,7 @@ export const SegmentView = memo(function SegmentView({
         : <div className="my-1 max-w-[320px] overflow-hidden rounded-md border bg-background/60">{content}</div>
     }
     case 'text':
-      return <span className="whitespace-pre-wrap break-words">{seg.text}</span>
+      return <span className="whitespace-pre-wrap break-words">{wrapDisplayText(seg.text)}</span>
     case 'mention':
       return <span className="mx-0.5 rounded bg-primary/10 px-1 font-medium text-primary">
         @{seg.user_id === 'all' ? '全体成员' : seg.name || seg.user_id}

@@ -222,7 +222,9 @@ class BotOpsRouteTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_group_list_merges_live_list(self) -> None:
         bot = FakeBot()
-        groups = await botops.list_groups(request_for(bot, self.store, self.history), "onebot11", "100")
+        groups = await botops.list_groups(
+            request_for(bot, self.store, self.history), "onebot11", "100", refresh=True
+        )
         self.assertEqual(groups["groups"][0]["group_id"], "300")
         self.assertEqual(groups["groups"][0]["name"], "测试群")
         self.assertEqual(self.store.groups("onebot11", "100")[0]["name"], "测试群")
@@ -345,12 +347,12 @@ class BotOpsRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(botops._can_recall(qq, {"message_id": "m1", "recalled": 1}))
         self.assertTrue(botops._can_recall(FakeBot(), {"message_id": "m9", "recalled": 0}))
 
-    def test_media_proxy_rejects_private_and_invalid_urls(self) -> None:
+    async def test_media_proxy_rejects_private_and_invalid_urls(self) -> None:
         from fastapi import HTTPException
 
         for source in ("http://127.0.0.1/a.png", "http://localhost/a.png", "ftp://example.com/a.png", "file:///etc/passwd"):
             with self.subTest(source=source), self.assertRaises(HTTPException) as raised:
-                botops._public_url(source)
+                await botops.proxy_remote_image(url=source)
             self.assertEqual(raised.exception.status_code, 400)
 
     async def test_unknown_action_is_rejected(self) -> None:

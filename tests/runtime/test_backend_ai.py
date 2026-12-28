@@ -15,6 +15,7 @@ from fxbot.chat import persona_knowledge
 from fxbot.config import SYSTEM_DEFAULTS
 from fxbot.console import auth
 from fxbot.chat.types import ChatRequest
+from fxbot.core import Capabilities
 from fxbot.core.errors import ActionFailed
 from fxbot.chat.personas import list_personas, delete_persona, save_persona_text
 from fxbot.chat.providers import LLMRequest, TokenUsage, LLMResponse, JSONResponse, routing
@@ -323,7 +324,9 @@ class NotifyItemsTests(unittest.TestCase):
                 raise ActionFailed("upstream detail must not leak")
             return {"message_id": f"m-{target.target_id}"}
 
-        bot = SimpleNamespace(platform="onebot11", bot_id="100", send=AsyncMock(side_effect=send))
+        bot = SimpleNamespace(
+            platform="onebot11", bot_id="100", send=AsyncMock(side_effect=send), capabilities=Capabilities()
+        )
         self.client.portal.call(lambda: self.app.state.runtime.register(bot, close=AsyncMock()))
         records = {
             "onebot11:100:group:1": SimpleNamespace(group_id="onebot11:100:group:1"),

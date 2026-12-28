@@ -65,7 +65,7 @@ class AdapterConfigTests(unittest.TestCase):
 
     def test_requires_console_authentication(self) -> None:
         self.assertEqual(self.client.get("/fxbot/adapters").status_code, 401)
-        self.assertEqual(self.client.get("/fxbot/adapters", headers={"authorization": "Bearer wrong"}).status_code, 403)
+        self.assertEqual(self.client.get("/fxbot/adapters", headers={"authorization": "Bearer wrong"}).status_code, 401)
 
     def test_reads_file_config_and_content_revision(self) -> None:
         data = self._get()

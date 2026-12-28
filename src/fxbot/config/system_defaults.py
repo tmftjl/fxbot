@@ -617,7 +617,7 @@ def validate_system_config(data: dict[str, Any]) -> None:
         if capability == "tts" and "voice" in model and not isinstance(model["voice"], str):
             raise ValueError(f"chat.models.{model_name}.voice 必须是字符串")
 
-    from ..chat.providers.layout import resolve_provider_configs
+    from .provider_layout import resolve_provider_configs
 
     providers = resolve_provider_configs(
         {"providers": providers, "vendors": vendors, "models": models}

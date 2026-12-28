@@ -664,17 +664,19 @@ class QQClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(upload.kwargs["json"]["url"], "http://gchat.qpic.cn/a.jpg")
         self.assertEqual(send.kwargs["json"]["media"], {"file_info": "media-info"})
 
-    async def test_protocol_selects_last_image_and_ignores_unknown_segment(self):
+    async def test_protocol_sends_each_image_and_ignores_unknown_segment(self):
         self.api.request.return_value = {"file_info": "media", "id": "sent"}
-        for message in (
-            Message([MessageSegment.image("file:///secret.png")]),
-            Message([MessageSegment.image(b"a"), MessageSegment.image(b"b")]),
-            Message([MessageSegment.image(b"a"), MessageSegment("unknown")]),
-        ):
-            self.api.request.reset_mock()
-            await self.bot.send(self.event.target, message)
-            self.assertEqual(self.api.request.await_count, 2)
-            self.assertEqual(self.api.request.await_args.kwargs["json"]["msg_type"], 7)
+        cases = (
+            (Message([MessageSegment.image("file:///secret.png")]), 2),
+            (Message([MessageSegment.image(b"a"), MessageSegment.image(b"b")]), 4),
+            (Message([MessageSegment.image(b"a"), MessageSegment("unknown")]), 2),
+        )
+        for message, expected in cases:
+            with self.subTest(expected=expected):
+                self.api.request.reset_mock()
+                await self.bot.send(self.event.target, message)
+                self.assertEqual(self.api.request.await_count, expected)
+                self.assertEqual(self.api.request.await_args.kwargs["json"]["msg_type"], 7)
 
     async def test_channel_inline_image_uses_multipart_and_dms_has_explicit_route(self):
         target = SessionTarget("qq", APP_ID, "channel", "CHANNEL")
@@ -715,7 +717,10 @@ class QQClientTests(unittest.IsolatedAsyncioTestCase):
         payload = self.api.request.await_args.kwargs["json"]
         self.assertEqual(payload["msg_type"], 2)
         self.assertIsNone(payload.get("content"))
-        self.assertEqual(payload["markdown"], {"content": '<qqbot-at-user id="USER_MEMBER" /> hi'})
+        self.assertEqual(
+            payload["markdown"],
+            {"content": '<qqbot-at-user id="USER_MEMBER" /> hi', "force_verify_image_resource": True},
+        )
         await self.bot.send(SessionTarget("qq", APP_ID, "channel", "CHANNEL"), Message.text("<@USER> & test"))
         self.assertEqual(self.api.request.await_args.kwargs["json"]["content"], "&lt;@USER&gt; &amp; test")
 
@@ -733,7 +738,10 @@ class QQClientTests(unittest.IsolatedAsyncioTestCase):
         )
         text, upload, image = self.api.request.await_args_list
         self.assertEqual(text.kwargs["json"]["msg_type"], 2)
-        self.assertEqual(text.kwargs["json"]["markdown"], {"content": '<qqbot-at-user id="USER_MEMBER" /> hi'})
+        self.assertEqual(
+            text.kwargs["json"]["markdown"],
+            {"content": '<qqbot-at-user id="USER_MEMBER" /> hi', "force_verify_image_resource": True},
+        )
         self.assertEqual(upload.args[1], "/v2/groups/GROUP_OPENID/files")
         self.assertEqual(image.kwargs["json"]["msg_type"], 7)
 
@@ -762,7 +770,7 @@ class QQClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(welcome.kwargs["json"].get("content"))
         self.assertEqual(
             welcome.kwargs["json"]["markdown"],
-            {"content": '<qqbot-at-user id="MEMBER_OPENID" /> 欢迎'},
+            {"content": '<qqbot-at-user id="MEMBER_OPENID" /> 欢迎', "force_verify_image_resource": True},
         )
         self.assertEqual(welcome.kwargs["json"]["event_id"], "GROUP_MEMBER_ADD:test")
         self.assertNotIn("msg_id", welcome.kwargs["json"])

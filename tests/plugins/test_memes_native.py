@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import tempfile
 import unittest
 from copy import deepcopy
@@ -11,10 +10,10 @@ from datetime import datetime, timezone, timedelta
 from dataclasses import replace
 from unittest.mock import Mock, AsyncMock, patch
 
-from sqlmodel import SQLModel, select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlmodel import select
 
 from fxbot.db import base_models
+from fxbot.db.base_models import close_database, init_database
 from fxbot.core import Message, HandlerContext, MessageSegment
 from fxbot.config import SYSTEM_DEFAULTS
 from fxbot.core.plugins import LoadedPlugin, PluginContext, PluginDefinition, load_plugins
@@ -531,21 +530,11 @@ class MemeRecordingTests(unittest.IsolatedAsyncioTestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
-        self.engine = create_async_engine(f"sqlite+aiosqlite:///{self.root / 'test.db'}")
-        self.addAsyncCleanup(self.engine.dispose)
-        async with self.engine.begin() as connection:
-            await connection.run_sync(SQLModel.metadata.create_all)
-        self.maker = async_sessionmaker(self.engine, expire_on_commit=False, class_=AsyncSession)
-        self.patch_attr(base_models, "_db_initialized", True)
-        self.patch_attr(base_models, "engine", self.engine)
-        self.patch_attr(base_models, "async_maker", self.maker)
-        self.patch_attr(base_models, "sqlite_semaphore", asyncio.Semaphore(20))
-
-    def patch_attr(self, target, attribute, value):
-        patcher = patch.object(target, attribute, value)
-        self.addCleanup(patcher.stop)
-        patcher.start()
-        return value
+        self.enterContext(patch.object(base_models, "DB_PATH", self.root / "test.db"))
+        await init_database()
+        self.addAsyncCleanup(close_database)
+        self.maker = base_models.async_maker
+        assert self.maker is not None
 
     def event(self, *, role: str = "admin", kind: str = "group"):
         data = payload(kind)

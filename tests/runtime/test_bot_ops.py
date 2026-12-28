@@ -140,9 +140,7 @@ class HistoryStoreTests(unittest.TestCase):
         item = self.store.messages("onebot11", "100", "300")[0]
         self.assertEqual(item["images"], 1)
         image, file = item["media"]
-        self.assertEqual(image["type"], "image")
-        self.assertEqual(image["src"], "https://example.com/52284ac756e43b86bb904adab532e96c.jpg")
-        self.assertTrue(image["thumb"].startswith("local:"))
+        self.assertEqual(image, {"type": "image", "src": "https://example.com/52284ac756e43b86bb904adab532e96c.jpg"})
         self.assertEqual(file, {"type": "file", "src": "https://example.com/doc.zip", "name": "资料.zip"})
 
     def test_outbound_send_is_recorded(self) -> None:
@@ -163,7 +161,7 @@ class HistoryStoreTests(unittest.TestCase):
         self.assertEqual(messages[0]["user_name"], "Bot")
         self.assertEqual(messages[0]["direction"], "out")
 
-    def test_outbound_local_video_is_linked_for_playback(self) -> None:
+    def test_outbound_local_video_is_not_persisted(self) -> None:
         from unittest.mock import patch
 
         from fxbot.core import history as history_module
@@ -188,12 +186,10 @@ class HistoryStoreTests(unittest.TestCase):
                     )
                 )
             media = self.store.messages("qq", "102445077", "G")[0]["media"]
-            self.assertEqual(media[0]["type"], "video")
-            self.assertTrue(media[0]["src"].startswith("local:"))
-            name = media[0]["src"].split(":", 1)[1]
-            self.assertTrue((media_dir / name).is_file())
+            self.assertEqual(media, [{"type": "video", "src": "", "expired": True}])
+            self.assertEqual(list(media_dir.iterdir()), [])
 
-    def test_file_uri_media_is_linked_for_playback(self) -> None:
+    def test_file_uri_media_is_not_persisted(self) -> None:
         from unittest.mock import patch
 
         from fxbot.core import history as history_module
@@ -218,8 +214,8 @@ class HistoryStoreTests(unittest.TestCase):
                     )
                 )
             media = self.store.messages("onebot11", "100", "300")[0]["media"]
-            self.assertEqual(media[0]["type"], "video")
-            self.assertTrue(media[0]["src"].startswith("local:"))
+            self.assertEqual(media, [{"type": "video", "src": "", "expired": True}])
+            self.assertEqual(list(media_dir.iterdir()), [])
 
     def test_mentions_reply_and_forward_are_recorded(self) -> None:
         event = group_event("m10", text="")
@@ -430,8 +426,7 @@ class HistoryStoreTests(unittest.TestCase):
         self.assertEqual(item["segments"][0]["message_id"], "m0")
         self.assertEqual(item["segments"][1], {"type": "mention", "user_id": "42", "name": "小明"})
         self.assertEqual(item["segments"][2], {"type": "text", "text": "看图"})
-        self.assertEqual(item["segments"][3]["src"], "https://example.com/a.png")
-        self.assertTrue(item["segments"][3]["thumb"].startswith("local:"))
+        self.assertEqual(item["segments"][3], {"type": "image", "src": "https://example.com/a.png"})
         self.assertEqual(item["segments"][4], {"type": "face", "text": "[表情:14]"})
         self.assertEqual(item["segments"][5], {"type": "forward", "id": "fwd-9"})
         self.assertEqual([entry["type"] for entry in item["media"]], ["image"])
@@ -442,7 +437,7 @@ class HistoryStoreTests(unittest.TestCase):
         message = Message(
             [
                 MessageSegment.text("附件"),
-                MessageSegment.image(b"\x89PNG\r\n"),
+                MessageSegment.image(b"\x89PNG\r\n\x1a\n"),
                 MessageSegment("voice", {"file": b"OggS\x00\x02", "name": "a.ogg"}),
                 MessageSegment("file", {"file": b"%PDF-1.7", "name": "a.pdf"}),
             ]
@@ -453,7 +448,7 @@ class HistoryStoreTests(unittest.TestCase):
             [segment["type"] for segment in item["segments"]],
             ["text", "image", "voice", "file"],
         )
-        self.assertTrue(item["segments"][1]["src"].startswith("local:"))
+        self.assertTrue(item["segments"][1]["src"].startswith("preview:"))
         self.assertEqual(item["segments"][2]["name"], "a.ogg")
         self.assertEqual(item["segments"][3]["name"], "a.pdf")
         self.assertEqual([entry["type"] for entry in item["media"]], ["image", "voice", "file"])
@@ -710,8 +705,8 @@ class HistoryStoreTests(unittest.TestCase):
             self.assertFalse(orphan_thumb.exists())
             self.assertTrue(referenced.exists())
             self.assertTrue(proxied.exists())
-            self.assertTrue(thumb.exists())
-            self.assertGreaterEqual(removed, 2)
+            self.assertFalse(thumb.exists())
+            self.assertGreaterEqual(removed, 3)
 
     def test_reply_preview_uses_botops_message_id_cache(self) -> None:
         self.store._record(group_event("m20", text="被引用的原文", user_name="甲"))

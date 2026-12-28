@@ -155,7 +155,7 @@ class QQNoticeTests(unittest.IsolatedAsyncioTestCase):
 
 
 class QQAPITests(unittest.IsolatedAsyncioTestCase):
-    async def test_advanced_format_takes_priority_over_media_without_upload(self):
+    async def test_advanced_format_and_media_are_sent_without_upload_part(self):
         for kind in ("group", "private"):
             for advanced in (
                 markdown("# title"),
@@ -164,13 +164,19 @@ class QQAPITests(unittest.IsolatedAsyncioTestCase):
                 keyboard({"id": "key"}),
             ):
                 for attachment in (MessageSegment.image(b"image"), media("already-uploaded")):
+                    split = advanced.type in {"qq:markdown", "qq:ark"} and attachment.type == "image"
                     with self.subTest(kind=kind, advanced=advanced.type, media=attachment.type):
                         self.http.request.reset_mock()
                         await self.bot.send(
                             SessionTarget("qq", APP_ID, kind, "TARGET"), Message([advanced, attachment])
                         )
-                        self.assertEqual(self.http.request.await_count, 1)
-                        self.assertIn(self.http.request.await_args.kwargs["json"]["msg_type"], {2, 3, 4})
+                        calls = self.http.request.await_args_list
+                        self.assertEqual(len(calls), 3 if split else 1)
+                        if split:
+                            self.assertIn(calls[0].kwargs["json"]["msg_type"], {2, 3})
+                            self.assertEqual(calls[-1].kwargs["json"]["msg_type"], 7)
+                        else:
+                            self.assertIn(calls[0].kwargs["json"]["msg_type"], {2, 3, 4})
         self.http.put_upload_part.assert_not_awaited()
 
     async def test_upload_id_preserves_send_switch_for_group_and_private(self):

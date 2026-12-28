@@ -107,9 +107,9 @@ class QQProtocolRequestTests(unittest.IsolatedAsyncioTestCase):
             ("<#channel>", [("qq:mention_channel", {"channel_id": "channel"})]),
             ("@everyone<qqbot-at-everyone />", []),
             ("<@all>", [("mention_all", {})]),
-            ("<emoji:123>", []),
-            ('<faceType=1,faceId="0",ext="x">', []),
-            ('<faceType=1,faceId="123",ext="x">', [("qq:emoji", {"id": "123"})]),
+            ("<emoji:123>", [("qq:emoji", {"id": "123"})]),
+            ('<faceType=1,faceId="0",ext="x">', [("text", {"text": "[表情:0]"})]),
+            ('<faceType=1,faceId="123",ext="x">', [("text", {"text": "[表情:123]"})]),
             ("<@with-hyphen>", [("text", {"text": "<@with-hyphen>"})]),
         )
         for content, expected in cases:

@@ -8,12 +8,13 @@ import sqlite3
 import unittest
 from types import SimpleNamespace
 from pathlib import Path
+from uuid import uuid4
 from unittest.mock import AsyncMock, patch
 
 from loguru import logger
 from fastapi.testclient import TestClient
 
-from fxbot.core import Message, SessionTarget
+from fxbot.core import Capabilities, Message, SessionTarget
 from fxbot.console import auth, account, log_store, log_stream
 from fxbot.core.errors import ActionFailed
 from fxbot.runtime.server import create_app
@@ -145,7 +146,7 @@ class ConsoleTests(unittest.TestCase):
 
         from fxbot.console.routes import botops as botops_route
 
-        store = self.app.state.services.bot_ops
+        store = self.app.state.services.history
         target = "ws-test-G"
         with patch.object(botops_route, "get_console_token", return_value="ws-token"):
             with self.client.websocket_connect("/fxbot/botops/ws?token=ws-token") as websocket:
@@ -156,17 +157,27 @@ class ConsoleTests(unittest.TestCase):
                         "bot_id": "102445077",
                         "kind": "group",
                         "target_id": target,
-                        "after_id": 0,
+                        "cursor": 0,
+                        "version": 0,
                     }
                 )
+                initial = websocket.receive_json()
+                self.assertEqual(initial["type"], "batch")
+                self.assertEqual(initial["data"], [])
                 self.assertEqual(websocket.receive_json()["type"], "subscribed")
                 store.record_outbound(
                     "qq", "102445077", target, kind="group", message_id="ws-1", text="ws-hi"
                 )
-                message = websocket.receive_json()
-        store.remove_group("qq", "102445077", target)
-        self.assertEqual(message["type"], "message")
-        self.assertEqual(message["data"]["text"], "ws-hi")
+                message = None
+                for _ in range(4):
+                    frame = websocket.receive_json()
+                    if frame["type"] == "batch":
+                        message = frame
+                        break
+        store.remove(("qq", "102445077", "group", target))
+        self.app.state.services.bot_ops.remove_group("qq", "102445077", target)
+        self.assertIsNotNone(message)
+        self.assertEqual(message["data"][0]["text"], "ws-hi")
 
     def test_stats_endpoints_return_frontend_shapes(self) -> None:
         today = self.client.get("/fxbot/stats/today", headers=self.headers)
@@ -253,6 +264,8 @@ class ConsoleTests(unittest.TestCase):
                 "help": "帮助",
                 "infinite_gen2": "无限二代",
                 "memes": "表情包制作",
+                "pokecatch": "宝可梦图鉴",
+                "repeat": "复读",
                 "rocom": "洛克王国",
                 "server_admin": "服务器运维",
                 "useful": "实用工具",
@@ -308,14 +321,15 @@ class ConsoleTests(unittest.TestCase):
 
     def test_log_database_failure_is_not_reported_as_empty_history(self) -> None:
         log_store.flush()
-        with patch.object(log_store, "_connect", side_effect=sqlite3.DatabaseError("internal database secret")):
+        log_store._connect().close()
+        with patch.object(log_store, "_log_database", side_effect=sqlite3.DatabaseError("internal database secret")):
             response = self.client.get("/fxbot/logs/history", headers=self.headers)
         self.assertEqual(response.status_code, 500)
         self.assertNotIn("internal database", response.text)
 
     def test_legacy_bare_membership_group_uses_managed_bot(self) -> None:
         send = AsyncMock()
-        bot = SimpleNamespace(platform="onebot11", bot_id="100", send=send)
+        bot = SimpleNamespace(platform="onebot11", bot_id="100", send=send, capabilities=Capabilities())
         self.client.portal.call(lambda: self.app.state.runtime.register(bot, close=AsyncMock()))
         row = SimpleNamespace(group_id="757463664", managed_by_bot="100", expires_at=None)
         with patch.object(membership_service, "get_group", return_value=row):
@@ -333,7 +347,7 @@ class ConsoleTests(unittest.TestCase):
         target = SessionTarget("onebot11", bot_id, "group", "stats-group")
         channel = SessionTarget("onebot11", bot_id, "channel", "stats-channel")
         send = AsyncMock()
-        bot = SimpleNamespace(platform="onebot11", bot_id=bot_id, send=send)
+        bot = SimpleNamespace(platform="onebot11", bot_id=bot_id, send=send, capabilities=Capabilities())
         self.client.portal.call(lambda: self.app.state.runtime.register(bot, close=AsyncMock()))
 
         async def deliver() -> None:
@@ -356,18 +370,33 @@ class ConsoleTests(unittest.TestCase):
             platform="onebot11",
             bot_id="100",
             send=AsyncMock(side_effect=ActionFailed("upstream secret")),
+            capabilities=Capabilities(),
         )
         self.client.portal.call(lambda: self.app.state.runtime.register(online, close=AsyncMock()))
         records = {
             "onebot11:100:group:1": SimpleNamespace(group_id="onebot11:100:group:1"),
             "onebot11:200:group:2": SimpleNamespace(group_id="onebot11:200:group:2"),
         }
+        request_id = str(uuid4())
         with patch.object(membership_service, "get_group", side_effect=lambda key: records.get(key)):
             response = self.client.post(
                 "/fxbot/membership/notify",
                 headers=self.headers,
-                json={"group_ids": [*records, "missing"], "text": "notice"},
+                json={
+                    "request_id": request_id,
+                    "group_ids": [*records, "missing"],
+                    "text": "notice",
+                },
             )
+            self.assertEqual(response.status_code, 200)
+
+            async def finish_task() -> None:
+                task = self.app.state.notify_store.active.get(request_id)
+                if task is not None:
+                    await task
+
+            self.client.portal.call(finish_task)
+            response = self.client.get(f"/fxbot/membership/notify/{request_id}", headers=self.headers)
         self.assertEqual(response.status_code, 200)
         body = response.json()
         self.assertEqual(body["sent"], 0)
@@ -375,9 +404,12 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(
             body["items"],
             [
-                {"group_id": "onebot11:100:group:1", "success": False, "error": "发送失败"},
-                {"group_id": "onebot11:200:group:2", "success": False, "error": "托管 Bot 不在线"},
-                {"group_id": "missing", "success": False, "error": "群记录不存在"},
+                {"group_id": "onebot11:100:group:1", "status": "failed", "success": False,
+                 "error": "平台拒绝发送"},
+                {"group_id": "onebot11:200:group:2", "status": "failed", "success": False,
+                 "error": "托管 Bot 不在线"},
+                {"group_id": "missing", "status": "failed", "success": False,
+                 "error": "群记录不存在"},
             ],
         )
 
@@ -387,22 +419,38 @@ class ConsoleTests(unittest.TestCase):
             platform="onebot11",
             bot_id="100",
             send=AsyncMock(side_effect=lambda target, message: sent.append(message)),
+            capabilities=Capabilities(),
         )
         self.client.portal.call(lambda: self.app.state.runtime.register(online, close=AsyncMock()))
         record = SimpleNamespace(group_id="onebot11:100:group:1")
         image = "data:image/png;base64," + base64.b64encode(b"png-bytes").decode()
+        request_id = str(uuid4())
         with patch.object(membership_service, "get_group", side_effect=lambda key: record):
             response = self.client.post(
                 "/fxbot/membership/notify",
                 headers=self.headers,
-                json={"group_ids": [record.group_id], "text": "notice", "images": [image]},
+                json={
+                    "request_id": request_id,
+                    "group_ids": [record.group_id],
+                    "text": "notice",
+                    "images": [image],
+                },
             )
+            self.assertEqual(response.status_code, 200)
+
+            async def finish_task() -> None:
+                task = self.app.state.notify_store.active.get(request_id)
+                if task is not None:
+                    await task
+
+            self.client.portal.call(finish_task)
+            response = self.client.get(f"/fxbot/membership/notify/{request_id}", headers=self.headers)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["sent"], 1)
         self.assertEqual(response.json()["failed"], 0)
         self.assertEqual(
             response.json()["items"],
-            [{"group_id": record.group_id, "success": True, "error": None}],
+            [{"group_id": record.group_id, "status": "succeeded", "success": True, "error": None}],
         )
         self.assertEqual([segment.type for segment in sent[0].segments], ["text", "image"])
         self.assertEqual(sent[0].segments[1].data["file"], b"png-bytes")
@@ -411,7 +459,12 @@ class ConsoleTests(unittest.TestCase):
         response = self.client.post(
             "/fxbot/membership/notify",
             headers=self.headers,
-            json={"group_ids": ["onebot11:100:group:1"], "text": "", "images": []},
+            json={
+                "request_id": str(uuid4()),
+                "group_ids": ["onebot11:100:group:1"],
+                "text": "",
+                "images": [],
+            },
         )
         self.assertEqual(response.status_code, 400)
 
