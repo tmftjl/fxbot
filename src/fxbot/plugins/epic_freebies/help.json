@@ -1,0 +1,22 @@
+{
+  "title": "Epic",
+  "sub_title": "Epic自动领取每周免费游戏并推送结果",
+  "key": "Epic周免",
+  "aliases": ["epic", "epic_freebies", "Epic周免领取"],
+  "footer": "FxBot Epic 周免领取",
+  "col_count": 2,
+  "groups": [
+    {
+      "group": "Epic周免领取",
+      "list": [
+        {"icon": 1, "title": "#epic授权", "desc": "绑定你自己的 Epic 账号（生成登录授权链接）"},
+        {"icon": 3, "title": "#epic解绑", "desc": "清除本地保存的 Epic 凭据"},
+        {"icon": 4, "title": "#epic状态", "desc": "查看授权、订阅与上次领取情况"},
+        {"icon": 5, "title": "#epic赠送", "desc": "查看当前与即将开始的免费游戏"},
+        {"icon": 6, "title": "#epic领取", "desc": "立即检查并领取一次"},
+        {"icon": 7, "title": "#epic订阅", "desc": "开启领取结果的私聊推送"},
+        {"icon": 8, "title": "#epic取消订阅", "desc": "关闭领取结果的私聊推送"}
+      ]
+    }
+  ]
+}
