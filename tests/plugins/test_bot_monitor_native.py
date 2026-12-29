@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import tempfile
 import unittest
 from types import SimpleNamespace
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+import fxbot.plugins.bot_monitor as bot_monitor_plugin
+from fxbot.core import Event, Message, SessionTarget, HandlerContext
+from fxbot.core.router import _Finished
+from fxbot.core.matching import MatchResult
 from fxbot.plugins.bot_monitor import monitor, liveness
 
 
@@ -58,6 +64,9 @@ def services(bots, superusers=("200",)) -> SimpleNamespace:
 class BotMonitorTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self.restarted: list[str] = []
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.disabled = monitor.DisabledStore(Path(directory.name) / "disabled.json")
 
         async def fake_run(*args: str) -> tuple[int, str]:
             if args[:2] == ("docker", "ps"):
@@ -76,7 +85,7 @@ class BotMonitorTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(patcher.stop)
 
     async def tick(self, runtime, state, now):
-        await monitor.run_tick(runtime, state, now=now)
+        await monitor.run_tick(runtime, state, now=now, disabled=self.disabled)
 
     def texts(self, *bots) -> list[str]:
         return [item.args[1].plain_text() for item in [call for b in bots for call in b.send.await_args_list]]
@@ -251,9 +260,114 @@ class BotMonitorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mapping["200"], "napcat2")
         self.assertEqual(mapping["201"], "napcat1")
 
+    async def test_disabled_bot_stops_alerts_and_clears_when_online(self) -> None:
+        state: dict = {}
+        broken = services([bot("onebot11", "100", call=failing())])
+        for now in (0, 300, 600):
+            await self.tick(broken, state, now)
+        self.assertEqual(broken.application.bots[0].send.await_count, 1)
+        self.assertTrue(self.disabled.add("100"))
+
+        for now in (900, 1200):
+            await self.tick(broken, state, now)
+        self.assertEqual(broken.application.bots[0].send.await_count, 1)
+        self.assertEqual(state["fails"]["onebot11:100"], 0)
+        self.assertEqual(self.disabled.load(), ["100"])
+
+        healthy = services([bot("onebot11", "100")])
+        await self.tick(healthy, state, 1500)
+        self.assertEqual(self.disabled.load(), [])
+        self.assertEqual(healthy.application.bots[0].send.await_count, 0)
+        self.assertEqual(state["alerted"], set())
+
+        for now in (1800, 2100, 2400):
+            await self.tick(broken, state, now)
+        self.assertEqual(state["actions"]["onebot11:100"], [2400])
+
+    async def test_disabled_qq_bot_matches_bot_id_suffix_and_restores(self) -> None:
+        state: dict = {}
+        online = services([bot("qq", "102445077")], superusers=())
+        await self.tick(online, state, 0)
+        self.assertTrue(self.disabled.add("102445077"))
+
+        missing = services([], superusers=())
+        await self.tick(missing, state, 300)
+        await self.tick(missing, state, 600)
+        await self.tick(missing, state, 900)
+        self.assertEqual(state.get("actions", {}).get("qq:102445077", []), [])
+        self.assertEqual(state["fails"]["qq:102445077"], 0)
+        self.assertEqual(self.disabled.load(), ["102445077"])
+
+        back = services([bot("qq", "102445077")], superusers=())
+        await self.tick(back, state, 1200)
+        self.assertEqual(self.disabled.load(), [])
+        self.assertEqual(state["fails"]["qq:102445077"], 0)
+
+    def test_disabled_store_round_trip_and_corrupt_file(self) -> None:
+        store = self.disabled
+        self.assertEqual(store.load(), [])
+        self.assertTrue(store.add("100"))
+        self.assertFalse(store.add("100"))
+        self.assertTrue(store.add("qq:102445077"))
+        self.assertEqual(store.load(), ["100", "qq:102445077"])
+        self.assertEqual(monitor._disabled_match(store.load(), "qq:102445077"), "qq:102445077")
+        self.assertEqual(monitor._disabled_match(store.load(), "onebot11:100"), "100")
+        self.assertIsNone(monitor._disabled_match(store.load(), "onebot11:101"))
+        self.assertTrue(store.discard("100"))
+        self.assertFalse(store.discard("100"))
+        store.path.write_text("{broken", encoding="utf-8")
+        self.assertEqual(store.load(), [])
+
     def test_duration_uses_seconds_below_a_minute(self) -> None:
         self.assertEqual(monitor._duration(3.2), "3 秒")
         self.assertEqual(monitor._duration(59.9), "59 秒")
         self.assertEqual(monitor._duration(60), "1 分钟")
         self.assertEqual(monitor._duration(3599), "59 分钟")
         self.assertEqual(monitor._duration(3661), "1 小时 1 分钟")
+
+
+def make_event(text: str) -> Event:
+    return Event(
+        None,
+        "MSG",
+        "message",
+        "onebot11",
+        "100",
+        "200",
+        "超级用户",
+        SessionTarget("onebot11", "100", "private", "200"),
+        message=Message.text(text),
+    )
+
+
+class DisableMonitorCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def test_matcher_and_disable_store_update(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        store = monitor.DisabledStore(Path(directory.name) / "disabled.json")
+        matcher = bot_monitor_plugin.close_monitor_matcher
+        self.assertEqual(matcher.options.level, "superuser")
+
+        matched = matcher.match(make_event("#关闭检测102445077"))
+        self.assertIsNotNone(matched)
+        self.assertEqual(matched.group(1), "102445077")
+        spaced = matcher.match(make_event("#关闭检测 qq:102445077"))
+        self.assertIsNotNone(spaced)
+        self.assertEqual(spaced.group(1), "qq:102445077")
+        self.assertIsNone(matcher.match(make_event("#关闭检测")))
+
+        send_bot = SimpleNamespace(platform="onebot11", bot_id="100", send=AsyncMock())
+        event = make_event("#关闭检测102445077")
+        context = HandlerContext(send_bot, event, MatchResult(groups=("102445077",)))
+        with patch.object(monitor, "disabled_store", store):
+            with self.assertRaises(_Finished):
+                await bot_monitor_plugin.disable_monitor(context)
+            first = send_bot.send.await_args.args[1].plain_text()
+            with self.assertRaises(_Finished):
+                await bot_monitor_plugin.disable_monitor(context)
+            second = send_bot.send.await_args.args[1].plain_text()
+        self.assertIn("已关闭", first)
+        self.assertIn("重新上线后会自动恢复", first)
+        self.assertIn("已经处于关闭状态", second)
+        self.assertEqual(store.load(), ["102445077"])
+
