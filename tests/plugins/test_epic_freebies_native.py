@@ -712,13 +712,18 @@ class ClaimerTests(unittest.IsolatedAsyncioTestCase):
         notifications = fake_notifications()
         client = FakeClient(owned_result={"namespace": "ns", "catalogItemId": "cat-offer", "status": "ACTIVE"})
         discovery = Discovery("CN", "zh-CN", NOW, (free_game(),), ())
-        with patch.object(claimer_module, "discover_free_games", AsyncMock(return_value=discovery)):
+        discover = AsyncMock(return_value=discovery)
+        with patch.object(claimer_module, "discover_free_games", discover):
             summaries = await self.claimer.run_all(notifications=notifications, client=client, now=NOW, delay=0)
         self.assertEqual([summary.status for summary in summaries], ["ok", "ok"])
         self.assertEqual([summary.results[0].status for summary in summaries], ["claimed", "claimed"])
         targets = [(call.args[1].kind, call.args[1].target_id) for call in notifications.send.await_args_list]
         self.assertEqual(targets, [("private", "200"), ("private", "201")])
         self.assertEqual(notifications.send.await_count, 2)
+        self.assertEqual(discover.await_count, 1)
+        self.assertEqual(sum(1 for call in client.calls if call[0] == "catalog"), 1)
+        self.assertEqual(sum(1 for call in client.calls if call[0] == "price"), 1)
+        self.assertEqual(sum(1 for call in client.calls if call[0] == "claim"), 2)
         end_ts = int(free_game().end.timestamp())
         record_key = f"ns/offer/{end_ts}"
         self.assertEqual(self.store.get_record("200", record_key)["status"], "claimed")
@@ -808,6 +813,21 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item.name for _, item in loaded.schedules], ["claim"])
         names = {item.name for item in loaded.matchers}
         self.assertEqual(names, {"authorize", "unbind", "claim", "subscribe", "unsubscribe", "status", "gifts", "help"})
+
+    def test_claim_schedule_is_daily_0805_shanghai(self) -> None:
+        from fxbot.utils.tz import SHANGHAI_TZ
+        from fxbot.core.scheduler import Daily
+        from fxbot.plugins.epic_freebies import claim_plan
+
+        schedule = claim_plan(None)
+        self.assertIsInstance(schedule, Daily)
+        self.assertEqual(schedule.hours, (8,))
+        self.assertEqual(schedule.minute, 5)
+        self.assertEqual(schedule.zone, SHANGHAI_TZ)
+        loaded = LoadedPlugin.read(PluginDefinition("epic_freebies", "fxbot.plugins.epic_freebies"))
+        _, declaration = loaded.schedules[0]
+        self.assertIs(declaration.plan, claim_plan)
+        self.assertFalse(declaration.run_on_start)
 
     async def test_authorize_start_saves_pending_and_prints_link(self) -> None:
         text = await self.reply(self.commands.authorize, text="#epic授权")

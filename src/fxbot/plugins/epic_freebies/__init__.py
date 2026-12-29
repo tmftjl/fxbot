@@ -2,7 +2,9 @@
 
 from . import commands as commands
 from .claimer import claim_and_push
+from ...utils.tz import SHANGHAI_TZ
 from ...core.plugin import PluginMetadata, scheduled
+from ...core.scheduler import Daily
 
 __plugin_meta__ = PluginMetadata(
     name="Epic 周免领取",
@@ -18,9 +20,11 @@ __plugin_meta__ = PluginMetadata(
     ),
 )
 
-CHECK_INTERVAL_SECONDS = 3600
+def claim_plan(context) -> Daily:
+    """每天北京时间 08:05 检查并领取一次（Epic 周免通常周四 08:00 换）。"""
+    return Daily((8,), 5, SHANGHAI_TZ)
 
 
-@scheduled(interval=CHECK_INTERVAL_SECONDS, run_on_start=True, name="claim")
+@scheduled(plan=claim_plan, name="claim")
 async def claim_freebies(context) -> None:
     await claim_and_push(context.notifications)

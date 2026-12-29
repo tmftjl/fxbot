@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 from datetime import datetime, timezone
-from dataclasses import dataclass
+from dataclasses import field, dataclass
 
 from loguru import logger
 
 from .api import (
     EpicError,
     EpicClient,
+    OfferPrice,
     EpicAuthExpired,
     EpicUnauthorized,
     create_client,
@@ -20,7 +21,7 @@ from .api import (
 )
 from .store import EpicStore, store
 from ...core import Message, SessionTarget, MessageSegment
-from .discover import FreeGame, discover_free_games
+from .discover import FreeGame, Discovery, discover_free_games
 from .constants import (
     PUSH_HEADER,
     PUSH_FEATURE,
@@ -64,6 +65,15 @@ class RunSummary:
     text: str
     results: tuple[ClaimResult, ...] = ()
     pushed: bool = False
+
+
+@dataclass(slots=True)
+class RunCache:
+    """同一轮多账号共享的公开数据：免费列表（含神秘游戏解析）、catalog item 与价格。"""
+
+    discoveries: dict[tuple[str, str], Discovery] = field(default_factory=dict)
+    catalog: dict[tuple[str, str, str, str], list[str]] = field(default_factory=dict)
+    prices: dict[tuple[str, str, str], OfferPrice] = field(default_factory=dict)
 
 
 def _result_line(result: ClaimResult) -> str:
@@ -111,23 +121,25 @@ class EpicClaimer:
         *,
         notifications: Any = None,
         now: datetime | None = None,
+        cache: RunCache | None = None,
     ) -> RunSummary:
         async with self._lock:
             account = self.store.load_account(user_id)
             if account is None:
                 return RunSummary("no_account", "尚未绑定 Epic 账号，请先发送 #epic授权。")
             current = now or datetime.now(timezone.utc)
+            shared = cache if cache is not None else RunCache()
             try:
                 account, rotated = await client.ensure_fresh(account)
                 if rotated:
                     self.store.save_account(user_id, account)
                 try:
-                    return await self._run_claim(client, user_id, account, notifications, current)
+                    return await self._run_claim(client, user_id, account, notifications, current, shared)
                 except EpicUnauthorized:
                     account, _ = await client.ensure_fresh(account, force=True)
                     self.store.save_account(user_id, account)
                     try:
-                        return await self._run_claim(client, user_id, account, notifications, current)
+                        return await self._run_claim(client, user_id, account, notifications, current, shared)
                     except EpicUnauthorized as exc:
                         return await self._auth_expired(
                             user_id, f"接口持续拒绝访问（{exc}）", notifications, current
@@ -146,14 +158,15 @@ class EpicClaimer:
         account: dict[str, Any],
         notifications: Any,
         now: datetime,
+        cache: RunCache,
     ) -> RunSummary:
         country = str(account.get("country") or DEFAULT_COUNTRY)
         locale = str(account.get("locale") or DEFAULT_LOCALE)
-        discovery = await discover_free_games(client, country, locale, now=now)
+        discovery = await self._discovery(client, cache, country, locale, now)
         entitlements = await client.fetch_entitlements(account)
         results: list[ClaimResult] = []
         for game in discovery.active:
-            results.append(await self._process_game(client, account, game, entitlements, country, locale))
+            results.append(await self._process_game(client, account, game, entitlements, country, locale, cache))
         newly: list[ClaimResult] = []
         for result in results:
             if result.status not in NOTIFY_STATUSES:
@@ -196,6 +209,47 @@ class EpicClaimer:
             pushed,
         )
 
+    async def _discovery(
+        self, client: EpicClient, cache: RunCache, country: str, locale: str, now: datetime
+    ) -> Discovery:
+        """免费列表与神秘游戏解析每轮只查一次，多账号复用。"""
+        key = (country, locale)
+        cached = cache.discoveries.get(key)
+        if cached is not None:
+            return cached
+        discovery = await discover_free_games(client, country, locale, now=now)
+        cache.discoveries[key] = discovery
+        return discovery
+
+    async def _catalog_ids(
+        self,
+        client: EpicClient,
+        cache: RunCache,
+        account: dict[str, Any],
+        game: FreeGame,
+        country: str,
+        locale: str,
+    ) -> list[str]:
+        key = (game.namespace, game.offer_id, country, locale)
+        cached = cache.catalog.get(key)
+        if cached is not None:
+            return cached
+        ids = await client.catalog_item_ids(account, game.namespace, game.offer_id, country, locale)
+        cache.catalog[key] = ids
+        return ids
+
+    async def _price(
+        self, client: EpicClient, cache: RunCache, namespace: str, offer_id: str, country: str
+    ) -> OfferPrice:
+        """价格校验走公开商店接口，同一轮同 offer 只查一次。"""
+        key = (namespace, offer_id, country)
+        cached = cache.prices.get(key)
+        if cached is not None:
+            return cached
+        price = await client.verify_price(namespace, offer_id, country)
+        cache.prices[key] = price
+        return price
+
     async def _process_game(
         self,
         client: EpicClient,
@@ -204,12 +258,13 @@ class EpicClaimer:
         entitlements: list[dict[str, Any]],
         country: str,
         locale: str,
+        cache: RunCache,
     ) -> ClaimResult:
         if game.unresolved:
             return ClaimResult(game, "unresolved", game.unresolved_reason or "未找到匹配的真实商店 offer")
         catalog_ids = list(game.catalog_item_ids)
         try:
-            for item_id in await client.catalog_item_ids(account, game.namespace, game.offer_id, country, locale):
+            for item_id in await self._catalog_ids(client, cache, account, game, country, locale):
                 if item_id not in catalog_ids:
                     catalog_ids.append(item_id)
         except EpicUnauthorized:
@@ -219,7 +274,7 @@ class EpicClaimer:
         if owned_entitlement(entitlements, game.namespace, game.offer_id, catalog_ids) is not None:
             return ClaimResult(game, "owned")
         try:
-            price = await client.verify_price(game.namespace, game.offer_id, country)
+            price = await self._price(client, cache, game.namespace, game.offer_id, country)
         except EpicError as exc:
             return ClaimResult(game, "failed", f"价格校验失败：{exc}")
         if price.discount_price != 0:
@@ -304,9 +359,12 @@ class EpicClaimer:
             return []
         epic_client = client or await create_client()
         current = now or datetime.now(timezone.utc)
+        shared = RunCache()
         summaries: list[RunSummary] = []
         for index, user_id in enumerate(user_ids):
-            summaries.append(await self.run(epic_client, user_id, notifications=notifications, now=current))
+            summaries.append(
+                await self.run(epic_client, user_id, notifications=notifications, now=current, cache=shared)
+            )
             if index + 1 < len(user_ids) and delay > 0:
                 await asyncio.sleep(delay)
         return summaries
