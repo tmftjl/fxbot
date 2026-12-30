@@ -237,6 +237,70 @@ class NativePluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.service.automatic_kick(self.bot, GROUP, "400"))
         self.assertEqual(self.mutations(), [])
 
+    def test_group_admin_targets_ignore_bot_mentions(self) -> None:
+        from fxbot.plugins.group_admin import commands
+
+        bot_mention = MessageSegment.mention("100")
+        target_mention = MessageSegment.mention("400")
+        event = replace(
+            self.event,
+            message=Message([bot_mention, MessageSegment.text(" #禁言 "), target_mention]),
+            original_message=None,
+        )
+        self.assertEqual(commands.targets(HandlerContext(self.bot, event, MatchResult("")), ""), ["400"])
+        only_bot = replace(
+            self.event,
+            message=Message([bot_mention, MessageSegment.text(" #禁言")]),
+            original_message=None,
+        )
+        self.assertEqual(commands.targets(HandlerContext(self.bot, only_bot, MatchResult("")), ""), [])
+        numeric = replace(self.event, message=Message.text("#禁言 123456"), original_message=None)
+        self.assertEqual(
+            commands.targets(HandlerContext(self.bot, numeric, MatchResult("")), "123456"), ["123456"]
+        )
+
+    def test_group_admin_targets_ignore_qq_bot_mention(self) -> None:
+        from fxbot.plugins.group_admin import commands
+
+        bot_mention = MessageSegment.mention("BOT_OPENID")
+        bot_mention.data["is_bot"] = True
+        target_mention = MessageSegment.mention("TARGET_OPENID")
+        event = Event(
+            None,
+            "MSG",
+            "message",
+            "qq",
+            "102445077",
+            "USER",
+            "群主",
+            SessionTarget("qq", "102445077", "group", "GROUP"),
+            message=Message([bot_mention, MessageSegment.text(" #禁言 "), target_mention]),
+            metadata={
+                "qq_data": {
+                    "mentions": [
+                        {"id": "BOT_OPENID", "is_you": True, "scope": "single"},
+                        {"id": "TARGET_OPENID", "is_you": False, "scope": "single"},
+                    ]
+                }
+            },
+        )
+        bot = SimpleNamespace(platform="qq", bot_id="102445077")
+        self.assertEqual(commands.targets(HandlerContext(bot, event, MatchResult("")), ""), ["TARGET_OPENID"])
+
+        only_bot = Event(
+            None,
+            "MSG",
+            "message",
+            "qq",
+            "102445077",
+            "USER",
+            "群主",
+            SessionTarget("qq", "102445077", "group", "GROUP"),
+            message=Message([bot_mention, MessageSegment.text(" #禁言")]),
+            metadata={"qq_data": {"mentions": [{"id": "BOT_OPENID", "is_you": True, "scope": "single"}]}},
+        )
+        self.assertEqual(commands.targets(HandlerContext(bot, only_bot, MatchResult("")), ""), [])
+
     async def test_native_command_route_uses_real_mentions(self):
         self.auth.guard = lambda feature: AsyncMock(return_value=True)
         from fxbot.core.plugins import LoadedPlugin, PluginContext, PluginRuntime, PluginMetadata, collect_matchers
