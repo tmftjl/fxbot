@@ -17,6 +17,7 @@ from ..core.router import HandlerContext
 
 GUIDE_FILE = Path(__file__).resolve().parent.parent / "resources" / "no_mention_guide.png"
 BUTTON_DATA = "no_mention:hint"
+COMMAND_HINT = "#开启免@"
 HINT = "如需不@回复，点击机器人头像–>点击右上角设置–>打开图片上的获取全部消息（群主才可以设置）"
 MENU_TEXT = "免@回复"
 _ALL_SETTINGS = {"all", "only_mention", "mention_and_context"}
@@ -37,7 +38,7 @@ def _guide() -> bytes | None:
 
 
 def _keyboard() -> dict[str, Any]:
-    """QQ 官方群回调按钮：所有人可点，点击后由交互事件被动回复。"""
+    """QQ 官方群指令按钮：点击后在输入框填入 @机器人 + 开启免@ 命令。"""
     return {
         "content": {
             "rows": [
@@ -47,9 +48,11 @@ def _keyboard() -> dict[str, Any]:
                             "id": "no_mention.hint",
                             "render_data": {"label": "开启免@", "visited_label": "开启免@", "style": 0},
                             "action": {
-                                "type": 1,
+                                "type": 2,
                                 "permission": {"type": 2},
-                                "data": BUTTON_DATA,
+                                "data": COMMAND_HINT,
+                                "enter": True,
+                                "reply": False,
                                 "unsupport_tips": "当前客户端不支持此按钮",
                             },
                         }
@@ -184,9 +187,8 @@ async def _ack_interaction(context: HandlerContext) -> None:
         logger.opt(exception=True).warning("[NoMention] 免@按钮回调确认失败")
 
 
-async def reply_no_mention(context: HandlerContext) -> None:
-    """确认点击；已开启免@时不再提示，否则回复提示文字和设置截图。"""
-    await _ack_interaction(context)
+async def reply_no_mention_command(context: HandlerContext) -> None:
+    """指令按钮触发：已开启免@时不再提示，否则回复提示文字和设置截图。"""
     if await group_receives_all_messages(context.bot, context.event.target.target_id) is True:
         await context.finish()
     segments = [MessageSegment.text(HINT)]
@@ -194,3 +196,9 @@ async def reply_no_mention(context: HandlerContext) -> None:
     if guide:
         segments.append(MessageSegment.image(guide))
     await context.finish(Message(segments))
+
+
+async def reply_no_mention(context: HandlerContext) -> None:
+    """兼容旧消息上的回调按钮：确认点击后按当前状态回复提示。"""
+    await _ack_interaction(context)
+    await reply_no_mention_command(context)

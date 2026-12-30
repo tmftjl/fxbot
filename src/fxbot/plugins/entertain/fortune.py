@@ -27,7 +27,12 @@ from ...core.router import HandlerContext
 from ...utils.fonts import load_font, get_shared_font_path
 from ...utils.paths import data_dir
 from ...utils.json_file import read_json, write_json
-from ...utils.no_mention import reply_no_mention, has_no_mention_button, send_image_with_no_mention_button
+from ...utils.no_mention import (
+    reply_no_mention,
+    has_no_mention_button,
+    reply_no_mention_command,
+    send_image_with_no_mention_button,
+)
 
 RESOURCE_DIR = Path(__file__).parent / "resource"
 DATA_DIR = data_dir("entertain")
@@ -764,6 +769,13 @@ no_mention_matcher = on_event(
     block=True,
     rule=has_no_mention_button,
 )
+no_mention_command_matcher = on_regex(
+    r"^[#＃]?开启免@?$",
+    name="no_mention_command",
+    display_name="查看免@开启方法",
+    level="all",
+    scene="group",
+)
 
 
 @handle_matcher.handle()
@@ -790,3 +802,8 @@ async def handle_recast(context: HandlerContext) -> None:
 @no_mention_matcher.handle()
 async def handle_no_mention(context: HandlerContext) -> None:
     await reply_no_mention(context)
+
+
+@no_mention_command_matcher.handle()
+async def handle_no_mention_command(context: HandlerContext) -> None:
+    await reply_no_mention_command(context)

@@ -9,9 +9,9 @@ from loguru import logger
 from . import state
 from .types import VideoResult
 from ...core import Message, HandlerContext, MessageSegment
-from ...core.errors import ActionFailed
 from .config import cfg_general
 from ...utils.tz import as_shanghai
+from ...core.errors import ActionFailed
 from ...core.capabilities import Capability
 
 # QQ 官方媒体上传配额错误；用户看不到日志，必须回一条可读的原因。
@@ -24,6 +24,9 @@ QUOTA_HINTS = {
 BUTTON_DISABLE = "video_parser:disable"
 BUTTON_NO_UPLOAD = "video_parser:no_upload"
 BUTTON_UPLOAD = "video_parser:upload"
+COMMAND_DISABLE = "#关闭解析"
+COMMAND_NO_UPLOAD = "#禁止上传群文件"
+COMMAND_UPLOAD = "#开启上传群文件"
 # QQ 官方群视频软上限：超过后会自动降级为群文件上传。
 GROUP_FILE_SOFT_LIMIT = 30 * 1024 * 1024
 
@@ -40,16 +43,18 @@ def _summary(result: VideoResult) -> str:
     return "\n".join(lines)
 
 
-def _button(button_id: str, label: str, visited_label: str, data: str) -> dict[str, object]:
+def _button(button_id: str, label: str, visited_label: str, command: str) -> dict[str, object]:
     return {
         "id": button_id,
         "render_data": {"label": label, "visited_label": visited_label, "style": 0},
         "action": {
-            # type=1 为回调按钮：点击后平台推送 INTERACTION_CREATE，不向群里发消息。
-            "type": 1,
-            # permission.type=1 只允许群主/管理员点击，身份由平台判断；代码侧不再重复校验。
+            # type=2 为指令按钮：点击后在输入框填入 @机器人 + 指令，不产生 INTERACTION_CREATE。
+            "type": 2,
+            # permission.type=1 只允许群主/管理员点击，身份由平台判断；代码侧仍由命令权限校验。
             "permission": {"type": 1},
-            "data": data,
+            "data": command,
+            "enter": True,
+            "reply": False,
             "unsupport_tips": "当前客户端不支持此按钮",
         },
     }
@@ -60,16 +65,16 @@ def _summary_message(context: HandlerContext, result: VideoResult, *, large_vide
     text = _summary(result)
     if context.bot.platform != "qq" or context.event.target.kind != "group":
         return Message.text(text)
-    buttons = [_button("video_parser.disable", "关闭解析", "已关闭", BUTTON_DISABLE)]
+    buttons = [_button("video_parser.disable", "关闭解析", "已关闭", COMMAND_DISABLE)]
     if large_video:
         if state.is_upload_enabled(context.event.target):
-            buttons.append(_button("video_parser.no_upload", "禁止上传群文件", "已禁止", BUTTON_NO_UPLOAD))
+            buttons.append(_button("video_parser.no_upload", "禁止上传群文件", "已禁止", COMMAND_NO_UPLOAD))
             text = (
                 f"{text}\n\n提示：视频超过 30MB 会以群文件形式上传，"
                 "不想占用群文件可点下方「禁止上传群文件」。"
             )
         else:
-            buttons.append(_button("video_parser.upload", "开启上传群文件", "已开启", BUTTON_UPLOAD))
+            buttons.append(_button("video_parser.upload", "开启上传群文件", "已开启", COMMAND_UPLOAD))
             text = (
                 f"{text}\n\n提示：本群已禁止上传群文件，超过 30MB 的视频只发送摘要，"
                 "点下方「开启上传群文件」可恢复。"

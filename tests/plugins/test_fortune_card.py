@@ -9,6 +9,7 @@ import unittest
 from types import SimpleNamespace
 from pathlib import Path
 from datetime import date
+from dataclasses import replace
 from unittest.mock import AsyncMock, patch
 
 from PIL import Image
@@ -337,9 +338,10 @@ class FortuneNoMentionButtonTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([segment.type for segment in menu.segments], ["qq:markdown", "qq:keyboard"])
         button = menu.segments[1].data["content"]["rows"][0]["buttons"][0]
         self.assertEqual(button["render_data"]["label"], "开启免@")
-        self.assertEqual(button["action"]["type"], 1)
+        self.assertEqual(button["action"]["type"], 2)
         self.assertEqual(button["action"]["permission"], {"type": 2})
-        self.assertEqual(button["action"]["data"], no_mention.BUTTON_DATA)
+        self.assertEqual(button["action"]["data"], no_mention.COMMAND_HINT)
+        self.assertTrue(button["action"]["enter"])
 
     async def test_card_has_no_button_outside_qq_group(self) -> None:
         for event in (
@@ -426,6 +428,23 @@ class FortuneNoMentionButtonTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([segment.type for segment in sent.segments], ["text", "image"])
         self.assertEqual(sent.segments[0].text_value(), no_mention.HINT)
         self.assertTrue(sent.segments[1].data["file"].startswith(b"\x89PNG"))
+
+    async def test_no_mention_command_sends_hint(self) -> None:
+        bot = self._bot(setting="only_mention")
+        event = replace(self._group_event(), message=Message.text("#开启免@"))
+        self.assertIsNotNone(fortune.no_mention_command_matcher.match(event))
+        context = HandlerContext(bot, event, MatchResult(groups=()))
+        with self.assertRaises(_Finished):
+            await fortune.handle_no_mention_command(context)
+        sent = bot.send.await_args.args[1]
+        self.assertEqual(sent.segments[0].text_value(), no_mention.HINT)
+        self.assertEqual(sent.segments[1].type, "image")
+
+        enabled = self._bot(setting="all")
+        context = HandlerContext(enabled, event, MatchResult(groups=()))
+        with self.assertRaises(_Finished):
+            await fortune.handle_no_mention_command(context)
+        enabled.send.assert_not_awaited()
 
     async def test_no_mention_click_is_silent_when_already_enabled(self) -> None:
         bot = self._bot(setting="all")

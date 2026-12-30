@@ -14,10 +14,10 @@ from fxbot.core.errors import ActionFailed
 from . import state, config
 from ...core import Event, Message, Capability, HandlerContext, MessageSegment
 from .sender import (
-    GROUP_FILE_SOFT_LIMIT,
+    BUTTON_UPLOAD,
     BUTTON_DISABLE,
     BUTTON_NO_UPLOAD,
-    BUTTON_UPLOAD,
+    GROUP_FILE_SOFT_LIMIT,
     send_media_result,
 )
 from .parsers import ParseError, find_url, parse_url, can_parse_url
@@ -32,7 +32,6 @@ from .downloader import (
 from ...core.plugin import on_event, on_regex, on_message
 from ...core.application import Application
 from ...permission.authorization import Authorizer
-
 
 BUTTON_ACTIONS = {BUTTON_DISABLE: "disable", BUTTON_NO_UPLOAD: "no_upload", BUTTON_UPLOAD: "upload"}
 
@@ -180,9 +179,16 @@ class VideoParser:
             self.downloads.discard(directory)
 
     async def group_toggle(self, context: HandlerContext) -> None:
-        enabled = context.arguments.lstrip("#＃").startswith("开启")
+        enabled = context.match.group(1) == "开启"
         state.set_group_enabled(context.event.target, enabled)
         await context.finish(f"本群视频解析已{'开启' if enabled else '关闭'}")
+
+    async def upload_toggle(self, context: HandlerContext) -> None:
+        enabled = context.match.group(1) == "开启"
+        state.set_upload_enabled(context.event.target, enabled)
+        if enabled:
+            await context.finish("本群已恢复上传群文件")
+        await context.finish("本群已禁止上传群文件，超过 30MB 的视频只发送摘要")
 
     async def interaction(self, context: HandlerContext) -> None:
         action = button_action(context.event)
@@ -252,6 +258,20 @@ group_toggle_matcher = on_regex(
 @group_toggle_matcher.handle()
 async def group_toggle(context):
     await context.service(parser).group_toggle(context)
+
+
+upload_toggle_matcher = on_regex(
+    r"^[#＃]?(开启|禁止|关闭)上传(?:群文件)?$",
+    name="upload_toggle",
+    display_name="群上传群文件开关",
+    level="admin",
+    scene="group",
+)
+
+
+@upload_toggle_matcher.handle()
+async def upload_toggle(context):
+    await context.service(parser).upload_toggle(context)
 
 
 async def has_button(context):

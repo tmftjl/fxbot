@@ -925,7 +925,9 @@ class NativePluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(summary.segments[0].data["content"], "bilibili | 测试")
         buttons = summary.segments[1].data["content"]["rows"][0]["buttons"]
         self.assertEqual([button["render_data"]["label"] for button in buttons], ["关闭解析"])
-        self.assertEqual([button["action"]["data"] for button in buttons], ["video_parser:disable"])
+        self.assertEqual([button["action"]["data"] for button in buttons], ["#关闭解析"])
+        self.assertEqual([button["action"]["type"] for button in buttons], [2])
+        self.assertTrue(buttons[0]["action"]["enter"])
         self.assertEqual(bot.send.await_args_list[1].args[1].segments[0].type, "image")
         video_data = bot.send.await_args_list[2].args[1].segments[0].data
         self.assertEqual(video_data["file"], path)
@@ -998,6 +1000,32 @@ class NativePluginTests(unittest.IsolatedAsyncioTestCase):
             },
         )
 
+    async def test_video_upload_command_toggles_state(self):
+        from fxbot.core.router import _Finished
+        from fxbot.core.capabilities import Capabilities
+
+        plugin = video.VideoParser(self.app, self.auth)
+        self.auth.check.return_value = False
+        bot = SimpleNamespace(platform="onebot11", bot_id="100", capabilities=Capabilities(), send=AsyncMock())
+        group = SessionTarget("onebot11", "100", "group", "300")
+        path = self.root / "groups.json"
+        with patch.object(video.state, "STATE_PATH", path):
+            disabled_event = replace(self.event, message=Message.text("#禁止上传群文件"))
+            self.assertIsNotNone(video.upload_toggle_matcher.match(disabled_event))
+            context = HandlerContext(bot, disabled_event, MatchResult("", groups=("禁止",)))
+            with self.assertRaises(_Finished):
+                await plugin.upload_toggle(context)
+            self.assertFalse(video.state.is_upload_enabled(group))
+            self.assertIn("已禁止上传群文件", bot.send.await_args.args[1].plain_text())
+
+            enabled_event = replace(self.event, message=Message.text("#开启上传群文件"))
+            self.assertIsNotNone(video.upload_toggle_matcher.match(enabled_event))
+            context = HandlerContext(bot, enabled_event, MatchResult("", groups=("开启",)))
+            with self.assertRaises(_Finished):
+                await plugin.upload_toggle(context)
+            self.assertTrue(video.state.is_upload_enabled(group))
+            self.assertIn("已恢复上传群文件", bot.send.await_args.args[1].plain_text())
+
     async def test_video_button_callback_allows_any_member(self):
         from fxbot.core.router import _Finished
         from fxbot.core.capabilities import Capabilities
@@ -1047,7 +1075,8 @@ class NativePluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("超过 30MB", content)
         buttons = summary.segments[1].data["content"]["rows"][0]["buttons"]
         self.assertEqual(buttons[1]["render_data"]["label"], "开启上传群文件")
-        self.assertEqual(buttons[1]["action"]["data"], "video_parser:upload")
+        self.assertEqual(buttons[1]["action"]["data"], "#开启上传群文件")
+        self.assertEqual(buttons[1]["action"]["type"], 2)
 
     async def test_video_large_summary_shows_upload_button(self):
         from fxbot.core.capabilities import Capabilities
@@ -1070,6 +1099,8 @@ class NativePluginTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("30MB", summary.segments[0].data["content"])
         buttons = summary.segments[1].data["content"]["rows"][0]["buttons"]
         self.assertEqual([button["render_data"]["label"] for button in buttons], ["关闭解析", "禁止上传群文件"])
+        self.assertEqual([button["action"]["data"] for button in buttons], ["#关闭解析", "#禁止上传群文件"])
+        self.assertEqual([button["action"]["type"] for button in buttons], [2, 2])
 
     async def test_video_button_reenables_upload(self):
         from fxbot.core.router import _Finished
