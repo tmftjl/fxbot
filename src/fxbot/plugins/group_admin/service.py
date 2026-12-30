@@ -9,8 +9,8 @@ from loguru import logger
 from fxbot.core.errors import ActionFailed
 
 from ...core import Event, BotClient, Capability, SessionTarget, UnsupportedCapability
-from ...core.application import Application
 from ...permission import PermLevel
+from ...core.application import Application
 from ...permission.authorization import Authorizer
 
 
@@ -40,25 +40,31 @@ class GroupAdminService:
         if Capability.MEMBER_MODERATION not in bot.capabilities:
             raise UnsupportedCapability("当前平台不支持群管理")
 
-    async def _roles(self, bot: BotClient, event: Event, user_id: str, self_action: bool) -> tuple[PermLevel, PermLevel]:
+    async def _roles(
+        self, bot: BotClient, event: Event, user_id: str, self_action: bool
+    ) -> tuple[PermLevel, PermLevel]:
         own = PermLevel.from_role(
             await bot.capabilities.require(Capability.GROUP_ROLE).member_role(event.target.target_id, bot.bot_id)
         )
         if own < PermLevel.ADMIN:
             raise Rejected("Bot 没有群管理权限")
-        # 操作者角色优先用平台随事件下发的身份，缺失时查询平台。
+        # 操作者角色优先用平台随事件下发的身份，缺失时查询平台；QQ 事件自带 sender_role。
         operator = event.metadata.get("sender_role")
         if PermLevel.from_role(operator) < PermLevel.MEMBER:
-            try:
-                operator = await bot.capabilities.require(Capability.GROUP_ROLE).member_role(
-                    event.target.target_id, event.user_id
-                )
-            except (ActionFailed, UnsupportedCapability, TimeoutError, OSError, ValueError):
-                operator = None
+            if event.platform == "qq":
+                operator = "member"
+            else:
+                try:
+                    operator = await bot.capabilities.require(Capability.GROUP_ROLE).member_role(
+                        event.target.target_id, event.user_id
+                    )
+                except (ActionFailed, UnsupportedCapability, TimeoutError, OSError, ValueError):
+                    operator = None
         operator_level = self.authorizer.member_level(event.target, event.user_id, role=operator)
         if user_id and not self_action and self.protected(event.target, user_id):
             raise Rejected("你权限太低了，杂口杂口~~")
-        if user_id:
+        if user_id and event.platform != "qq":
+            # QQ 官方成员信息接口可能未开通；目标能否操作交给平台接口判定。
             target_role = await bot.capabilities.require(Capability.GROUP_ROLE).member_role(
                 event.target.target_id, user_id
             )
@@ -94,7 +100,9 @@ class GroupAdminService:
             if action in {"recall_msg", "set_essence", "unset_essence"}:
                 # 消息级操作不查目标成员角色；撤回另外校验受保护发送者。
                 own = PermLevel.from_role(
-                    await bot.capabilities.require(Capability.GROUP_ROLE).member_role(event.target.target_id, bot.bot_id)
+                    await bot.capabilities.require(Capability.GROUP_ROLE).member_role(
+                        event.target.target_id, bot.bot_id
+                    )
                 )
                 operator = PermLevel.LOW
                 if own < PermLevel.ADMIN:

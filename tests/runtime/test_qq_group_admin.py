@@ -1,4 +1,4 @@
-"""QQ 官方群管：操作者角色取事件字段，目标角色查询确认后执行。"""
+"""QQ 官方群管：操作者角色取事件字段，目标角色交给平台判定。"""
 
 from __future__ import annotations
 
@@ -10,8 +10,8 @@ from tests.runtime.test_qq import APP_ID, payload
 from fxbot.core.application import Application
 from fxbot.platforms.qq.codec import parse_event
 from fxbot.platforms.qq.client import QQClient
-from fxbot.plugins.group_admin.service import GroupAdminService
 from fxbot.permission.authorization import Authorizer
+from fxbot.plugins.group_admin.service import GroupAdminService
 
 TARGET = "TARGET_OPENID"
 
@@ -56,19 +56,20 @@ class QQGroupAdminRoleTests(unittest.IsolatedAsyncioTestCase):
     def member_lookups(self) -> list[str]:
         return [path for _, path in self.calls if "/members/" in path]
 
-    async def test_kick_uses_event_author_role_and_looks_up_target_role(self) -> None:
+    async def test_kick_uses_event_author_role_without_target_lookup(self) -> None:
         result = await self.service.execute(self.bot, self.event, "kick_member", user_id=TARGET)
         self.assertTrue(result.success)
-        self.assertEqual(len(self.member_lookups()), 1)
-        self.assertTrue(self.member_lookups()[0].endswith(f"/members/{TARGET}"))
+        self.assertEqual(self.member_lookups(), [])
         paths = [path for _, path in self.calls]
         self.assertTrue(any(path.endswith("/bot_state") for path in paths))
         self.assertTrue(any(path.endswith("/batch_remove_members") for path in paths))
 
-    async def test_mute_uses_event_author_role_and_looks_up_target_role(self) -> None:
+    async def test_mute_uses_event_author_role_without_target_lookup(self) -> None:
         result = await self.service.execute(self.bot, self.event, "mute_member", user_id=TARGET, duration=60)
         self.assertTrue(result.success)
-        self.assertEqual(len(self.member_lookups()), 1)
+        self.assertEqual(self.member_lookups(), [])
+        paths = [path for _, path in self.calls]
+        self.assertTrue(any(path.endswith("/restrict_chat_setting") for path in paths))
 
     async def test_protected_target_is_rejected_without_member_lookup(self) -> None:
         self.authorizer.configuration.get_system.return_value = {
