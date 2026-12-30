@@ -71,6 +71,28 @@ class QQGroupAdminRoleTests(unittest.IsolatedAsyncioTestCase):
         paths = [path for _, path in self.calls]
         self.assertTrue(any(path.endswith("/restrict_chat_setting") for path in paths))
 
+    async def test_automatic_mute_skips_target_lookup(self) -> None:
+        result = await self.service.automatic(self.bot, self.event.target, TARGET, "mute", duration=60)
+        self.assertTrue(result)
+        self.assertEqual(self.member_lookups(), [])
+        paths = [path for _, path in self.calls]
+        self.assertTrue(any(path.endswith("/bot_state") for path in paths))
+        self.assertTrue(any(path.endswith("/restrict_chat_setting") for path in paths))
+
+    async def test_automatic_uses_provided_role_without_lookup(self) -> None:
+        result = await self.service.automatic(
+            self.bot, self.event.target, TARGET, "mute", duration=60, role="member"
+        )
+        self.assertTrue(result)
+        self.assertEqual(self.member_lookups(), [])
+        self.calls.clear()
+        rejected = await self.service.automatic(
+            self.bot, self.event.target, TARGET, "mute", duration=60, role="admin"
+        )
+        self.assertFalse(rejected)
+        self.assertEqual(self.member_lookups(), [])
+        self.assertFalse(any(path.endswith("/restrict_chat_setting") for _, path in self.calls))
+
     async def test_protected_target_is_rejected_without_member_lookup(self) -> None:
         self.authorizer.configuration.get_system.return_value = {
             "system": {"superusers": [f"qq:{APP_ID}:private:{TARGET}"], "bot_admins": []}

@@ -10,13 +10,13 @@ from loguru import logger
 from fxbot.core.errors import ActionFailed
 
 from ...core import Event, SessionTarget, HandlerContext, UnsupportedCapability
-from ...permission import PermLevel
 from .service import GroupAdminService
 from ...utils.tz import now_str
+from ...permission import PermLevel
 from ...core.plugin import on_regex, on_message
 from ...utils.paths import data_dir
-from ...utils.json_file import read_json, write_json
 from ...utils.duration import parse_duration
+from ...utils.json_file import read_json, write_json
 
 
 class Banwords:
@@ -202,6 +202,7 @@ class Banwords:
                 penalty,
                 duration=duration,
                 message_id=context.event.message_id or "",
+                role=context.event.metadata.get("sender_role"),
             )
         except (ActionFailed, UnsupportedCapability, TimeoutError, OSError, ValueError):
             logger.opt(exception=True).warning("违禁词命中，但无法确认安全处罚条件")

@@ -177,6 +177,7 @@ class GroupAdminService:
         *,
         duration: int = 300,
         message_id: str = "",
+        role: str | None = None,
     ) -> bool:
         self._online(bot, target)
         if type(duration) is not int or not 0 <= duration <= 2592000:
@@ -184,8 +185,12 @@ class GroupAdminService:
         if not await self.authorizer.check_target("group_admin", target) or self.protected(target, user_id):
             return False
         own = await bot.capabilities.require(Capability.GROUP_ROLE).member_role(target.target_id, bot.bot_id)
-        role = await bot.capabilities.require(Capability.GROUP_ROLE).member_role(target.target_id, user_id)
-        if PermLevel.from_role(own) < PermLevel.ADMIN or PermLevel.from_role(role) != PermLevel.MEMBER:
+        if PermLevel.from_role(own) < PermLevel.ADMIN:
+            return False
+        if role is None and target.platform != "qq":
+            # QQ 官方成员信息接口可能未开通；目标能否处罚交给平台接口判定。
+            role = await bot.capabilities.require(Capability.GROUP_ROLE).member_role(target.target_id, user_id)
+        if role is not None and PermLevel.from_role(role) != PermLevel.MEMBER:
             return False
         if not await self.authorizer.check_target("group_admin", target) or self.protected(target, user_id):
             return False
