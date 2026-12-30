@@ -143,7 +143,13 @@ class JoinVerification(Service):
         try:
             self.service._online(bot, target)
             own = await bot.capabilities.require(Capability.GROUP_ROLE).member_role(target.target_id, bot.bot_id)
-            role = await bot.capabilities.require(Capability.GROUP_ROLE).member_role(target.target_id, event.user_id)
+            if target.platform == "qq":
+                # QQ 官方成员信息接口可能未开通；新入群成员按普通成员处理。
+                role = event.metadata.get("sender_role") or "member"
+            else:
+                role = await bot.capabilities.require(Capability.GROUP_ROLE).member_role(
+                    target.target_id, event.user_id
+                )
         except (ActionFailed, UnsupportedCapability, TimeoutError, OSError, ValueError):
             logger.opt(exception=True).warning("无法确认入群成员身份，本次不执行自动验证")
             return

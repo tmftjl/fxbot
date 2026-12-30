@@ -7,7 +7,15 @@ import math
 from typing import Any
 from datetime import datetime, timezone
 
-from ...core import Event, Message, ReplyTarget, SessionTarget, MessageSegment, UnsupportedCapability
+from ...core import (
+    Event,
+    Message,
+    ReplyTarget,
+    SessionTarget,
+    MessageSegment,
+    UnsupportedCapability,
+    strip_self_mentions,
+)
 
 
 def _text(value: Any) -> str:
@@ -102,11 +110,9 @@ def parse_event(payload: dict[str, Any], *, bot_id: str, platform: str) -> Event
         reply_data = next((item.data for item in message.segments if item.type == "reply"), None)
         reply = ReplyTarget(reply_data["message_id"], reply_data.get("user_id")) if reply_data is not None else None
         to_me = kind == "private" or bot_id in original.mentions()
-        if kind == "group":
-            while message.segments and message.segments[0].type == "mention":
-                if message.segments[0].data["user_id"] != bot_id:
-                    break
-                message.segments.pop(0)
+        # 插件不感知 @ 机器人自身：消息与原始副本都移除自 @。
+        strip_self_mentions(message, {bot_id})
+        strip_self_mentions(original, {bot_id})
         return Event(
             event_id,
             _text(payload.get("message_id")),

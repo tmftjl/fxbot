@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+import json
+import tempfile
 import unittest
 from types import SimpleNamespace
+from pathlib import Path
 from unittest.mock import Mock, AsyncMock
 
+from fxbot.core import Event, Capability, Capabilities, SessionTarget, HandlerContext
+from fxbot.core.matching import MatchResult
 from tests.runtime.test_qq import APP_ID, payload
 from fxbot.core.application import Application
 from fxbot.platforms.qq.codec import parse_event
 from fxbot.platforms.qq.client import QQClient
 from fxbot.permission.authorization import Authorizer
 from fxbot.plugins.group_admin.service import GroupAdminService
+from fxbot.plugins.group_admin.join_verify import JoinVerification
 
 TARGET = "TARGET_OPENID"
 
@@ -92,6 +98,54 @@ class QQGroupAdminRoleTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(rejected)
         self.assertEqual(self.member_lookups(), [])
         self.assertFalse(any(path.endswith("/restrict_chat_setting") for _, path in self.calls))
+
+    async def test_join_verification_skips_qq_member_lookup(self) -> None:
+        bot_id = "JOIN_APPID"
+        verifier = JoinVerification(self.service)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        verifier.path = Path(directory.name) / "verify.json"
+        verifier.path.write_text(json.dumps({"GROUP": {"enabled": True}}), encoding="utf-8")
+
+        calls: list[str] = []
+
+        class RoleProvider:
+            async def member_role(self, group_id: str, user_id: str) -> str:
+                calls.append(user_id)
+                if user_id == bot_id:
+                    return "admin"
+                raise AssertionError("QQ 入群验证不应查询新成员角色")
+
+        class FakeBot:
+            platform = "qq"
+            capabilities = (
+                Capabilities()
+                .provide(Capability.GROUP_ROLE, RoleProvider())
+                .provide(Capability.MEMBER_MODERATION, SimpleNamespace())
+            )
+
+            def __init__(self) -> None:
+                self.bot_id = bot_id
+                self.send = AsyncMock(return_value={"message_id": "challenge"})
+
+        bot = FakeBot()
+        self.app.register(bot, close=AsyncMock())
+        event = Event(
+            None,
+            None,
+            "member_joined",
+            "qq",
+            bot_id,
+            TARGET,
+            "",
+            SessionTarget("qq", bot_id, "group", "GROUP"),
+        )
+        context = HandlerContext(bot, event, MatchResult(""))
+        await verifier.joined(context)
+        self.assertEqual(calls, [bot_id])
+        self.assertEqual(bot.send.await_count, 1)
+        sent = bot.send.await_args.args[1]
+        self.assertTrue(any(segment.type == "image" for segment in sent.segments))
 
     async def test_protected_target_is_rejected_without_member_lookup(self) -> None:
         self.authorizer.configuration.get_system.return_value = {

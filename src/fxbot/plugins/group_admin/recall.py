@@ -8,10 +8,11 @@ import asyncio
 from loguru import logger
 
 from ...core import Capability, HandlerContext, UnsupportedCapability
-from ...core.errors import ActionFailed
-from ...core.plugin import on_message
+from .service import bot_mention_ids
 from ...core.quote import reply_message_id
 from ...permission import PermLevel
+from ...core.errors import ActionFailed
+from ...core.plugin import on_message
 from ...utils.duration import parse_duration
 
 _PATTERN = r"^[#＃]撤回\s*(\d+)\s*(分钟|小时|秒钟?|分|秒|时|天|[smhdSMHD])?\s*(.*)$"
@@ -62,10 +63,14 @@ async def _resolve_target(context: HandlerContext, rest: str) -> str:
     """优先取 @ 目标，其次引用消息作者，最后允许直接提供用户 ID。"""
     bot, event = context.bot, context.event
     original = event.original_message or event.message
+    excluded = bot_mention_ids(event, bot) | {"all"}
     mentions = [
-        str(user_id)
-        for user_id in original.mentions()
-        if user_id and str(user_id) not in {bot.bot_id, "all"}
+        str(segment.data["user_id"])
+        for segment in original.segments
+        if segment.type == "mention"
+        and segment.data.get("user_id") is not None
+        and not segment.data.get("is_bot")
+        and str(segment.data["user_id"]) not in excluded
     ]
     if mentions:
         return mentions[0]
@@ -191,20 +196,33 @@ async def handle_bulk_recall(context: HandlerContext) -> bool:
         return True
 
     recall = context.bot.capabilities.require(Capability.RECALL)
+    mark = getattr(history, "mark_recalled", None)
     success = failed = 0
     last_error = ""
     for item in reversed(items):
         message_id = str(item["message_id"])
+        handled = False
         try:
             await recall.delete_message(message_id, target=event.target)
         except UnsupportedCapability:
             await context.finish("当前平台不支持撤回消息")
             return True
         except (ActionFailed, TimeoutError, OSError, ValueError) as error:
-            failed += 1
-            last_error = last_error or str(error) or "撤回失败"
+            if getattr(error, "code", None) == 40064010:
+                # QQ 返回“消息已被本机器人撤回”：目标已处于撤回状态，按成功处理。
+                success += 1
+                handled = True
+            else:
+                failed += 1
+                last_error = last_error or str(error) or "撤回失败"
         else:
             success += 1
+            handled = True
+        if handled and callable(mark):
+            try:
+                await asyncio.to_thread(mark, event.platform, event.bot_id, message_id)
+            except Exception:
+                logger.opt(exception=True).debug("[group_admin] 更新批量撤回状态失败")
 
     if success == 0 and failed:
         await context.finish(f"撤回失败：{last_error}")

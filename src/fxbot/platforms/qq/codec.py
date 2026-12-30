@@ -14,7 +14,7 @@ from yarl import URL
 from loguru import logger
 from pydantic import TypeAdapter
 
-from ...core import Event, Message, ReplyTarget, SessionTarget, MessageSegment
+from ...core import Event, Message, ReplyTarget, SessionTarget, MessageSegment, strip_self_mentions
 from .event_models import EVENT_CLASSES
 
 _PATH_ROOT = URL("https://api.bot.qq.com")
@@ -588,6 +588,12 @@ def parse_event(payload: dict, *, bot_id: str, bot_user_id: str = "", bot_userna
             if at_me(message.segments[index]):
                 to_me = True
                 del message.segments[index:]
+    # 插件不感知 @ 机器人自身：消息与原始副本都移除自 @，to_me 已在上方计算。
+    bot_ids = {str(bot_id)}
+    if bot_user_id:
+        bot_ids.add(str(bot_user_id))
+    strip_self_mentions(message, bot_ids, bot_flag="is_bot")
+    strip_self_mentions(original, bot_ids, bot_flag="is_bot")
     if not message.segments:
         message.segments.append(MessageSegment.text(""))
     event_id = payload.get("id")

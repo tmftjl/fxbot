@@ -14,6 +14,7 @@ from .types import (
     HistoryMessage,
     MessageSegment,
     UnsupportedCapability,
+    strip_self_mentions,
 )
 from .router import Router, DispatchResult, HandlerContext
 from .binding import State, CommandArguments
@@ -34,6 +35,7 @@ __all__ = [
     "ReplyTarget",
     "SessionTarget",
     "UnsupportedCapability",
+    "strip_self_mentions",
     "Capability",
     "Capabilities",
     "QuotedMessage",

@@ -14,6 +14,24 @@ from ...core.application import Application
 from ...permission.authorization import Authorizer
 
 
+def bot_mention_ids(event: Event, bot: BotClient | None) -> set[str]:
+    """收集机器人在当前消息里被 @ 时对应的 ID，避免把 Bot 自己当成操作目标。"""
+    ids = {str(event.bot_id)}
+    if bot is not None:
+        ids.add(str(getattr(bot, "bot_id", "")))
+    for segment in (event.original_message or event.message).segments:
+        if segment.type == "mention" and segment.data.get("is_bot"):
+            ids.add(str(segment.data.get("user_id") or ""))
+    raw = event.metadata.get("qq_data")
+    if isinstance(raw, dict):
+        payload = raw.get("d") if isinstance(raw.get("d"), dict) else raw
+        for entry in payload.get("mentions") or []:
+            if isinstance(entry, dict) and entry.get("is_you"):
+                ids.add(str(entry.get("id") or ""))
+    ids.discard("")
+    return ids
+
+
 @dataclass(frozen=True)
 class ServiceResult:
     success: bool

@@ -3,24 +3,24 @@
 from __future__ import annotations
 
 import unittest
-from datetime import datetime, timezone
 from types import SimpleNamespace
+from datetime import datetime, timezone
 from unittest.mock import Mock, patch
 
 from fxbot.core import (
-    Capability,
-    Capabilities,
     Event,
-    HandlerContext,
     Message,
-    MessageSegment,
+    Capability,
     ReplyTarget,
+    Capabilities,
     SessionTarget,
+    HandlerContext,
+    MessageSegment,
 )
-from fxbot.core.errors import ActionFailed
-from fxbot.core.matching import MatchResult
-from fxbot.core.router import _Finished
 from fxbot.permission import PermLevel
+from fxbot.core.errors import ActionFailed
+from fxbot.core.router import _Finished
+from fxbot.core.matching import MatchResult
 from fxbot.plugins.group_admin import recall
 
 
@@ -224,6 +224,57 @@ class RecallCommandTests(unittest.IsolatedAsyncioTestCase):
         await self.run_recall(context)
         self.assertEqual(bot.deleted, ["m2"])
         self.assertEqual(bot.sent[-1].plain_text(), "撤回失败 1 条：消息已过期")
+
+    async def test_bot_self_mention_is_not_recall_target(self) -> None:
+        bot = FakeRecallBot()
+        history = FakeHistory([{"message_id": "m1", "user_id": "100"}])
+        event = make_event("#撤回2", mentions=["100"])
+        await self.run_recall(make_context(bot, event, history))
+        self.assertEqual(history.calls, [])
+        self.assertEqual(bot.deleted, [])
+        self.assertEqual(bot.sent[-1].plain_text(), "请 @ 目标成员、引用对方的消息，或提供用户 ID")
+
+        qq_bot = FakeRecallBot()
+        qq_bot.platform = "qq"
+        qq_bot.bot_id = "102445077"
+        bot_mention = MessageSegment.mention("BOT_OPENID")
+        bot_mention.data["is_bot"] = True
+        qq_event = Event(
+            None,
+            "cmd-1",
+            "message",
+            "qq",
+            "102445077",
+            "300",
+            "群主",
+            SessionTarget("qq", "102445077", "group", "GROUP"),
+            Message([MessageSegment.text("#撤回2"), bot_mention]),
+            metadata={"qq_data": {"mentions": [{"id": "BOT_OPENID", "is_you": True, "scope": "single"}]}},
+        )
+        qq_history = FakeHistory([])
+        await self.run_recall(make_context(qq_bot, qq_event, qq_history))
+        self.assertEqual(qq_history.calls, [])
+        self.assertEqual(qq_bot.sent[-1].plain_text(), "请 @ 目标成员、引用对方的消息，或提供用户 ID")
+
+    async def test_already_recalled_qq_message_is_not_failure(self) -> None:
+        class AlreadyRecalled(ActionFailed):
+            code = 40064010
+
+        bot = FakeRecallBot(fail={"m1"})
+        original_delete = bot.delete_message
+
+        async def delete_message(message_id: str, target: SessionTarget | None = None) -> None:
+            if message_id == "m1":
+                raise AlreadyRecalled("操作失败，消息已被本机器人撤回")
+            await original_delete(message_id, target)
+
+        bot.delete_message = delete_message
+        history = FakeHistory([{"message_id": "m1", "user_id": "42"}, {"message_id": "m2", "user_id": "42"}])
+        event = make_event("#撤回10", mentions=["42"])
+        await self.run_recall(make_context(bot, event, history))
+        self.assertEqual(bot.deleted, ["m2"])
+        self.assertEqual(bot.sent, [])
+        self.assertEqual(history.recalled, ["m2", "m1"])
 
     async def test_missing_target_is_reported(self) -> None:
         bot = FakeRecallBot()

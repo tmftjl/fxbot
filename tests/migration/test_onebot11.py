@@ -58,7 +58,8 @@ class ParseTests(unittest.TestCase):
         self.assertTrue(event.to_me)
         self.assertEqual(event.reply.message_id, "-123")
         self.assertEqual(event.message.segments[0].type, "text")
-        self.assertEqual(event.original_message.segments[0].type, "mention")
+        self.assertEqual(event.message.mentions(), [])
+        self.assertEqual(event.original_message.mentions(), [])
         event.message.segments[0].data["text"] = "changed"
         self.assertEqual(event.original_message.plain_text(), " /ping")
         self.assertEqual(data, before)

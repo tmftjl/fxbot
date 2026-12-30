@@ -83,6 +83,24 @@ class Message:
         ]
 
 
+def strip_self_mentions(message: Message, bot_ids: set[str], *, bot_flag: str = "") -> int:
+    """原地移除指向 Bot 自身的 mention 段，返回移除数量。"""
+    ids = {str(item) for item in bot_ids if item}
+    removed = 0
+    kept = []
+    for segment in message.segments:
+        if segment.type == "mention" and (
+            (bool(bot_flag) and segment.data.get(bot_flag) is True)
+            or str(segment.data.get("user_id") or "") in ids
+        ):
+            removed += 1
+            continue
+        kept.append(segment)
+    if removed:
+        message.segments[:] = kept
+    return removed
+
+
 @dataclass(slots=True, frozen=True)
 class SessionTarget:
     """标识一条消息所属的持久化会话。"""

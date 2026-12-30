@@ -9,7 +9,15 @@ import base64
 from typing import Any
 from datetime import datetime, timezone
 
-from ...core.types import Event, Message, ReplyTarget, SessionTarget, MessageSegment, UnsupportedCapability
+from ...core.types import (
+    Event,
+    Message,
+    ReplyTarget,
+    SessionTarget,
+    MessageSegment,
+    UnsupportedCapability,
+    strip_self_mentions,
+)
 
 _CQ_SEGMENT = re.compile(r"\[CQ:([A-Za-z0-9_-]+)((?:,[^\[\]]*)?)\]")
 
@@ -147,16 +155,9 @@ def parse_event(payload: dict[str, Any], *, bot_id: str) -> Event:
     )
     to_me = kind == "private" or identity in message.mentions()
     role = sender.get("role")
-    if kind == "group":
-        # 命令识别使用去掉首尾自身提及的消息，完整消息仍单独保留。
-        while message.segments and message.segments[0].type == "mention":
-            if message.segments[0].data["user_id"] != identity:
-                break
-            message.segments.pop(0)
-        while message.segments and message.segments[-1].type == "mention":
-            if message.segments[-1].data["user_id"] != identity:
-                break
-            message.segments.pop()
+    # 插件不感知 @ 机器人自身：消息与原始副本都移除自 @，to_me 已在上方计算。
+    strip_self_mentions(message, {identity})
+    strip_self_mentions(original, {identity})
     return Event(
         event_id=None,
         message_id=_id(payload.get("message_id"), positive=False),
